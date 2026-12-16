@@ -939,17 +939,17 @@ def build_tflite_v3_int8_flatbuffer(
         if opt_type == opt_conv2d:
             builder.StartObject(6)
             builder.PrependInt8Slot(0, op["padding"], 0)
-            builder.PrependInt32Slot(1, op["stride_w"], 1)
-            builder.PrependInt32Slot(2, op["stride_h"], 1)
+            builder.PrependInt32Slot(1, op["stride_w"], 0)
+            builder.PrependInt32Slot(2, op["stride_h"], 0)
             builder.PrependInt8Slot(3, op["fused_activation"], 0)
             opt_off = builder.EndObject()
         elif opt_type == opt_pool2d:
             builder.StartObject(6)
             builder.PrependInt8Slot(0, op["padding"], 0)
-            builder.PrependInt32Slot(1, op["stride_w"], 1)
-            builder.PrependInt32Slot(2, op["stride_h"], 1)
-            builder.PrependInt32Slot(3, op["filter_width"], 1)
-            builder.PrependInt32Slot(4, op["filter_height"], 1)
+            builder.PrependInt32Slot(1, op["stride_w"], 0)
+            builder.PrependInt32Slot(2, op["stride_h"], 0)
+            builder.PrependInt32Slot(3, op["filter_width"], 0)
+            builder.PrependInt32Slot(4, op["filter_height"], 0)
             builder.PrependInt8Slot(5, op["fused_activation"], 0)
             opt_off = builder.EndObject()
         elif opt_type == opt_reshape:
@@ -1008,21 +1008,153 @@ def build_tflite_v3_int8_flatbuffer(
     return bytes(builder.Output())
 
 
+def verify_tflite_flatbuffer_structure(tflite_bytes: bytes) -> dict[str, Any]:
+    """Verify structural integrity of a serialized TFLite v3 (``TFL3``) FlatBuffer.
+
+    Validates magic header, schema version, buffer sentinel, operator codes,
+    tensor quantization scales, and non-zero Conv2D/Pool2D stride & filter
+    parameters read back directly from the binary FlatBuffer vtables.
+    """
+    if len(tflite_bytes) < 16 or tflite_bytes[4:8] != b"TFL3":
+        raise ValueError("Invalid TFLite FlatBuffer: missing 'TFL3' file identifier")
+
+    root_pos = flatbuffers.encode.Get(flatbuffers.packer.uoffset, tflite_bytes, 0)
+    root = flatbuffers.table.Table(tflite_bytes, root_pos)
+
+    def _slot_int32(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
+        o = tbl.Offset(4 + 2 * slot)
+        return int(tbl.Get(flatbuffers.number_types.Int32Flags, tbl.Pos + o)) if o else default
+
+    def _slot_uint32(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
+        o = tbl.Offset(4 + 2 * slot)
+        return int(tbl.Get(flatbuffers.number_types.Uint32Flags, tbl.Pos + o)) if o else default
+
+    def _slot_uint8(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
+        o = tbl.Offset(4 + 2 * slot)
+        return int(tbl.Get(flatbuffers.number_types.Uint8Flags, tbl.Pos + o)) if o else default
+
+    def _slot_table_vec(tbl: flatbuffers.table.Table, slot: int) -> list[flatbuffers.table.Table]:
+        o = tbl.Offset(4 + 2 * slot)
+        if not o:
+            return []
+        vec_start = tbl.Vector(o)
+        vec_len = tbl.VectorLen(o)
+        return [
+            flatbuffers.table.Table(tflite_bytes, tbl.Indirect(vec_start + idx * 4))
+            for idx in range(vec_len)
+        ]
+
+    def _slot_int32_vec(tbl: flatbuffers.table.Table, slot: int) -> list[int]:
+        o = tbl.Offset(4 + 2 * slot)
+        if not o:
+            return []
+        vec_start = tbl.Vector(o)
+        vec_len = tbl.VectorLen(o)
+        return [
+            int(flatbuffers.encode.Get(flatbuffers.packer.int32, tflite_bytes, vec_start + i * 4))
+            for i in range(vec_len)
+        ]
+
+    version = _slot_uint32(root, 0, 0)
+    if version != 3:
+        raise ValueError(f"Expected TFLite schema version 3, got {version}")
+
+    opcodes = _slot_table_vec(root, 1)
+    subgraphs = _slot_table_vec(root, 2)
+    buffers = _slot_table_vec(root, 4)
+    if not opcodes or not subgraphs or len(buffers) < 2:
+        raise ValueError(
+            f"Incomplete TFLite FlatBuffer: opcodes={len(opcodes)}, "
+            f"subgraphs={len(subgraphs)}, buffers={len(buffers)}"
+        )
+
+    builtin_codes = [_slot_int32(oc, 3, 0) for oc in opcodes]
+    sg = subgraphs[0]
+    tensors = _slot_table_vec(sg, 0)
+    sg_inputs = _slot_int32_vec(sg, 1)
+    sg_outputs = _slot_int32_vec(sg, 2)
+    operators = _slot_table_vec(sg, 3)
+
+    if not tensors or not operators or not sg_inputs or not sg_outputs:
+        raise ValueError("TFLite primary subgraph missing tensors, operators, inputs, or outputs")
+
+    for t_idx, t_tbl in enumerate(tensors):
+        shape = _slot_int32_vec(t_tbl, 0)
+        buf_idx = _slot_uint32(t_tbl, 2, 0)
+        if not shape or any(d <= 0 for d in shape):
+            raise ValueError(f"TFLite tensor {t_idx} has invalid shape: {shape}")
+        if buf_idx >= len(buffers):
+            raise ValueError(f"TFLite tensor {t_idx} references out-of-range buffer {buf_idx}")
+        q_off = t_tbl.Offset(4 + 2 * 4)
+        if not q_off:
+            raise ValueError(f"TFLite tensor {t_idx} missing QuantizationParameters")
+        q_tbl = flatbuffers.table.Table(tflite_bytes, t_tbl.Indirect(t_tbl.Pos + q_off))
+        scale_o = q_tbl.Offset(4 + 2 * 2)
+        if not scale_o or q_tbl.VectorLen(scale_o) == 0:
+            raise ValueError(f"TFLite tensor {t_idx} missing quantization scale vector")
+
+    conv_strides: list[tuple[int, int]] = []
+    pool_filters: list[tuple[int, int]] = []
+    for op_idx, op_tbl in enumerate(operators):
+        oc_idx = _slot_uint32(op_tbl, 0, 0)
+        if oc_idx >= len(builtin_codes):
+            raise ValueError(f"TFLite operator {op_idx} opcode_index {oc_idx} out of bounds")
+        opt_type = _slot_uint8(op_tbl, 3, 0)
+        opt_o = op_tbl.Offset(4 + 2 * 4)
+        if opt_type in (1, 5):  # Conv2DOptions or Pool2DOptions
+            if not opt_o:
+                raise ValueError(f"TFLite operator {op_idx} missing BuiltinOptions table")
+            opt_tbl = flatbuffers.table.Table(tflite_bytes, op_tbl.Indirect(op_tbl.Pos + opt_o))
+            stride_w = _slot_int32(opt_tbl, 1, 0)
+            stride_h = _slot_int32(opt_tbl, 2, 0)
+            if stride_w <= 0 or stride_h <= 0:
+                raise ValueError(
+                    f"TFLite operator {op_idx} invalid strides ({stride_h}, {stride_w})"
+                )
+            if opt_type == 1:
+                conv_strides.append((stride_h, stride_w))
+            else:
+                fw = _slot_int32(opt_tbl, 3, 0)
+                fh = _slot_int32(opt_tbl, 4, 0)
+                if fw <= 0 or fh <= 0:
+                    raise ValueError(
+                        f"TFLite Pool2D operator {op_idx} invalid filter ({fh}, {fw})"
+                    )
+                pool_filters.append((fh, fw))
+
+    return {
+        "version": version,
+        "magic": "TFL3",
+        "buffer_count": len(buffers),
+        "tensor_count": len(tensors),
+        "operator_count": len(operators),
+        "builtin_codes": builtin_codes,
+        "conv_strides": conv_strides,
+        "pool_filters": pool_filters,
+    }
+
+
 def generate_c_byte_array(
     tflite_bytes: bytes,
     header_path: Path,
     source_path: Path,
     array_name: str = "model_data",
 ) -> dict[str, Any]:
-    """Generate TFLM/ESP-DL C header and aligned source byte array from ``.tflite``."""
+    """Generate TFLM/ESP-DL C header and 16-byte aligned source array from ``.tflite``."""
     safe_symbol = re.sub(r"[^0-9A-Za-z_]", "_", str(array_name))
     guard = re.sub(r"[^0-9A-Za-z_]", "_", header_path.name.upper()) + "_"
     len_symbol = f"{safe_symbol}_len"
+    size_macro = f"{safe_symbol.upper()}_SIZE_BYTES"
+    align_macro = f"{safe_symbol.upper()}_ALIGNMENT"
     byte_len = len(tflite_bytes)
 
     header_content = (
         f"#ifndef {guard}\n"
         f"#define {guard}\n\n"
+        f"#include <stddef.h>\n\n"
+        f"#define {size_macro} {byte_len}U\n"
+        f"#define {align_macro} 16U\n\n"
+        f"// Stored in flash with alignas(16) inside {source_path.name} for TFLM/ESP-DL.\n"
         f"extern const unsigned char {safe_symbol}[];\n"
         f"extern const unsigned int {len_symbol};\n\n"
         f"#endif  // {guard}\n"
@@ -1038,10 +1170,12 @@ def generate_c_byte_array(
 
     source_content = (
         f'#include "{header_path.name}"\n\n'
-        f"alignas(16) const unsigned char {safe_symbol}[] = {{\n"
+        f"alignas({align_macro}) const unsigned char {safe_symbol}[] = {{\n"
         f"{array_body}\n"
         f"}};\n"
-        f"const unsigned int {len_symbol} = {byte_len}U;\n"
+        f"const unsigned int {len_symbol} = {size_macro};\n"
+        f'static_assert(sizeof({safe_symbol}) == {size_macro}, '
+        f'"TFLite byte array size mismatch");\n'
     )
     source_path.write_text(source_content, encoding="utf-8")
 
@@ -1050,6 +1184,7 @@ def generate_c_byte_array(
         "c_source_path": str(source_path),
         "c_array_name": safe_symbol,
         "c_length_symbol": len_symbol,
+        "c_size_macro": size_macro,
         "c_array_bytes": byte_len,
     }
 
@@ -1202,12 +1337,15 @@ def run(
             magic = tflite_bytes[4:8].decode("ascii", errors="replace")
             if magic != "TFL3":
                 raise RuntimeError(f"Generated .tflite invalid magic header: {magic!r}")
+            fb_structure = verify_tflite_flatbuffer_structure(tflite_bytes)
             export_metrics["tflite"] = {
                 "tflite_path": str(tflite_path),
                 "tflite_backend": "flatbuffers_tfl3_int8",
                 "tflite_magic": magic,
                 "tflite_size_bytes": len(tflite_bytes),
                 "tflite_size_kb": len(tflite_bytes) / 1024.0,
+                "tensor_count": fb_structure["tensor_count"],
+                "operator_count": fb_structure["operator_count"],
             }
 
         if bool(stage_cfg.get("generate_c_array", True)):

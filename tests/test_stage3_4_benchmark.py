@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import copy
 import importlib
+import importlib.util
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
@@ -171,14 +175,71 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
     assert len(tflite_bytes) > 4096
     assert tflite_bytes[4:8] == b"TFL3"
 
+    fb_info = stage4.verify_tflite_flatbuffer_structure(tflite_bytes)
+    assert fb_info["version"] == 3
+    assert fb_info["operator_count"] == 6
+    assert all(sh > 0 and sw > 0 for sh, sw in fb_info["conv_strides"])
+    assert all(fh > 0 and fw > 0 for fh, fw in fb_info["pool_filters"])
+
+    # Verify with real Google LiteRT / TFLite interpreter when installed
+    litert_mod = importlib.util.find_spec("ai_edge_litert")
+    if litert_mod is not None:
+        from ai_edge_litert.interpreter import Interpreter  # type: ignore[import-not-found]
+
+        interp = Interpreter(model_content=tflite_bytes)
+        interp.allocate_tensors()
+        in_det = interp.get_input_details()[0]
+        out_det = interp.get_output_details()[0]
+        assert list(in_det["shape"]) == [1, 1, 128, 6]
+        assert in_det["dtype"] == np.int8
+        assert list(out_det["shape"]) == [1, 5]
+        assert out_det["dtype"] == np.int8
+
+        in_s, in_zp = in_det["quantization"]
+        out_s, out_zp = out_det["quantization"]
+        agree = 0
+        checked = 0
+        for x_b, _ in bundle.test_loader:
+            with torch.no_grad():
+                pt_logits = int8_reloaded(x_b).numpy()
+            for i in range(x_b.shape[0]):
+                xi = x_b[i : i + 1].numpy()
+                xq = (
+                    np.clip(np.round(xi / in_s) + in_zp, -128, 127)
+                    .astype(np.int8)[:, None, :, :]
+                    .transpose(0, 1, 3, 2)
+                )
+                interp.set_tensor(in_det["index"], np.ascontiguousarray(xq))
+                interp.invoke()
+                yq = interp.get_tensor(out_det["index"]).astype(np.float32)
+                tfl_logits = (yq - out_zp) * out_s
+                agree += int(int(np.argmax(pt_logits[i])) == int(np.argmax(tfl_logits[0])))
+                checked += 1
+        assert checked == len(bundle.datasets["test"])
+        assert (agree / checked) >= 0.95
+
     header_txt = header_path.read_text(encoding="utf-8")
     source_txt = source_path.read_text(encoding="utf-8")
+    assert f"#define MODEL_DATA_SIZE_BYTES {len(tflite_bytes)}U" in header_txt
     assert "extern const unsigned char model_data[];" in header_txt
     assert "extern const unsigned int model_data_len;" in header_txt
-    assert "alignas(16) const unsigned char model_data[]" in source_txt
-    assert f"const unsigned int model_data_len = {len(tflite_bytes)}U;" in source_txt
+    assert "alignas(MODEL_DATA_ALIGNMENT) const unsigned char model_data[]" in source_txt
+    assert "const unsigned int model_data_len = MODEL_DATA_SIZE_BYTES;" in source_txt
+    assert "static_assert(sizeof(model_data) == MODEL_DATA_SIZE_BYTES" in source_txt
     hex_bytes = re.findall(r"0x[0-9a-f]{2}", source_txt)
     assert len(hex_bytes) == len(tflite_bytes)
+
+    gxx = shutil.which("g++")
+    if gxx is not None:
+        obj_path = tmp_path / "model_data.o"
+        res = subprocess.run(
+            [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-c", str(source_path), "-o", str(obj_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"g++ compilation failed: {res.stderr}"
+        assert obj_path.is_file() and obj_path.stat().st_size > 0
 
 
 def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
