@@ -19,7 +19,7 @@ edge-compress-pipeline/
 │   └── gpu_sbc.yaml            # Active Edge GPU / SBC 2D vision profile
 ├── data/
 │   ├── __init__.py             # Target-aware build_dataloaders(cfg) factory
-│   ├── imu_dataset.py          # Synthetic 6-axis IMU generator + CSV/NumPy loaders
+│   ├── imu_dataset.py          # Synthetic and subject-wise real 6-axis IMU loaders
 │   └── vision_dataset.py       # Synthetic 2D RGB generator + NumPy/NPZ loaders
 ├── models/
 │   ├── __init__.py             # Target-aware build_model(cfg) factory

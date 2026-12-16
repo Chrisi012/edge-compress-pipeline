@@ -10,8 +10,11 @@ from data.imu_dataset import (
     ChannelStandardizer,
     IMUDataBundle,
     IMUWindowDataset,
+    RealIMUDatasetLoader,
     SyntheticIMUGenerator,
     build_imu_dataloaders,
+    load_imu_from_csv_or_npz,
+    subject_wise_split,
 )
 from data.vision_dataset import (
     DEFAULT_VISION_CLASS_NAMES,
@@ -43,6 +46,7 @@ __all__ = [
     "IMUDataBundle",
     "IMUWindowDataset",
     "ImageChannelStandardizer",
+    "RealIMUDatasetLoader",
     "SyntheticIMUGenerator",
     "SyntheticVisionGenerator",
     "VisionDataBundle",
@@ -50,4 +54,6 @@ __all__ = [
     "build_dataloaders",
     "build_imu_dataloaders",
     "build_vision_dataloaders",
+    "load_imu_from_csv_or_npz",
+    "subject_wise_split",
 ]

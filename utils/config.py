@@ -73,6 +73,18 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"target.{budget_key} must be a positive number")
 
     dataset = cfg["dataset"]
+    data_source_cfg = cfg.get("data", {})
+    if not isinstance(data_source_cfg, dict):
+        raise ValueError("data must be a mapping when provided")
+    data_source = str(data_source_cfg.get("source", "synthetic")).lower()
+    if data_source not in {"synthetic", "file"}:
+        raise ValueError("data.source must be either 'synthetic' or 'file'")
+    dataset_path = data_source_cfg.get("dataset_path")
+    if data_source == "file" and (
+        not isinstance(dataset_path, (str, Path)) or not str(dataset_path).strip()
+    ):
+        raise ValueError("data.dataset_path must be provided when data.source is 'file'")
+
     for key in ("num_channels", "num_classes"):
         val = dataset.get(key)
         if not isinstance(val, int) or val <= 0:
