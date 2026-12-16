@@ -15,7 +15,8 @@ Each pipeline stage (`train_base`, `prune`, `retrain`, `quantize_qat`, `export_e
 ```text
 edge-compress-pipeline/
 ├── configs/
-│   ├── imu_esp32.yaml          # Active ESP32 / TFLM 1D IMU classification profile
+│   ├── imu_esp32.yaml          # Active ESP32 / TFLM 1D IMU profile (synthetic stress-test)
+│   ├── imu_esp32_uci_har.yaml  # Active ESP32 / TFLM 1D IMU profile (real UCI-HAR)
 │   └── gpu_sbc.yaml            # Active Edge GPU / SBC 2D vision profile
 ├── data/
 │   ├── __init__.py             # Target-aware build_dataloaders(cfg) factory
@@ -26,6 +27,8 @@ edge-compress-pipeline/
 │   ├── imu_net.py              # TFLM-compatible 1D-CNN (IMUNet)
 │   ├── profiler.py             # Target-agnostic MAC, params & peak SRAM profiler
 │   └── vision_net.py           # TensorRT/ONNX-friendly EdgeVisionNet 2D-CNN
+├── scripts/
+│   └── download_uci_har.py     # SHA-256 verified downloader for the UCI HAR Dataset
 ├── stages/
 │   ├── __init__.py
 │   ├── 0_train_base.py         # Baseline FP32 training (1D IMU & 2D Vision)
@@ -35,7 +38,7 @@ edge-compress-pipeline/
 │   └── 4_export_edge.py        # FP32/FP16/QDQ ONNX, INT8 TFLite, and ESP32 C array export
 ├── eval/
 │   ├── __init__.py
-│   ├── benchmark.py            # Cross-stage accuracy, footprint, and PyTorch/ORT latency report
+│   ├── benchmark.py            # Accuracy, Macro-F1, Confusion Matrix & latency benchmark
 │   └── pareto_sweep.py         # Automated pruning & quantization Pareto stress-test
 ├── utils/
 │   ├── __init__.py
@@ -44,6 +47,7 @@ edge-compress-pipeline/
 │   ├── reproducibility.py      # Deterministic seeding & DataLoader helpers
 │   └── training.py             # Shared device, evaluation, and checkpoint loaders
 ├── tests/
+│   ├── test_benchmark_metrics.py
 │   ├── test_config.py
 │   ├── test_gpu_sbc_pipeline.py
 │   ├── test_imu_dataset.py
@@ -51,17 +55,40 @@ edge-compress-pipeline/
 │   ├── test_pareto_sweep.py
 │   ├── test_stage0_base.py
 │   ├── test_stage1_2_prune_retrain.py
-│   └── test_stage3_4_benchmark.py
+│   ├── test_stage3_4_benchmark.py
+│   └── test_uci_har_config.py
 ├── run_pipeline.py             # Single CLI entry point
 ├── pyproject.toml
 └── requirements.txt
 ```
 
-## Compression Stress-Test (Pareto Frontier)
+## Real-World Benchmark (UCI-HAR, Subject-Wise Split)
+
+Measured end-to-end compression on the public **UCI HAR Dataset** (`10,299` windows across `30` subjects, `6` body accel/gyro channels, `T = 128` @ `50 Hz`, `6` activity classes: `walking`, `walking_upstairs`, `walking_downstairs`, `sitting`, `standing`, `laying`) using `configs/imu_esp32_uci_har.yaml` (`seed = 42`):
+
+- **Strict Subject-Wise Isolation**: `19` subjects (`6,445` windows) for training, `3` subjects (`1,088` windows) for validation, `2` subjects (`719` windows) for PTQ calibration, and `6` unseen subjects (`2,047` windows) for test evaluation, with per-channel z-score statistics fit strictly on the training split.
+- **Reproducibility**:
+
+```bash
+.venv/bin/python scripts/download_uci_har.py
+.venv/bin/python run_pipeline.py --config configs/imu_esp32_uci_har.yaml
+```
+
+| Stage          | Channels     |   Params |    MACs | Disk/Flash (KB)             | Peak SRAM (KB) | Test Acc (%) | Macro-F1 (%) |
+|----------------|--------------|----------|---------|-----------------------------|----------------|--------------|--------------|
+| FP32 Base      | [32, 64, 96] |   30,982 | 709,184 | 131.84 (base_fp32.pth)      |          16.00 |        90.82 |        91.54 |
+| Pruned         | [16, 32, 48] |    8,326 | 198,944 | 40.85 (pruned_model.pth)    |           8.00 |        25.11 |        12.78 |
+| Retrained      | [16, 32, 48] |    8,326 | 198,944 | 42.68 (retrained_model.pth) |           8.00 |        90.08 |        90.65 |
+| INT8 Quantized | [16, 32, 48] |    8,326 | 198,944 | 10.74 (model_int8.tflite)   |           2.00 |        89.64 |        90.26 |
+
+- **LiteRT (`ai-edge-litert`) INT8 Parity**: Direct execution of the exported `model_int8.tflite` (`10.74 KB` / `11,000` bytes, `model_data.{h,cc}`) over all `2,047` unseen-subject test windows achieves **89.15% Test Accuracy** and **89.75% Macro-F1**, with **93.50% top-1 prediction agreement** against PyTorch eager INT8 (`quantized_qat.pth`).
+- **Hardware Fit & Compression Summary**: Physical 50% channel pruning (`[32, 64, 96] -> [16, 32, 48]`) + KD recovery + INT8 QAT cuts parameters by **73.1%** (`30,982 -> 8,326`), MACs by **71.9%** (`709,184 -> 198,944`), Flash footprint to **10.74 KB** (`4.2%` of the 256 KB budget), and Peak INT8 SRAM to **2.00 KB** (`3.1%` of the 64 KB TFLM tensor arena cap) with only `-1.18%` PyTorch INT8 accuracy delta on unseen subjects.
+
+## Synthetic Compression Stress-Test (Pareto Frontier)
 
 ![Pareto Frontier](docs/assets/pareto_frontier.png)
 
-Automated sweep across structured pruning ratios `0.50 -> 0.85` (`round_to=2`, `min_channels=4` floor guard) on `configs/imu_esp32.yaml`, reusing `base_fp32.pth` and executing Stages 1 → 2 (KD) → 3 (PTQ + INT8 QAT) → 4 (Export):
+Automated **synthetic** 6-axis IMU (`5` classes with injected transient MEMS spikes) sweep across structured pruning ratios `0.50 -> 0.85` (`round_to=2`, `min_channels=4` floor guard) on `configs/imu_esp32.yaml`, reusing `base_fp32.pth` and executing Stages 1 → 2 (KD) → 3 (PTQ + INT8 QAT) → 4 (Export):
 
 | Prune Ratio    | Channels     |   Params |    MACs | Flash (KB)      | Peak SRAM (KB)   |   Pruned Acc (%) | Retrained FP32 (%)   | INT8 QAT (%)   |
 |----------------|--------------|----------|---------|-----------------|------------------|------------------|----------------------|----------------|
@@ -79,7 +106,8 @@ Automated sweep across structured pruning ratios `0.50 -> 0.85` (`round_to=2`, `
 
 | Profile | Target Hardware | Model / Runtime | Status |
 | :--- | :--- | :--- | :--- |
-| `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL | Active |
+| `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (Synthetic IMU) | Active |
+| `configs/imu_esp32_uci_har.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (UCI-HAR Subject-Wise) | Active |
 | `configs/gpu_sbc.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`) | Active |
 
 ## Edge GPU / SBC Benchmark (`gpu_sbc_v1`)
@@ -117,13 +145,17 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 .venv/bin/python -m models.imu_net
 .venv/bin/python -m models.vision_net
 
-# 4. Run full ESP32 compression & TFLM export pipeline
+# 4. Run full ESP32 compression & TFLM export pipeline (synthetic stress-test)
 .venv/bin/python run_pipeline.py --config configs/imu_esp32.yaml
 
-# 5. Run automated Pareto pruning & quantization stress-test sweep (ESP32)
+# 5. Download UCI-HAR (SHA-256 verified) and run real subject-wise ESP32 benchmark
+.venv/bin/python scripts/download_uci_har.py
+.venv/bin/python run_pipeline.py --config configs/imu_esp32_uci_har.yaml
+
+# 6. Run automated Pareto pruning & quantization stress-test sweep (ESP32)
 .venv/bin/python -m eval.pareto_sweep --config configs/imu_esp32.yaml
 
-# 6. Run full Edge GPU / SBC 2D vision compression & FP32/FP16/QDQ ONNX pipeline
+# 7. Run full Edge GPU / SBC 2D vision compression & FP32/FP16/QDQ ONNX pipeline
 .venv/bin/python run_pipeline.py --config configs/gpu_sbc.yaml
 ```
 
@@ -137,7 +169,7 @@ For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for
 
 ## Limitations
 
-- **Synthetic Datasets Pending Real Validation**: Built-in generators provide repeatable 6-axis IMU waveforms (5 classes with transient spikes) and 10-class RGB geometric patterns (with hot-pixel outliers). While CSV/NumPy (`IMUWindowDataset`) and NPZ/NumPy (`VisionTensorDataset`) loaders are ready for drop-in replacement, subject-wise cross-validation on real human-activity IMU recordings (e.g., UCI-HAR, WISDM) and real vision datasets (e.g., CIFAR-10) has not yet been executed.
+- **Synthetic Vision & Single-Seed Real IMU Validation**: Subject-wise validation on the real 30-subject UCI-HAR IMU dataset is documented above (`89.15%` LiteRT INT8 accuracy across `2,047` unseen-subject test windows). Built-in synthetic generators remain used for the ESP32 Pareto stress-test (`5` IMU classes with injected spikes) and Edge GPU/SBC 2D vision (`10` RGB classes with hot-pixel outliers), while external real vision datasets (e.g., CIFAR-10) remain future work.
 - **Host-Only Latency & No On-Device Power/Cycle Telemetry**: Physical ESP32-S3 / TFLM runtime latency, peak C++ `arena_used_bytes()`, power draw, and Jetson Orin Nano `trtexec` FP16/INT8 timings are outside this VM's hardware scope and must be profiled on target boards.
 - **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
@@ -147,6 +179,7 @@ For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for
 - **`v0.2.0-esp32-pipeline`**: End-to-end compression workflow (Stage 0 FP32 baseline, Stage 1 DepGraph structured pruning, Stage 2 KD recovery, Stage 3 BN-folded PTQ + INT8 QAT, Stage 4 ONNX/TFLite/C-array export, and automated cross-stage benchmarking).
 - **`v0.3.0-pareto-sweep`**: Automated pruning/quantization Pareto stress-test sweep (`0.50`–`0.85`), `min_channels` safety guard, and 2-panel Pareto frontier visualization.
 - **`v0.4.0-gpu-sbc`**: MIT license, target-aware model/dataloader factory dispatch, active `configs/gpu_sbc.yaml` profile (`EdgeVisionNet` 2D-CNN + synthetic RGB dataset), 2D structured pruning/`fbgemm` QAT, static FP32/FP16/INT8-QDQ ONNX exports, and ORT benchmarking.
+- **`v0.5.0`**: Subject-wise real IMU loaders (CSV, NPZ, UCI-HAR), checkpoint `schema_version 1.0` contract validation, `models/profiler.py`, LiteRT-verified TFLite FlatBuffer fixes, `ruff` CI linting, Macro-F1 / Confusion Matrix diagnostics, `configs/imu_esp32_uci_har.yaml`, and SHA-256 download helper.
 
 ## License
 
