@@ -454,7 +454,7 @@ def run_pareto_sweep(
         prune_m = stage1.run(run_cfg, run_mgr, data_bundle=data_bundle)
         retrain_m = stage2.run(run_cfg, run_mgr, data_bundle=data_bundle)
         quant_m = stage3.run(run_cfg, run_mgr, data_bundle=data_bundle)
-        export_m = stage4.run(run_cfg, run_mgr)
+        export_m = stage4.run(run_cfg, run_mgr, data_bundle=data_bundle)
 
         point: dict[str, Any] = {
             "target_ratio": ratio_val,

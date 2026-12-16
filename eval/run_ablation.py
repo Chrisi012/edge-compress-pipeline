@@ -272,6 +272,7 @@ def _configure_stage3_quant(
         if not updated_obs:
             q_cfg.setdefault("ptq", {})["observer"] = observer
 
+    q_cfg.setdefault("qat", {})["enabled"] = run_qat
     if not run_qat:
         for key in ("qat_epochs", "epochs", "num_epochs"):
             if key in q_cfg:
@@ -359,7 +360,8 @@ def _run_single_seed_ablation(
     seed_work_dir.mkdir(parents=True, exist_ok=True)
 
     seed_cfg = copy.deepcopy(cfg)
-    seed_cfg.setdefault("experiment", {})["seed"] = int(seed)
+    seed_cfg["dataset"].setdefault("split_seed", int(cfg["experiment"]["seed"]))
+    seed_cfg["experiment"]["seed"] = int(seed)
     seed_cfg["stages"]["prune"]["target_ratio"] = float(pruning_ratio)
     deterministic = bool(seed_cfg["experiment"].get("deterministic", True))
     target = str(seed_cfg["target"]["name"])
@@ -558,7 +560,7 @@ def _run_single_seed_ablation(
         export_cfg = copy.deepcopy(q_cfg)
         export_cfg.setdefault("stages", {}).setdefault("export_edge", {})["enabled"] = True
         set_deterministic_seed(seed, deterministic=deterministic)
-        export_metrics = STAGE4_MOD.run(export_cfg, q_mgr)
+        export_metrics = STAGE4_MOD.run(export_cfg, q_mgr, data_bundle=data_bundle)
         flash_kb = _extract_flash_kb(target, export_metrics, q_mgr.experiment_dir)
 
         rows.append(
@@ -589,6 +591,9 @@ def _run_single_seed_ablation(
 
     return {
         "seed": int(seed),
+        "split_seed": seed_cfg["dataset"]["split_seed"],
+        "order_seed": seed_cfg["experiment"].get("order_seed", seed),
+        "kd_minus_ce_pp": round(rows[3]["accuracy_pct"] - rows[2]["accuracy_pct"], 6),
         "pruned_arch_config": expected_arch,
         "rows": rows,
         "litert_verification": litert_verification,
@@ -710,6 +715,11 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
             )
 
     lines.append("")
+    lines.append("")
+    lines.append("### Paired KD minus CE accuracy (percentage points)")
+    for seed, result in report["per_seed"].items():
+        lines.append(f"- Seed {seed} (split {result['split_seed']}, order {result['order_seed']}) "
+                     f"{result['kd_minus_ce_pp']:+.3f} pp")
     return "\n".join(lines)
 
 
@@ -752,6 +762,8 @@ def run_ablation(
         )
 
     effective_seeds = [int(s) for s in seeds] if seeds else [int(exp_cfg["seed"])]
+    if len(set(effective_seeds)) != len(effective_seeds):
+        raise ValueError("Ablation seeds must be unique")
     for s in effective_seeds:
         if s < 0:
             raise ValueError(f"All seeds must be non-negative; got {s}")

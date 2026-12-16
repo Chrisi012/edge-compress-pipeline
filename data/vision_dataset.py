@@ -612,7 +612,8 @@ class RealVisionDatasetLoader:
 
 def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     """Build deterministic ``train``, ``val``, ``calibration``, and ``test`` DataLoaders."""
-    seed = int(cfg["experiment"]["seed"])
+    seed = int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]))
+    order_seed = int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]))
     data_cfg = cfg.get("data", {})
     source = str(data_cfg.get("source", "synthetic")).lower()
     ds_cfg = cfg["dataset"]
@@ -676,7 +677,7 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
         dataset = VisionTensorDataset(x_arr, y_arr, standardizer=standardizer)
         datasets[split_name] = dataset
         is_train = split_name == "train"
-        split_seed = seed + VISION_SPLIT_SEED_OFFSETS[split_name]
+        split_seed = order_seed + VISION_SPLIT_SEED_OFFSETS[split_name]
         loaders[split_name] = DataLoader(
             dataset,
             batch_size=batch_size,

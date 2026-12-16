@@ -79,6 +79,10 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"target.{budget_key} must be a positive number")
 
     dataset = cfg["dataset"]
+    for field, value in (("order_seed", exp.get("order_seed", exp["seed"])),
+                         ("split_seed", dataset.get("split_seed", exp["seed"]))):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{field} must be a non-negative integer")
     data_source_cfg = cfg.get("data", {})
     if not isinstance(data_source_cfg, dict):
         raise ValueError("data must be a mapping when provided")
@@ -216,6 +220,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError("stages.retrain.distillation.temperature must be > 0.0")
 
     ptq_cfg = stages["quantize_qat"].get("ptq", {})
+    batches = ptq_cfg.get("calibration_batches", 4)
+    if type(batches) is not int or batches < 0:
+        raise ValueError("calibration_batches must be a non-negative integer (0 means all)")
     observer = ptq_cfg.get("observer", "histogram")
     if observer not in VALID_PTQ_OBSERVERS:
         raise ValueError(

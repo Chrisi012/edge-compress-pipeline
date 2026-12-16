@@ -29,7 +29,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from data import build_dataloaders
 from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager
-from utils.reproducibility import set_deterministic_seed
+from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
     load_model_from_checkpoint,
@@ -115,6 +115,7 @@ def run(
     best_state_dict = copy.deepcopy(model.state_dict())
     history: list[dict[str, float | int]] = []
 
+    reset_training_rng(bundle.train_loader, seed)
     for epoch in range(1, epochs + 1):
         model.train()
         running_loss = 0.0

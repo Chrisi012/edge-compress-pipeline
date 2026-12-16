@@ -95,7 +95,7 @@ stages:
     fold_bn: true
     ptq:
       observer: histogram    # Options: minmax | histogram | percentile
-      calibration_batches: 4
+      calibration_batches: 0  # Consume all dedicated calibration windows/images
     qat:
       enabled: true
       epochs: 12

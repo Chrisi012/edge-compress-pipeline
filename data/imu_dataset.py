@@ -763,7 +763,8 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     Returns:
         ``IMUDataBundle`` containing datasets, loaders, and train-fitted standardizer.
     """
-    seed = int(cfg["experiment"]["seed"])
+    seed = int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]))
+    order_seed = int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]))
     ds_cfg = cfg["dataset"]
     data_cfg = cfg.get("data", {})
     source = str(data_cfg.get("source", ds_cfg.get("source", "synthetic"))).lower()
@@ -843,7 +844,7 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
         )
         datasets[split_name] = dataset
         is_train = split_name == "train"
-        split_seed = seed + SPLIT_SEED_OFFSETS[split_name]
+        split_seed = order_seed + SPLIT_SEED_OFFSETS[split_name]
         loaders[split_name] = DataLoader(
             dataset,
             batch_size=batch_size,

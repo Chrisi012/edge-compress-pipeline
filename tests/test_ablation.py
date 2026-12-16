@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import yaml
+from torch.utils.data import RandomSampler
 
 from eval.run_ablation import main as ablation_main
 from eval.run_ablation import run_ablation
@@ -122,11 +124,21 @@ def _shrink_cfg_for_smoke(cfg: dict, exp_name: str, *, qat_epochs: int = 2) -> d
     return out
 
 
-def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path) -> None:
+def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 7 configurations run on a shared pruned geometry and emit reports."""
     cfg = load_config("configs/imu_esp32.yaml")
     smoke_cfg = _shrink_cfg_for_smoke(cfg, exp_name="ablation_smoke_single", qat_epochs=2)
 
+    # Record real sampler permutations without substituting generated batches.
+    orders = []
+    original = RandomSampler.__iter__
+
+    def record_order(sampler):
+        indices = list(original(sampler))
+        orders.append(indices)
+        return iter(indices)
+
+    monkeypatch.setattr(RandomSampler, "__iter__", record_order)
     out_dir = tmp_path / "ablation_out"
     report = run_ablation(
         smoke_cfg,
@@ -155,6 +167,9 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path) ->
     ]
     assert loaded["configurations"] == expected_configs
     assert report["seeds"] == [42]
+    assert len(orders) == 8  # two epochs each of base, CE, KD, QAT
+    assert orders[2:4] == orders[4:6]
+    assert orders[2] != orders[3]
     assert loaded["pruned_arch_config"]["conv_channels"] == [16, 32, 48]
 
     seed_rows = loaded["per_seed"]["42"]["rows"]
@@ -250,7 +265,13 @@ def test_run_ablation_multi_seed_and_file_source_cli(tmp_path: Path) -> None:
     assert report["pruned_arch_config"]["conv_channels"] == [16, 32, 48]
 
     for seed_str in ("42", "123"):
-        rows = report["per_seed"][seed_str]["rows"]
+        result = report["per_seed"][seed_str]
+        rows = result["rows"]
+        assert result["split_seed"] == 42
+        assert result["order_seed"] == int(seed_str)
+        assert result["kd_minus_ce_pp"] == pytest.approx(
+            rows[3]["accuracy_pct"] - rows[2]["accuracy_pct"], abs=1e-6
+        )
         assert len(rows) == 7
         assert len({(r["params"], r["macs"]) for r in rows[1:]}) == 1
 

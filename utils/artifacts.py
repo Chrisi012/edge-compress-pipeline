@@ -166,6 +166,7 @@ def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
         splits[name] = {"samples": len(dataset), "sha256": digest.hexdigest()}
     return {
         "seed": cfg["experiment"]["seed"],
+        "order_seed": cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]),
         "split_seed": cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]),
         "dataset": cfg["dataset"]["type"],
         "source": cfg.get("data", {}).get("source", "synthetic"),

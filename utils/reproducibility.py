@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 from collections.abc import Callable
+from functools import partial
 
 import numpy as np
 import torch
@@ -62,10 +63,20 @@ def make_worker_init_fn(seed: int) -> Callable[[int], None]:
         DataLoader worker subprocesses.
     """
 
-    def _init_worker(worker_id: int) -> None:
-        worker_seed = (int(seed) + int(worker_id)) % (2**32)
-        random.seed(worker_seed)
-        np.random.seed(worker_seed)
-        torch.manual_seed(worker_seed)
+    return partial(_init_worker, seed=seed)
 
-    return _init_worker
+
+def _init_worker(worker_id: int, *, seed: int) -> None:
+    """A module-level initializer supports Windows spawn workers."""
+    worker_seed = (int(seed) + worker_id) % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+    torch.manual_seed(worker_seed)
+
+
+def reset_training_rng(loader: torch.utils.data.DataLoader, seed: int) -> None:
+    """Replay the same sampler stream and dropout sequence after model construction."""
+    if loader.generator is None:
+        raise ValueError("A dedicated training DataLoader generator is required")
+    loader.generator.manual_seed(loader.generator.initial_seed())
+    torch.manual_seed(seed)

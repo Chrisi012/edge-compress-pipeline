@@ -98,7 +98,7 @@ stages:
     fold_bn: true
     ptq:
       observer: percentile   # Clip satellite spectral outliers before computing INT8 scale
-      calibration_batches: 8
+      calibration_batches: 0  # Consume all dedicated calibration windows/images
     qat:
       enabled: true
       epochs: 6

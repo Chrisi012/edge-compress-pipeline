@@ -77,3 +77,19 @@ def test_parent_and_schema_required_on_resume(tmp_path: Path) -> None:
     torch.save(base, mgr.checkpoint_path("base_fp32.pth"))
     with pytest.raises(ValueError, match="provenance mismatch"):
         stage1.run(cfg, mgr, bundle)
+
+
+def test_training_order_independent_of_split_and_initialization() -> None:
+    cfg = load_config("configs/gpu_sbc.yaml")
+    cfg["dataset"].update(split_seed=17, splits=dict(train=50, val=10, calibration=10, test=10))
+    cfg["experiment"]["order_seed"] = 12
+    a = build_dataloaders(cfg)
+    cfg["experiment"]["seed"] += 1
+    b = build_dataloaders(cfg)
+    cfg["experiment"]["order_seed"] += 1
+    c = build_dataloaders(cfg)
+    assert torch.equal(a.datasets["train"].x, b.datasets["train"].x)
+    assert torch.equal(a.datasets["test"].x, c.datasets["test"].x)
+    order = list(a.train_loader.sampler)
+    assert order == list(b.train_loader.sampler)
+    assert order != list(c.train_loader.sampler)

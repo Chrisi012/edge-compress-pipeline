@@ -509,3 +509,18 @@ def test_litert_temporal_impulses_match_eager_padding() -> None:
             expected = ref.int_repr().numpy().transpose(0, 2, 1).astype(np.int16) - 128
             actual = interpreter.get_tensor(tensors[f"blocks.{i}.act"])
             np.testing.assert_allclose(actual[:, 0], expected, atol=1, rtol=0)
+
+
+def test_full_calibration_covers_last_subject_and_partial_batch() -> None:
+    for name in ("imu_esp32_uci_har", "gpu_sbc_eurosat"):
+        cfg = load_config(REPO_ROOT / "configs" / f"{name}.yaml")
+        assert cfg["stages"]["quantize_qat"]["ptq"]["calibration_batches"] == 0
+    data = torch.utils.data.TensorDataset(torch.randn(9, 6, 128), torch.arange(9) % 5)
+    data.subject_ids = np.array([26] * 8 + [13])
+    loader = torch.utils.data.DataLoader(data, batch_size=4)
+    for limit, subjects, count in [(2, [26], 8), (0, [13, 26], 9)]:
+        coverage = {}
+        stage3.calibrate_ptq(IMUNet(), loader, "minmax", limit, coverage=coverage)
+        assert coverage["subjects"] == subjects
+        assert coverage["samples"] == sum(coverage["class_counts"].values()) == count
+        assert coverage["available"] == 9

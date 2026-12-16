@@ -25,6 +25,7 @@ import copy
 import logging
 import warnings
 from collections.abc import Sequence
+from itertools import islice
 from typing import Any
 
 import torch
@@ -50,7 +51,7 @@ from torch.utils.data import DataLoader
 from data import build_dataloaders
 from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager, validate_checkpoint_contract
-from utils.reproducibility import set_deterministic_seed
+from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
     load_model_from_checkpoint,
@@ -222,6 +223,7 @@ def calibrate_ptq(
     calibration_batches: int = 4,
     backend: str = "qnnpack",
     fold_bn: bool = True,
+    coverage: dict[str, Any] | None = None,
 ) -> nn.Module:
     """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
     resolved_backend = resolve_quantization_backend(backend)
@@ -235,10 +237,24 @@ def calibrate_ptq(
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(ptq_model, inplace=True)
         with torch.no_grad():
-            for batch_idx, (x_batch, _) in enumerate(calibration_loader):
-                if calibration_batches > 0 and batch_idx >= calibration_batches:
-                    break
+            samples = batches = 0
+            counts: dict[int, int] = {}
+            for x_batch, labels in islice(calibration_loader, calibration_batches or None):
                 _ = ptq_model(x_batch.cpu())
+                samples += len(x_batch)
+                batches += 1
+                if coverage is not None:
+                    for label in labels.tolist():
+                        counts[label] = counts.get(label, 0) + 1
+            if not samples:
+                raise ValueError("Empty PTQ calibration split")
+            if coverage is not None:
+                coverage.update(samples=samples, batches=batches, class_counts=counts)
+                dataset = calibration_loader.dataset
+                coverage["available"] = len(dataset)
+                ids = getattr(dataset, "subject_ids", None)
+                if ids is not None and isinstance(calibration_loader.sampler, torch.utils.data.SequentialSampler):
+                    coverage["subjects"] = sorted(set(ids[:samples].tolist()))
         return convert(ptq_model.eval(), inplace=False)
 
 
@@ -408,7 +424,9 @@ def run(
     profile = profile_model(build_model(arch_config), input_shape=bundle.input_shape)
 
     # Diagnostic PTQ comparison: MinMax (spike-sensitive) vs configured observer
+    coverage: dict[str, Any] = {}
     ptq_minmax = calibrate_ptq(
+        coverage=coverage,
         fp32_model=fp32_model,
         calibration_loader=bundle.calibration_loader,
         observer_type="minmax",
@@ -461,9 +479,7 @@ def run(
         # Warm up activation/weight observers on calibration split before STE training
         qat_model.eval()
         with torch.no_grad():
-            for batch_idx, (x_batch, _) in enumerate(bundle.calibration_loader):
-                if calibration_batches > 0 and batch_idx >= calibration_batches:
-                    break
+            for x_batch, _ in islice(bundle.calibration_loader, calibration_batches or None):
                 _ = qat_model(x_batch.cpu())
 
         qat_epochs = int(qat_cfg.get("epochs", 12))
@@ -478,6 +494,7 @@ def run(
         best_val_loss = float("inf")
         best_int8_model: nn.Module | None = None
 
+        reset_training_rng(bundle.train_loader, seed)
         for epoch in range(1, qat_epochs + 1):
             qat_model.train()
             if epoch > freeze_bn_after:
@@ -581,6 +598,7 @@ def run(
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,
         "ptq_comparison": ptq_comparison,
+        "calibration_coverage": coverage,
         "quant_params": quant_params,
         "folded_fp32_state_dict": folded_fp32_sd,
         "history": qat_history,
@@ -610,6 +628,7 @@ def run(
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,
         "ptq_comparison": ptq_comparison,
+        "calibration_coverage": coverage,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
         "test_accuracy": float(test_final["accuracy"]),
