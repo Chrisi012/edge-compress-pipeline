@@ -52,6 +52,9 @@ logs/
 *.pb
 *.bin
 
+# Downloaded raw external datasets
+data/raw/
+
 # Editor / OS metadata
 .DS_Store
 .vscode/
