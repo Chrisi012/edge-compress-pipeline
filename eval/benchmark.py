@@ -15,6 +15,7 @@ reports:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
 import time
 from collections.abc import Sequence
@@ -222,6 +223,106 @@ def _paired_logits(reference: np.ndarray, candidate: np.ndarray, labels: np.ndar
         "disagreements": int(np.count_nonzero(a != b)),
         "reference_only_correct": int(np.sum((a == labels) & (b != labels))),
         "candidate_only_correct": int(np.sum((b == labels) & (a != labels))),
+    }
+
+
+@torch.inference_mode()
+def verify_tflite_litert(
+    tflite_path: Path,
+    data_loader: Any,
+    num_classes: int,
+    class_names: Sequence[str],
+    reference_preds: Sequence[int] | None = None,
+    *,
+    reference_model: nn.Module | None = None,
+) -> dict[str, Any]:
+    """Evaluate an exported INT8 ``.tflite`` FlatBuffer with ``ai_edge_litert``.
+
+    Converts PyTorch ``(B, C, T)`` batches into quantized ``int8`` tensors of
+    shape ``[1, 1, T, C]`` matching Stage 4's NHWC FlatBuffer input layout, and
+    compares argmax predictions against ``y_true`` and optional PyTorch INT8
+    reference predictions.
+
+    Args:
+        tflite_path: Path to ``model_int8.tflite``.
+        data_loader: Test ``DataLoader`` yielding ``(x, y)`` batches.
+        num_classes: Number of classes ``K``.
+        class_names: Ordered class names of length ``K``.
+        reference_preds: Optional PyTorch INT8 predicted class indices aligned
+            with ``data_loader`` sample order for parity measurement.
+        reference_model: Eager INT8 model for paired comparisons on the same inputs.
+
+    Returns:
+        Dictionary containing LiteRT verification status, accuracy (%),
+        Macro-F1 (%), sample count, and PyTorch INT8 top-1 agreement (%).
+    """
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        return {"verified": False, "reason": "ai_edge_litert not installed"}
+
+    if not tflite_path.exists():
+        return {"verified": False, "reason": f"missing tflite artifact: {tflite_path}"}
+
+    from ai_edge_litert.interpreter import Interpreter
+
+    interpreter = Interpreter(model_path=str(tflite_path))
+    interpreter.allocate_tensors()
+    in_details = interpreter.get_input_details()[0]
+    out_details = interpreter.get_output_details()[0]
+
+    for tensor in (in_details, out_details):
+        scale, _ = tensor["quantization"]
+        if tensor["dtype"] != np.int8 or not np.isfinite(scale) or scale <= 0:
+            raise ValueError("Expected INT8 LiteRT I/O with positive quantization scales")
+    in_scale, in_zp = in_details["quantization"]
+    out_scale, out_zp = out_details["quantization"]
+    eager_batches: list[np.ndarray] = []
+    litert_logits: list[np.ndarray] = []
+    y_true: list[int] = []
+
+    for inputs, targets in data_loader:
+        if reference_model is not None:
+            eager_batches.append(reference_model(inputs).cpu().numpy())
+        y_true.extend(targets.view(-1).cpu().tolist())
+        # NCT -> NHWC [1, 1, T, C] for each window.
+        windows = inputs.cpu().numpy().transpose(0, 2, 1)
+        quantized = np.clip(np.rint(windows / in_scale) + in_zp, -128, 127).astype(np.int8)
+        for window in quantized:
+            interpreter.set_tensor(in_details["index"], window[None, None, :, :])
+            interpreter.invoke()
+            yq = interpreter.get_tensor(out_details["index"])
+            litert_logits.append((yq.astype(np.float32) - out_zp) * out_scale)
+
+    if not litert_logits:
+        raise ValueError("Cannot verify LiteRT on an empty test split")
+    logits = np.concatenate(litert_logits)
+    y_pred_litert = logits.argmax(axis=1)
+    diag = compute_classification_metrics(
+        y_true=y_true,
+        y_pred=y_pred_litert,
+        num_classes=num_classes,
+        class_names=class_names,
+    )
+
+    agreement_pct: float | None = None
+    parity = None
+    if eager_batches:
+        parity = _paired_logits(np.concatenate(eager_batches), logits, np.asarray(y_true))
+        agreement_pct = parity["top1_agreement_pct"]
+    elif reference_preds is not None:
+        if len(reference_preds) != len(y_true):
+            raise ValueError("LiteRT and reference sample counts differ")
+        agreement_pct = float(100 * np.mean(np.asarray(reference_preds) == y_pred_litert))
+
+    return {
+        "verified": True,
+        "parity": parity,
+        "tflite_path": str(tflite_path),
+        "input_shape": [int(v) for v in in_details["shape"]],
+        "output_shape": [int(v) for v in out_details["shape"]],
+        "num_samples": len(y_true),
+        "accuracy_pct": float(diag["accuracy"]) * 100.0,
+        "macro_f1_pct": float(diag["macro_f1"]) * 100.0,
+        "pytorch_int8_agreement_pct": agreement_pct,
     }
 
 
@@ -442,6 +543,7 @@ def run(
     last_arch_config: dict[str, Any] | None = None
     last_profile: Any | None = None
     references = None
+    litert = None
 
     for label, stage_key, is_quantized in stage_specs:
         ckpt_name = str(stages_cfg[stage_key]["checkpoint_name"])
@@ -475,6 +577,11 @@ def run(
             if target_name != "gpu_sbc" and verified_export(tflite_path):
                 disk_flash_kb = tflite_path.stat().st_size / 1024.0
                 size_source = "model_int8.tflite"
+                litert = verify_tflite_litert(
+                    tflite_path, bundle.test_loader, num_classes, class_names,
+                    reference_model=eval_model.eval(),
+                )
+                litert["peak_adjacent_int8_bytes"] = export["tflite"]["peak_adjacent_int8_bytes"]
             else:
                 disk_flash_kb = ckpt_path.stat().st_size / 1024.0
                 size_source = ckpt_name
@@ -667,6 +774,20 @@ def run(
         "stages": records,
         "markdown_table": markdown_table,
     }
+    if litert is not None:
+        report["litert_verification"] = litert
+        if litert["verified"]:
+            diagnostics_md += (
+                f"\n\nLiteRT on {litert['num_samples']} windows scored "
+                f"{litert['accuracy_pct']:.2f}% accuracy and {litert['macro_f1_pct']:.2f}% macro-F1. "
+                f"Top-1 agreement with eager INT8 was {litert['pytorch_int8_agreement_pct']:.2f}%."
+            )
+        else:
+            diagnostics_md += f"\n\nLiteRT verification skipped ({litert['reason']})."
+        diagnostics_md += (
+            f" Padded INT8 adjacent tensors peak at {litert['peak_adjacent_int8_bytes']} bytes "
+            "(analytical estimate excluding allocator and scratch space)."
+        )
     artifact_mgr.save_metrics(report_json_name, report)
 
     md_path = artifact_mgr.experiment_dir / report_md_name

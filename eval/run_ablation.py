@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import copy
 import importlib
-import importlib.util
 import json
 import math
 import shutil
@@ -32,12 +31,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
 from data import build_dataloaders
-from eval.benchmark import compute_classification_metrics
+from eval.benchmark import compute_classification_metrics, verify_tflite_litert
 from models import build_model
 from models.profiler import profile_model
 from utils.artifacts import StageArtifactManager
@@ -89,112 +87,6 @@ def _evaluate_model_with_preds(
         class_names=class_names,
     )
     return diag, y_true, y_pred
-
-
-def verify_tflite_litert(
-    tflite_path: Path,
-    data_loader: DataLoader,
-    num_classes: int,
-    class_names: Sequence[str],
-    reference_preds: Sequence[int] | None = None,
-) -> dict[str, Any]:
-    """Evaluate an exported INT8 ``.tflite`` FlatBuffer with ``ai_edge_litert``.
-
-    Converts PyTorch ``(B, C, T)`` batches into quantized ``int8`` tensors of
-    shape ``[1, 1, T, C]`` matching Stage 4's NHWC FlatBuffer input layout, and
-    compares argmax predictions against ``y_true`` and optional PyTorch INT8
-    reference predictions.
-
-    Args:
-        tflite_path: Path to ``model_int8.tflite``.
-        data_loader: Test ``DataLoader`` yielding ``(x, y)`` batches.
-        num_classes: Number of classes ``K``.
-        class_names: Ordered class names of length ``K``.
-        reference_preds: Optional PyTorch INT8 predicted class indices aligned
-            with ``data_loader`` sample order for parity measurement.
-
-    Returns:
-        Dictionary containing LiteRT verification status, accuracy (%),
-        Macro-F1 (%), sample count, and PyTorch INT8 top-1 agreement (%).
-    """
-    if importlib.util.find_spec("ai_edge_litert") is None:
-        return {"verified": False, "reason": "ai_edge_litert not installed"}
-
-    if not tflite_path.exists():
-        return {"verified": False, "reason": f"missing tflite artifact: {tflite_path}"}
-
-    from ai_edge_litert.interpreter import Interpreter
-
-    interpreter = Interpreter(model_path=str(tflite_path))
-    interpreter.allocate_tensors()
-    in_details = interpreter.get_input_details()[0]
-    out_details = interpreter.get_output_details()[0]
-
-    in_scale, in_zp = in_details.get("quantization", (0.0, 0))
-    if in_scale == 0.0 and "quantization_parameters" in in_details:
-        scales = in_details["quantization_parameters"].get("scales", [])
-        zps = in_details["quantization_parameters"].get("zero_points", [])
-        if len(scales) > 0:
-            in_scale = float(scales[0])
-        if len(zps) > 0:
-            in_zp = int(zps[0])
-
-    out_scale, out_zp = out_details.get("quantization", (1.0, 0))
-    if out_scale == 0.0 and "quantization_parameters" in out_details:
-        scales = out_details["quantization_parameters"].get("scales", [])
-        zps = out_details["quantization_parameters"].get("zero_points", [])
-        if len(scales) > 0:
-            out_scale = float(scales[0])
-        if len(zps) > 0:
-            out_zp = int(zps[0])
-
-    y_true: list[int] = []
-    y_pred_litert: list[int] = []
-
-    for inputs, targets in data_loader:
-        x_np = inputs.detach().cpu().numpy().astype(np.float32)
-        t_np = targets.view(-1).detach().cpu().numpy().tolist()
-        for i in range(x_np.shape[0]):
-            xi = x_np[i : i + 1]
-            # (1, C, T) -> NHWC [1, 1, T, C] int8
-            if in_scale > 0.0:
-                xq = np.clip(np.round(xi / in_scale) + in_zp, -128, 127).astype(np.int8)
-            else:
-                xq = np.clip(np.round(xi), -128, 127).astype(np.int8)
-            if xq.ndim == 3:
-                xq_nhwc = xq[:, None, :, :].transpose(0, 1, 3, 2)
-            else:
-                xq_nhwc = xq
-
-            interpreter.set_tensor(in_details["index"], xq_nhwc)
-            interpreter.invoke()
-            yq = interpreter.get_tensor(out_details["index"])
-            logits = (yq.astype(np.float32) - float(out_zp)) * float(out_scale)
-            y_pred_litert.append(int(np.argmax(logits, axis=-1).reshape(-1)[0]))
-            y_true.append(int(t_np[i]))
-
-    diag = compute_classification_metrics(
-        y_true=y_true,
-        y_pred=y_pred_litert,
-        num_classes=num_classes,
-        class_names=class_names,
-    )
-
-    agreement_pct: float | None = None
-    if reference_preds is not None and len(reference_preds) == len(y_pred_litert) and y_pred_litert:
-        matches = sum(int(a == b) for a, b in zip(reference_preds, y_pred_litert))
-        agreement_pct = 100.0 * matches / len(y_pred_litert)
-
-    return {
-        "verified": True,
-        "tflite_path": str(tflite_path),
-        "input_shape": [int(v) for v in in_details["shape"]],
-        "output_shape": [int(v) for v in out_details["shape"]],
-        "num_samples": len(y_true),
-        "accuracy_pct": float(diag["accuracy"]) * 100.0,
-        "macro_f1_pct": float(diag["macro_f1"]) * 100.0,
-        "pytorch_int8_agreement_pct": agreement_pct,
-    }
 
 
 def _configure_stage2_kd(cfg: dict[str, Any], *, kd_enabled: bool) -> dict[str, Any]:

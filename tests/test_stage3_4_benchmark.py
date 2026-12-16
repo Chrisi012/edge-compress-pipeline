@@ -341,6 +341,16 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
     assert int8_row["peak_sram_kb"] == 2.0
     assert int8_row["size_source"] == "model_int8.tflite"
 
+    litert = report["litert_verification"]
+    assert litert["peak_adjacent_int8_bytes"] == 2112
+    assert "LiteRT" in md_text
+    if importlib.util.find_spec("ai_edge_litert") is not None:
+        assert litert["verified"]
+        assert litert["num_samples"] == litert["parity"]["samples"] == 150
+        assert litert["pytorch_int8_agreement_pct"] >= 95.0
+    else:
+        assert not litert["verified"]
+
     # Resume path: disable all stages and re-run benchmark only
     ckpt_mtimes = {
         name: mgr.checkpoint_path(name).stat().st_mtime_ns
