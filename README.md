@@ -84,6 +84,27 @@ Measured end-to-end compression on the public **UCI HAR Dataset** (`10,299` wind
 - **LiteRT (`ai-edge-litert`) INT8 Parity**: Direct execution of the exported `model_int8.tflite` (`10.74 KB` / `11,000` bytes, `model_data.{h,cc}`) over all `2,047` unseen-subject test windows achieves **89.15% Test Accuracy** and **89.75% Macro-F1**, with **93.50% top-1 prediction agreement** against PyTorch eager INT8 (`quantized_qat.pth`).
 - **Hardware Fit & Compression Summary**: Physical 50% channel pruning (`[32, 64, 96] -> [16, 32, 48]`) + KD recovery + INT8 QAT cuts parameters by **73.1%** (`30,982 -> 8,326`), MACs by **71.9%** (`709,184 -> 198,944`), Flash footprint to **10.74 KB** (`4.2%` of the 256 KB budget), and Peak INT8 SRAM to **2.00 KB** (`3.1%` of the 64 KB TFLM tensor arena cap) with only `-1.18%` PyTorch INT8 accuracy delta on unseen subjects.
 
+### Ablation Study Table (UCI-HAR, Subject-Wise Split)
+
+Controlled 3-seed (`42, 123, 999`) ablation sharing identical Stage 0 baseline and Stage 1 50%-pruned checkpoints (`[16, 32, 48]`, `mean ± std` across seeds):
+
+```bash
+.venv/bin/python -m eval.run_ablation --config configs/imu_esp32_uci_har.yaml --pruning-ratio 0.50 --seeds 42 123 999
+```
+
+| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline FP32 | 30,982 | 709,184 | 131.84 | 16.00 | 91.21 ± 0.42 | 91.91 ± 0.39 | 0.00% |
+| + Structured Pruning | 8,326 | 198,944 | 40.87 ± 0.03 | 8.00 | 33.58 ± 6.92 | 21.13 ± 6.65 | -57.63 ± 6.52% |
+| + Retrain (CE only, KD disabled) | 8,326 | 198,944 | 42.68 | 8.00 | 89.77 ± 0.61 | 90.46 ± 0.54 | -1.43 ± 0.20% |
+| + Retrain (CE + KD) | 8,326 | 198,944 | 42.68 | 8.00 | 89.61 ± 0.36 | 90.30 ± 0.25 | -1.60 ± 0.51% |
+| + PTQ INT8 (MinMax) | 8,326 | 198,944 | 10.74 | 2.00 | 87.72 ± 1.19 | 88.38 ± 1.16 | -3.48 ± 0.86% |
+| + PTQ INT8 (Histogram) | 8,326 | 198,944 | 10.74 | 2.00 | 87.93 ± 1.25 | 88.57 ± 1.21 | -3.27 ± 0.88% |
+| + QAT INT8 | 8,326 | 198,944 | 10.74 | 2.00 | 89.12 ± 1.36 | 89.81 ± 1.25 | -2.08 ± 1.10% |
+
+- **3-Seed LiteRT (`.tflite` INT8) Verification (`2,047` test samples, `[1, 1, 128, 6]` `int8`)**: Seed `42` (`90.62%` Acc, `91.19%` Macro-F1, `93.75%` PyTorch INT8 agreement), Seed `123` (`87.25%` Acc, `88.01%` Macro-F1, `93.84%` agreement), Seed `999` (`89.50%` Acc, `90.13%` Macro-F1, `93.50%` agreement).
+- **Ablation Takeaways**: Retraining recovers `+56.19` pp (CE-only) / `+56.03` pp (CE+KD, cutting cross-seed σ from `0.61` to `0.36`) after 50% channel pruning, Histogram PTQ outperforms MinMax by `+0.21` pp without QAT, and INT8 QAT recovers `+1.19` pp over Histogram PTQ back to `89.12 ± 1.36%` (`-2.08%` vs. 4×-larger FP32 baseline).
+
 ## Synthetic Compression Stress-Test (Pareto Frontier)
 
 ![Pareto Frontier](docs/assets/pareto_frontier.png)
