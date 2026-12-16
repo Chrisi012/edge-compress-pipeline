@@ -2,11 +2,11 @@
 
 Standalone ESP-IDF (`>= 5.0`) firmware project demonstrating on-device INT8 inference of pruned + QAT-trained `IMUNet` models using Espressif's [`espressif/esp-tflite-micro`](https://components.registry.espressif.com/components/espressif/esp-tflite-micro) component.
 
-## Features Verified on Device
+## Firmware checks (hardware measurements pending)
 
-1. **Minimal Operator Footprint**: Registers only the 6 operators required by `IMUNet` via `tflite::MicroMutableOpResolver<6>` (`Conv2D`, `AveragePool2D`, `FullyConnected`, `Reshape`, `Quantize`, `Dequantize`) — avoiding `AllOpsResolver` bloat.
+1. **Minimal Operator Footprint**: Registers the five operator types in the padded IMU graph via `tflite::MicroMutableOpResolver<5>` (`Pad`, `Conv2D`, `AveragePool2D`, `FullyConnected`, `Reshape`) — avoiding `AllOpsResolver` bloat.
 2. **Exact TFLM Memory Telemetry**: Allocates tensors inside a 16-byte aligned static `tensor_arena` and prints exact `interpreter.arena_used_bytes()`.
-3. **Bit-for-Bit Parity Check**: Runs the exported golden test window (`test_sample.h`) and asserts predicted class and INT8 logits match `kTestSampleExpectedClass` / `kTestSampleExpectedLogitsInt8`.
+3. **Golden check** verifies I/O quantization and class agreement. LiteRT reference logits must agree within one INT8 step. The PyTorch fallback warns and checks the class only. Generate deployment headers with LiteRT installed.
 4. **Latency Benchmark**: Executes 50 timed inferences via `esp_timer_get_time()` and prints `min`, `p50`, `p95`, and `max` latency in microseconds (`us`).
 5. **Optional Live MPU-6050 Sensor Streaming (`#define USE_LIVE_MPU6050 1`)**: Captures 6-axis IMU windows over I2C, normalizes using train-split statistics (`sensor_params.h`), and quantizes directly into `int8_t` via `input->params.scale` and `input->params.zero_point`.
 
@@ -63,6 +63,16 @@ idf.py -p /dev/ttyUSB0 flash monitor
 ---
 
 ## 3. Optional Live MPU-6050 I2C Wiring (`USE_LIVE_MPU6050 1`)
+
+Mount the IMU at the waist, aligned to the training axes. The signed, one-based
+`dataset.sensor_axes` maps sensor axes into model X/Y/Z for both sensors. For example,
+`[2, -1, 3]` means Y, negative X, Z. Start at rest so the gravity estimate initializes
+correctly. UCI-HAR uses a continuous causal 0.3 Hz gravity estimator in g and converts
+degrees/s to radians/s at 50 Hz. This approximates the dataset's offline filtering.
+Validate against labeled board recordings before relying on live accuracy. The synthetic
+profile retains gravity and degrees/s at 100 Hz. Set the FreeRTOS tick rate to an integer
+multiple of the sampling frequency. Inference and logging must finish before the next tick
+deadline to maintain uniform sampling.
 
 Set `#define USE_LIVE_MPU6050 1` in `main/main.cpp` and wire an MPU-6050 IMU (`0x68` address, 3.3V logic):
 

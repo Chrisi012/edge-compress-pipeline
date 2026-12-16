@@ -15,6 +15,7 @@ reports:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
 import time
 from collections.abc import Sequence
@@ -29,7 +30,7 @@ from tabulate import tabulate
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, file_sha256
 from utils.reproducibility import set_deterministic_seed
 from utils.training import load_model_from_checkpoint
 
@@ -208,16 +209,139 @@ def measure_cpu_latency_ms(
     }
 
 
+def _paired_logits(reference: np.ndarray, candidate: np.ndarray, labels: np.ndarray) -> dict[str, Any]:
+    """Quantify drift and prediction changes on the exact same ordered inputs."""
+    if reference.shape != candidate.shape or not np.isfinite(candidate).all() or not np.isfinite(reference).all():
+        raise ValueError("Invalid paired logits")
+    diff = np.abs(reference - candidate)
+    a, b = reference.argmax(1), candidate.argmax(1)
+    return {
+        "samples": len(labels),
+        "max_abs_diff": float(diff.max()),
+        "mean_abs_diff": float(diff.mean()),
+        "top1_agreement_pct": float(100 * np.mean(a == b)),
+        "disagreements": int(np.count_nonzero(a != b)),
+        "reference_only_correct": int(np.sum((a == labels) & (b != labels))),
+        "candidate_only_correct": int(np.sum((b == labels) & (a != labels))),
+    }
+
+
+@torch.inference_mode()
+def verify_tflite_litert(
+    tflite_path: Path,
+    data_loader: Any,
+    num_classes: int,
+    class_names: Sequence[str],
+    reference_preds: Sequence[int] | None = None,
+    *,
+    reference_model: nn.Module | None = None,
+) -> dict[str, Any]:
+    """Evaluate an exported INT8 ``.tflite`` FlatBuffer with ``ai_edge_litert``.
+
+    Converts PyTorch ``(B, C, T)`` batches into quantized ``int8`` tensors of
+    shape ``[1, 1, T, C]`` matching Stage 4's NHWC FlatBuffer input layout, and
+    compares argmax predictions against ``y_true`` and optional PyTorch INT8
+    reference predictions.
+
+    Args:
+        tflite_path: Path to ``model_int8.tflite``.
+        data_loader: Test ``DataLoader`` yielding ``(x, y)`` batches.
+        num_classes: Number of classes ``K``.
+        class_names: Ordered class names of length ``K``.
+        reference_preds: Optional PyTorch INT8 predicted class indices aligned
+            with ``data_loader`` sample order for parity measurement.
+        reference_model: Eager INT8 model for paired comparisons on the same inputs.
+
+    Returns:
+        Dictionary containing LiteRT verification status, accuracy (%),
+        Macro-F1 (%), sample count, and PyTorch INT8 top-1 agreement (%).
+    """
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        return {"verified": False, "reason": "ai_edge_litert not installed"}
+
+    if not tflite_path.exists():
+        return {"verified": False, "reason": f"missing tflite artifact: {tflite_path}"}
+
+    from ai_edge_litert.interpreter import Interpreter
+
+    interpreter = Interpreter(model_path=str(tflite_path))
+    interpreter.allocate_tensors()
+    in_details = interpreter.get_input_details()[0]
+    out_details = interpreter.get_output_details()[0]
+
+    for tensor in (in_details, out_details):
+        scale, _ = tensor["quantization"]
+        if tensor["dtype"] != np.int8 or not np.isfinite(scale) or scale <= 0:
+            raise ValueError("Expected INT8 LiteRT I/O with positive quantization scales")
+    in_scale, in_zp = in_details["quantization"]
+    out_scale, out_zp = out_details["quantization"]
+    eager_batches: list[np.ndarray] = []
+    litert_logits: list[np.ndarray] = []
+    y_true: list[int] = []
+
+    for inputs, targets in data_loader:
+        if reference_model is not None:
+            eager_batches.append(reference_model(inputs).cpu().numpy())
+        y_true.extend(targets.view(-1).cpu().tolist())
+        # NCT -> NHWC [1, 1, T, C] for each window.
+        windows = inputs.cpu().numpy().transpose(0, 2, 1)
+        quantized = np.clip(np.rint(windows / in_scale) + in_zp, -128, 127).astype(np.int8)
+        for window in quantized:
+            interpreter.set_tensor(in_details["index"], window[None, None, :, :])
+            interpreter.invoke()
+            yq = interpreter.get_tensor(out_details["index"])
+            litert_logits.append((yq.astype(np.float32) - out_zp) * out_scale)
+
+    if not litert_logits:
+        raise ValueError("Cannot verify LiteRT on an empty test split")
+    logits = np.concatenate(litert_logits)
+    y_pred_litert = logits.argmax(axis=1)
+    diag = compute_classification_metrics(
+        y_true=y_true,
+        y_pred=y_pred_litert,
+        num_classes=num_classes,
+        class_names=class_names,
+    )
+
+    agreement_pct: float | None = None
+    parity = None
+    if eager_batches:
+        parity = _paired_logits(np.concatenate(eager_batches), logits, np.asarray(y_true))
+        agreement_pct = parity["top1_agreement_pct"]
+    elif reference_preds is not None:
+        if len(reference_preds) != len(y_true):
+            raise ValueError("LiteRT and reference sample counts differ")
+        agreement_pct = float(100 * np.mean(np.asarray(reference_preds) == y_pred_litert))
+
+    return {
+        "verified": True,
+        "parity": parity,
+        "tflite_path": str(tflite_path),
+        "input_shape": [int(v) for v in in_details["shape"]],
+        "output_shape": [int(v) for v in out_details["shape"]],
+        "num_samples": len(y_true),
+        "accuracy_pct": float(diag["accuracy"]) * 100.0,
+        "macro_f1_pct": float(diag["macro_f1"]) * 100.0,
+        "pytorch_int8_agreement_pct": agreement_pct,
+    }
+
+
+@torch.inference_mode()
 def evaluate_onnx_classifier(
     onnx_path: Path,
     data_loader: Any,
     input_dtype: np.dtype[Any] = _FLOAT32_DTYPE,
     num_classes: int | None = None,
     class_names: Sequence[str] | None = None,
+    *,
+    references: tuple[nn.Module, nn.Module] | None = None,
+    signed_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a static batch-1 ONNX classifier sample-by-sample with ORT."""
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
+    signed = ort.InferenceSession(str(signed_path), providers=["CPUExecutionProvider"]) if signed_path else None
+    eager_logits, wrapper_logits, ort_logits, signed_logits = [], [], [], []
     y_true_list: list[int] = []
     y_pred_list: list[int] = []
     inferred_classes: int | None = int(num_classes) if num_classes is not None else None
@@ -227,6 +351,14 @@ def evaluate_onnx_classifier(
         y_np = targets.detach().cpu().numpy()
         for i in range(x_np.shape[0]):
             logits = session.run(None, {input_name: x_np[i : i + 1]})[0]
+            if references is not None:
+                eager, wrapper = references
+                sample = inputs[i : i + 1].cpu()
+                eager_logits.append(eager(sample).numpy())
+                wrapper_logits.append(wrapper(sample).numpy())
+                ort_logits.append(logits)
+                if signed is not None:
+                    signed_logits.append(signed.run(None, {input_name: x_np[i : i + 1]})[0])
             if inferred_classes is None:
                 inferred_classes = int(logits.shape[1])
             pred = int(np.argmax(logits, axis=1)[0])
@@ -242,6 +374,21 @@ def evaluate_onnx_classifier(
         num_classes=inferred_classes,
         class_names=class_names,
     )
+    if references is not None:
+        labels = np.asarray(y_true_list)
+        ref, fake, exported = map(np.concatenate, (eager_logits, wrapper_logits, ort_logits))
+        diag["parity"] = {
+            "eager_vs_wrapper": _paired_logits(ref, fake, labels),
+            "wrapper_vs_ort": _paired_logits(fake, exported, labels),
+            "eager_vs_ort": _paired_logits(ref, exported, labels),
+        }
+        if signed_logits:
+            candidate = np.concatenate(signed_logits)
+            diag["parity"]["eager_vs_symmetric_ort"] = {
+                **_paired_logits(ref, candidate, labels),
+                "accuracy_pct": float(100 * np.mean(candidate.argmax(1) == labels)),
+                "runtime": "onnxruntime_cpu",
+            }
     diag["total_samples"] = float(diag["total_samples"])
     return diag
 
@@ -357,6 +504,19 @@ def run(
 
     target_name = str(cfg.get("target", {}).get("name", "esp32"))
     bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, bundle)
+    export_name = cfg["stages"]["export_edge"]["metrics_name"]
+    export = artifact_mgr.load_metrics(export_name) if artifact_mgr.metrics_exists(export_name) else {}
+
+    def verified_export(path: Path) -> bool:
+        if not path.is_file() or path.name not in export.get("artifact_sha256", {}):
+            return False
+        source = artifact_mgr.checkpoint_path(cfg["stages"]["quantize_qat"]["checkpoint_name"])
+        if (not source.is_file() or export.get("source_sha256") != file_sha256(source)
+                or export["artifact_sha256"][path.name] != file_sha256(path)):
+            raise ValueError(f"Export provenance mismatch for {path.name}. Rerun Stage 4.")
+        return True
+
     num_classes = int(cfg["dataset"]["num_classes"])
     raw_names = tuple(
         getattr(bundle, "class_names", ()) or cfg["dataset"].get("class_names", ()) or ()
@@ -382,6 +542,8 @@ def run(
     stages_cfg = cfg["stages"]
     last_arch_config: dict[str, Any] | None = None
     last_profile: Any | None = None
+    references = None
+    litert = None
 
     for label, stage_key, is_quantized in stage_specs:
         ckpt_name = str(stages_cfg[stage_key]["checkpoint_name"])
@@ -402,12 +564,24 @@ def run(
 
         if is_quantized:
             eval_model = load_quantized_model_from_checkpoint(ckpt)
+            if target_name == "gpu_sbc":
+                stage4 = importlib.import_module("stages.4_export_edge")
+                wrapper = stage4.FoldedQDQVisionNet(
+                    arch_config, _stage3.extract_folded_fp32_state_dict(eval_model),
+                    _stage3.extract_quant_params(eval_model),
+                ).eval()
+                references = (eval_model, wrapper)
             peak_sram_kb = profile.peak_sram_kb_int8
             weight_flash_kb = profile.weight_kb_int8_est
             tflite_path = artifact_mgr.experiment_dir / "model_int8.tflite"
-            if target_name != "gpu_sbc" and tflite_path.is_file():
+            if target_name != "gpu_sbc" and verified_export(tflite_path):
                 disk_flash_kb = tflite_path.stat().st_size / 1024.0
                 size_source = "model_int8.tflite"
+                litert = verify_tflite_litert(
+                    tflite_path, bundle.test_loader, num_classes, class_names,
+                    reference_model=eval_model.eval(),
+                )
+                litert["peak_adjacent_int8_bytes"] = export["tflite"]["peak_adjacent_int8_bytes"]
             else:
                 disk_flash_kb = ckpt_path.stat().st_size / 1024.0
                 size_source = ckpt_name
@@ -483,15 +657,19 @@ def run(
         )
         for label, stage_key, filename, np_dtype, peak_kb in onnx_specs:
             onnx_path = artifact_mgr.experiment_dir / filename
-            if not onnx_path.is_file():
+            if not verified_export(onnx_path):
                 continue
             disk_kb = onnx_path.stat().st_size / 1024.0
+            qdq = stage_key == "export_onnx_int8_qdq"
+            signed_path = artifact_mgr.experiment_dir / "model_int8_trt_qdq.onnx"
             onnx_eval = evaluate_onnx_classifier(
                 onnx_path,
                 bundle.test_loader,
                 input_dtype=np_dtype,
                 num_classes=num_classes,
                 class_names=class_names,
+                references=references if qdq else None,
+                signed_path=signed_path if qdq and verified_export(signed_path) else None,
             )
             onnx_lat = measure_onnx_latency_ms(
                 onnx_path,
@@ -505,6 +683,7 @@ def run(
                     "stage": label,
                     "stage_key": stage_key,
                     "runtime": "onnxruntime_cpu",
+                    **({"parity": onnx_eval["parity"]} if "parity" in onnx_eval else {}),
                     "channels": list(last_arch_config.get("conv_channels", [])),
                     "params": last_profile.total_params,
                     "disk_flash_kb": round(disk_kb, 2),
@@ -595,6 +774,20 @@ def run(
         "stages": records,
         "markdown_table": markdown_table,
     }
+    if litert is not None:
+        report["litert_verification"] = litert
+        if litert["verified"]:
+            diagnostics_md += (
+                f"\n\nLiteRT on {litert['num_samples']} windows scored "
+                f"{litert['accuracy_pct']:.2f}% accuracy and {litert['macro_f1_pct']:.2f}% macro-F1. "
+                f"Top-1 agreement with eager INT8 was {litert['pytorch_int8_agreement_pct']:.2f}%."
+            )
+        else:
+            diagnostics_md += f"\n\nLiteRT verification skipped ({litert['reason']})."
+        diagnostics_md += (
+            f" Padded INT8 adjacent tensors peak at {litert['peak_adjacent_int8_bytes']} bytes "
+            "(analytical estimate excluding allocator and scratch space)."
+        )
     artifact_mgr.save_metrics(report_json_name, report)
 
     md_path = artifact_mgr.experiment_dir / report_md_name

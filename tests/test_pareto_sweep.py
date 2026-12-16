@@ -96,6 +96,9 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
     assert "baseline_fp32" in saved_json
     assert len(saved_json["points"]) == 2
     p50, p85 = saved_json["points"]
+    reversed_run = run_pareto_sweep(cfg=cfg, ratios=(0.85, 0.50), round_to=2,
+                                   min_channels=4, plot_path=None)
+    assert reversed_run["points"] == [p85, p50]
 
     required_keys = {
         "target_ratio",

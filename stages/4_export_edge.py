@@ -30,13 +30,14 @@ import flatbuffers
 import numpy as np
 import onnx
 import onnxruntime as ort
+import tflite
 import torch
 import torch.nn as nn
 from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
 from data import build_dataloaders
 from models.imu_net import compute_conv1d_output_length
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, file_sha256
 from utils.training import load_model_from_checkpoint
 
 _stage3 = importlib.import_module("stages.3_quantize_qat")
@@ -69,6 +70,9 @@ def _make_frozen_fake_quant(
     fq.fake_quant_enabled.fill_(1)
     fq.scale.fill_(max(float(scale), 1e-12))
     fq.zero_point.fill_(int(zero_point))
+    # ONNX per-tensor QDQ requires scalars for ORT's fused quantized pool.
+    fq.scale = fq.scale.reshape(())
+    fq.zero_point = fq.zero_point.reshape(())
     return fq
 
 
@@ -128,8 +132,9 @@ class _FoldedQDQBlock(nn.Module):
             stride=self.conv.stride,
             padding=self.conv.padding,
         )
-        out = self.act(out)
-        return self.act_fq(out)
+        # Eager Conv requantizes before ReLU6. Keep the clipped output on
+        # that same grid (the upper bound 6 may fall between two codes).
+        return self.act_fq(self.act(self.act_fq(out)))
 
 
 class FoldedQDQIMUNet(nn.Module):
@@ -212,7 +217,8 @@ class FoldedQDQIMUNet(nn.Module):
         x = self.in_fq(x)
         for block in self.blocks:
             x = block(x)
-        x = self.global_pool(x)
+        # Quantized average pooling preserves input qparams and rounds its mean.
+        x = self.blocks[-1].act_fq(self.global_pool(x))
         x = self.flatten(x)
         w_q = self.cls_weight_fq(self.classifier.weight)
         logits = nn.functional.linear(x, w_q, self.classifier.bias)
@@ -255,8 +261,13 @@ def export_onnx_qdq(
     with torch.no_grad():
         pt_out = qdq_model(dummy_input).numpy()
     max_abs_diff = float(np.max(np.abs(ort_out - pt_out)))
+    output_step = float(qdq_model.cls_out_fq.scale.item())
+    if not math.isfinite(max_abs_diff):
+        raise ValueError(f"Nonfinite ONNX output at {onnx_path}")
 
     return {
+        "output_step": output_step,
+        "ort_max_diff_steps": max_abs_diff / output_step,
         "onnx_path": str(onnx_path),
         "onnx_size_bytes": int(onnx_path.stat().st_size),
         "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
@@ -325,8 +336,9 @@ class _FoldedQDQBlock2d(nn.Module):
             stride=self.conv.stride,
             padding=self.conv.padding,
         )
-        out = self.act(out)
-        return self.act_fq(out)
+        # Eager Conv requantizes before ReLU6. Keep the clipped output on
+        # that same grid (the upper bound 6 may fall between two codes).
+        return self.act_fq(self.act(self.act_fq(out)))
 
 
 class FoldedQDQVisionNet(nn.Module):
@@ -401,7 +413,8 @@ class FoldedQDQVisionNet(nn.Module):
         x = self.in_fq(x)
         for block in self.blocks:
             x = block(x)
-        x = self.global_pool(x)
+        # Quantized average pooling preserves input qparams and rounds its mean.
+        x = self.blocks[-1].act_fq(self.global_pool(x))
         x = self.flatten(x)
         w_q = self.cls_weight_fq(self.classifier.weight)
         logits = nn.functional.linear(x, w_q, self.classifier.bias)
@@ -522,15 +535,52 @@ def export_vision_fp_onnx(
     }
 
 
+def _signed_activation(affine: FakeQuantize) -> FakeQuantize:
+    """Cover both calibrated affine endpoints with a zero-centered INT8 grid."""
+    zp = int(affine.zero_point.item())
+    radius = max(zp, 255 - zp) * float(affine.scale.item())
+    return _make_frozen_fake_quant(radius / 127, 0, -128, 127, torch.qint8, torch.per_tensor_symmetric)
+
+
+def _check_signed_qdq(model: onnx.ModelProto) -> None:
+    """Require constant, signed, zero-valued zero points for every TensorRT Q/DQ."""
+    constants = {t.name: onnx.numpy_helper.to_array(t) for t in model.graph.initializer}
+    seen = set()
+    for node in model.graph.node:
+        if node.op_type == "Constant":
+            for attr in node.attribute:
+                if attr.name == "value":
+                    constants[node.output[0]] = onnx.numpy_helper.to_array(attr.t)
+        elif node.op_type == "Identity" and node.input[0] in constants:
+            constants[node.output[0]] = constants[node.input[0]]
+        elif node.op_type in {"QuantizeLinear", "DequantizeLinear"}:
+            seen.add(node.op_type)
+            scale = constants.get(node.input[1])
+            zp = constants.get(node.input[2]) if len(node.input) == 3 else None
+            if (zp is None or zp.dtype != np.int8 or np.any(zp != 0) or scale is None
+                    or not np.isfinite(scale).all() or np.any(scale <= 0)):
+                raise ValueError(f"Invalid symmetric INT8 QDQ parameters at {node.name}")
+    if len(seen) != 2:
+        raise ValueError("Missing signed QDQ operators")
+
+
 def export_vision_qdq_onnx(
     arch_config: dict[str, Any],
     folded_state: dict[str, torch.Tensor],
     quant_params: dict[str, Any],
     onnx_path: Path,
     opset_version: int = 17,
+    *,
+    tensorrt: bool = False,
 ) -> dict[str, Any]:
-    """Export static ``(1, C_in, H, W)`` QDQ INT8 ONNX graph for TensorRT / ORT."""
-    qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu().eval()
+    """Export eager affine QDQ or a separately labeled symmetric TensorRT candidate."""
+    qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu()
+    if tensorrt:
+        qdq_model.in_fq = _signed_activation(qdq_model.in_fq)
+        qdq_model.cls_out_fq = _signed_activation(qdq_model.cls_out_fq)
+        for block in qdq_model.blocks:
+            block.act_fq = _signed_activation(block.act_fq)
+    qdq_model.eval()
     in_ch = int(arch_config["in_channels"])
     img_sz = int(arch_config["image_size"])
     dummy_input = torch.randn(1, in_ch, img_sz, img_sz, dtype=torch.float32)
@@ -555,15 +605,24 @@ def export_vision_qdq_onnx(
     if "BatchNormalization" in op_types:
         raise RuntimeError(f"Unfolded BatchNormalization found in {onnx_path}")
 
+    if tensorrt:
+        _check_signed_qdq(onnx_model)
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_out = session.run(None, {"image": dummy_input.numpy()})[0]
     with torch.no_grad():
         pt_out = qdq_model(dummy_input).numpy()
     max_abs_diff = float(np.max(np.abs(ort_out - pt_out)))
+    output_step = float(qdq_model.cls_out_fq.scale.item())
+    if not math.isfinite(max_abs_diff):
+        raise ValueError(f"Nonfinite ONNX output at {onnx_path}")
 
     return {
+        "output_step": output_step,
+        "ort_max_diff_steps": max_abs_diff / output_step,
         "onnx_path": str(onnx_path),
         "precision": "int8_qdq",
+        "profile": "tensorrt_symmetric" if tensorrt else "ort_affine",
+        "verified_runtime": "onnxruntime_cpu",
         "onnx_size_bytes": int(onnx_path.stat().st_size),
         "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
         "opset_version": int(opset_version),
@@ -635,11 +694,11 @@ def _fb_create_tensor(
     return builder.EndObject()
 
 
-def _fb_create_operator_code(builder: flatbuffers.Builder, builtin_code: int) -> int:
+def _fb_create_operator_code(builder: flatbuffers.Builder, builtin_code: int, version: int = 1) -> int:
     builder.StartObject(4)
     # deprecated_builtin_code (int8) + builtin_code (int32)
     builder.PrependInt8Slot(0, int(builtin_code), 0)
-    builder.PrependInt32Slot(2, 1, 1)
+    builder.PrependInt32Slot(2, version, 1)
     builder.PrependInt32Slot(3, int(builtin_code), 0)
     return builder.EndObject()
 
@@ -653,7 +712,7 @@ def build_tflite_v3_int8_flatbuffer(
 
     Layout matches TensorFlow Lite ``schema.fbs`` v3 using NHWC 2D tensors
     ``[1, 1, T, C]`` (standard 1D-CNN lowering in TFLM / ESP-DL):
-        * ``CONV_2D`` (``Padding.SAME``, ``stride_w=s``, ``stride_h=1``, fused ``RELU6``)
+        * ``PAD`` (symmetric temporal zero padding), then ``CONV_2D`` (``Padding.VALID``, ``stride_w=s``, ``stride_h=1``, fused ``RELU6``)
         * ``AVERAGE_POOL_2D`` (``Padding.VALID``, ``filter_w=final_T``, ``filter_h=1``)
         * ``RESHAPE`` (``[1, 1, 1, C_last] -> [1, C_last]``)
         * ``FULLY_CONNECTED`` (``[1, C_last] -> [1, K]``)
@@ -679,7 +738,6 @@ def build_tflite_v3_int8_flatbuffer(
     act_relu = 1
     act_relu6 = 3
     # Padding enum
-    pad_same = 0
     pad_valid = 1
 
     act_type = act_relu6 if bool(arch_config.get("use_relu6", True)) else act_relu
@@ -736,6 +794,22 @@ def build_tflite_v3_int8_flatbuffer(
     for idx, block in enumerate(int8_model.blocks):
         conv = block.conv
         b_meta = quant_params["blocks"][idx]
+        pad = int(conv.padding[0])
+        if pad:
+            # SAME rounds an odd total down on the left. Explicit PAD preserves
+            # PyTorch's receptive field and fills with the signed input zero point.
+            pads = np.array([[0, 0], [0, 0], [pad, pad], [0, 0]], dtype="<i4")
+            pad_idx = add_tensor(f"blocks.{idx}.paddings", [4, 2], tfl_int32,
+                                 add_buffer(pads.tobytes()), [1.0], [0])
+            padded = add_tensor(f"blocks.{idx}.padded", [1, 1, cur_len + 2 * pad, conv.in_channels],
+                                tfl_int8, 0, [prev_scale], [prev_zp])
+            op_specs.append({
+                "opcode_index": 4,
+                "inputs": [cur_tensor_idx, pad_idx],
+                "outputs": [padded],
+                "options_type": tflite.BuiltinOptions.PadOptions,
+            })
+            cur_tensor_idx = padded
         w_q = conv.weight()
         # PyTorch Conv1d weight: (C_out, C_in, K) -> TFLite OHWI: (C_out, 1, K, C_in)
         w_int8 = w_q.int_repr().cpu().numpy().astype(np.int8)
@@ -748,8 +822,8 @@ def build_tflite_v3_int8_flatbuffer(
             shape=[int(d) for d in w_ohwi.shape],
             t_type=tfl_int8,
             buf_idx=w_buf,
-            scales=[w_scale],
-            zps=[0],
+            scales=[w_scale] * conv.out_channels,
+            zps=[0] * conv.out_channels,
         )
 
         bias_fp32 = (
@@ -765,8 +839,8 @@ def build_tflite_v3_int8_flatbuffer(
             shape=[int(conv.out_channels)],
             t_type=tfl_int32,
             buf_idx=b_buf,
-            scales=[bias_scale],
-            zps=[0],
+            scales=[bias_scale] * conv.out_channels,
+            zps=[0] * conv.out_channels,
         )
 
         k_size = int(b_meta["kernel_size"])
@@ -775,7 +849,7 @@ def build_tflite_v3_int8_flatbuffer(
             length_in=cur_len,
             kernel_size=k_size,
             stride=stride,
-            padding=k_size // 2,
+            padding=pad,
         )
         out_scale = float(b_meta["output_scale"])
         out_zp = int(b_meta["output_zero_point"]) - 128
@@ -796,7 +870,7 @@ def build_tflite_v3_int8_flatbuffer(
                 "options_type": opt_conv2d,
                 "stride_w": stride,
                 "stride_h": 1,
-                "padding": pad_same,
+                "padding": pad_valid,
                 "fused_activation": act_type,
             }
         )
@@ -955,6 +1029,9 @@ def build_tflite_v3_int8_flatbuffer(
             builder.PrependInt32Slot(4, op["filter_height"], 0)
             builder.PrependInt8Slot(5, op["fused_activation"], 0)
             opt_off = builder.EndObject()
+        elif opt_type == tflite.BuiltinOptions.PadOptions:
+            builder.StartObject(0)
+            opt_off = builder.EndObject()
         elif opt_type == opt_reshape:
             new_shape_vec = _fb_create_int32_vec(builder, op["new_shape"])
             builder.StartObject(1)
@@ -991,10 +1068,11 @@ def build_tflite_v3_int8_flatbuffer(
 
     # 5. OperatorCodes
     opcode_offsets = [
-        _fb_create_operator_code(builder, op_conv_2d),
-        _fb_create_operator_code(builder, op_avg_pool_2d),
+        _fb_create_operator_code(builder, op_conv_2d, 3),
+        _fb_create_operator_code(builder, op_avg_pool_2d, 2),
         _fb_create_operator_code(builder, op_reshape),
-        _fb_create_operator_code(builder, op_fully_connected),
+        _fb_create_operator_code(builder, op_fully_connected, 4),
+        _fb_create_operator_code(builder, tflite.BuiltinOperator.PAD, 2),
     ]
     opcodes_vec = _fb_create_offset_vec(builder, opcode_offsets)
 
@@ -1021,119 +1099,89 @@ def verify_tflite_flatbuffer_structure(tflite_bytes: bytes) -> dict[str, Any]:
     if len(tflite_bytes) < 16 or tflite_bytes[4:8] != b"TFL3":
         raise ValueError("Invalid TFLite FlatBuffer: missing 'TFL3' file identifier")
 
-    root_pos = flatbuffers.encode.Get(flatbuffers.packer.uoffset, tflite_bytes, 0)
-    root = flatbuffers.table.Table(tflite_bytes, root_pos)
+    model = tflite.Model.GetRootAsModel(tflite_bytes, 0)
+    if model.Version() != 3 or model.SubgraphsLength() != 1 or model.BuffersLength() < 2:
+        raise ValueError("Invalid TFLite v3 model structure")
+    graph = model.Subgraphs(0)
+    if graph.InputsLength() != 1 or graph.OutputsLength() != 1 or not graph.OperatorsLength():
+        raise ValueError("Expected a single-input, single-output IMU graph")
+    codes = [model.OperatorCodes(i).BuiltinCode() for i in range(model.OperatorCodesLength())]
+    versions = {3: 3, 1: 2, 22: 1, 9: 4, 34: 2}
+    for i, code in enumerate(codes):
+        if versions.get(code) != model.OperatorCodes(i).Version():
+            raise ValueError(f"Unexpected TFLite operator or version at {i}")
 
-    def _slot_int32(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
-        o = tbl.Offset(4 + 2 * slot)
-        return int(tbl.Get(flatbuffers.number_types.Int32Flags, tbl.Pos + o)) if o else default
+    def tensor(index: int) -> tflite.Tensor:
+        if not 0 <= index < graph.TensorsLength():
+            raise ValueError(f"Unknown tensor {index}")
+        return graph.Tensors(index)
 
-    def _slot_uint32(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
-        o = tbl.Offset(4 + 2 * slot)
-        return int(tbl.Get(flatbuffers.number_types.Uint32Flags, tbl.Pos + o)) if o else default
+    for i in range(graph.TensorsLength()):
+        t = tensor(i)
+        if not t.ShapeLength() or np.any(t.ShapeAsNumpy() <= 0) or t.Buffer() >= model.BuffersLength():
+            raise ValueError(f"Invalid tensor shape or buffer at {i}")
+        q = t.Quantization()
+        if not q or not q.ScaleLength() or q.ScaleLength() != q.ZeroPointLength():
+            raise ValueError(f"Missing quantization parameters at {i}")
+        if not np.all(np.isfinite(q.ScaleAsNumpy()) & (q.ScaleAsNumpy() > 0)):
+            raise ValueError(f"Invalid quantization scale at {i}")
 
-    def _slot_uint8(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
-        o = tbl.Offset(4 + 2 * slot)
-        return int(tbl.Get(flatbuffers.number_types.Uint8Flags, tbl.Pos + o)) if o else default
-
-    def _slot_table_vec(tbl: flatbuffers.table.Table, slot: int) -> list[flatbuffers.table.Table]:
-        o = tbl.Offset(4 + 2 * slot)
-        if not o:
-            return []
-        vec_start = tbl.Vector(o)
-        vec_len = tbl.VectorLen(o)
-        return [
-            flatbuffers.table.Table(tflite_bytes, tbl.Indirect(vec_start + idx * 4))
-            for idx in range(vec_len)
-        ]
-
-    def _slot_int32_vec(tbl: flatbuffers.table.Table, slot: int) -> list[int]:
-        o = tbl.Offset(4 + 2 * slot)
-        if not o:
-            return []
-        vec_start = tbl.Vector(o)
-        vec_len = tbl.VectorLen(o)
-        return [
-            int(flatbuffers.encode.Get(flatbuffers.packer.int32, tflite_bytes, vec_start + i * 4))
-            for i in range(vec_len)
-        ]
-
-    version = _slot_uint32(root, 0, 0)
-    if version != 3:
-        raise ValueError(f"Expected TFLite schema version 3, got {version}")
-
-    opcodes = _slot_table_vec(root, 1)
-    subgraphs = _slot_table_vec(root, 2)
-    buffers = _slot_table_vec(root, 4)
-    if not opcodes or not subgraphs or len(buffers) < 2:
-        raise ValueError(
-            f"Incomplete TFLite FlatBuffer: opcodes={len(opcodes)}, "
-            f"subgraphs={len(subgraphs)}, buffers={len(buffers)}"
-        )
-
-    builtin_codes = [_slot_int32(oc, 3, 0) for oc in opcodes]
-    sg = subgraphs[0]
-    tensors = _slot_table_vec(sg, 0)
-    sg_inputs = _slot_int32_vec(sg, 1)
-    sg_outputs = _slot_int32_vec(sg, 2)
-    operators = _slot_table_vec(sg, 3)
-
-    if not tensors or not operators or not sg_inputs or not sg_outputs:
-        raise ValueError("TFLite primary subgraph missing tensors, operators, inputs, or outputs")
-
-    for t_idx, t_tbl in enumerate(tensors):
-        shape = _slot_int32_vec(t_tbl, 0)
-        buf_idx = _slot_uint32(t_tbl, 2, 0)
-        if not shape or any(d <= 0 for d in shape):
-            raise ValueError(f"TFLite tensor {t_idx} has invalid shape: {shape}")
-        if buf_idx >= len(buffers):
-            raise ValueError(f"TFLite tensor {t_idx} references out-of-range buffer {buf_idx}")
-        q_off = t_tbl.Offset(4 + 2 * 4)
-        if not q_off:
-            raise ValueError(f"TFLite tensor {t_idx} missing QuantizationParameters")
-        q_tbl = flatbuffers.table.Table(tflite_bytes, t_tbl.Indirect(t_tbl.Pos + q_off))
-        scale_o = q_tbl.Offset(4 + 2 * 2)
-        if not scale_o or q_tbl.VectorLen(scale_o) == 0:
-            raise ValueError(f"TFLite tensor {t_idx} missing quantization scale vector")
-
-    conv_strides: list[tuple[int, int]] = []
-    pool_filters: list[tuple[int, int]] = []
-    for op_idx, op_tbl in enumerate(operators):
-        oc_idx = _slot_uint32(op_tbl, 0, 0)
-        if oc_idx >= len(builtin_codes):
-            raise ValueError(f"TFLite operator {op_idx} opcode_index {oc_idx} out of bounds")
-        opt_type = _slot_uint8(op_tbl, 3, 0)
-        opt_o = op_tbl.Offset(4 + 2 * 4)
-        if opt_type in (1, 5):  # Conv2DOptions or Pool2DOptions
-            if not opt_o:
-                raise ValueError(f"TFLite operator {op_idx} missing BuiltinOptions table")
-            opt_tbl = flatbuffers.table.Table(tflite_bytes, op_tbl.Indirect(op_tbl.Pos + opt_o))
-            stride_w = _slot_int32(opt_tbl, 1, 0)
-            stride_h = _slot_int32(opt_tbl, 2, 0)
-            if stride_w <= 0 or stride_h <= 0:
-                raise ValueError(
-                    f"TFLite operator {op_idx} invalid strides ({stride_h}, {stride_w})"
-                )
-            if opt_type == 1:
-                conv_strides.append((stride_h, stride_w))
+    strides, filters, padding = [], [], []
+    peak = 0
+    current = graph.Inputs(0)
+    for i in range(graph.OperatorsLength()):
+        op = graph.Operators(i)
+        if op.OpcodeIndex() >= len(codes) or op.Inputs(0) != current:
+            raise ValueError(f"Invalid operator or disconnected IMU graph at {i}")
+        code = codes[op.OpcodeIndex()]
+        x, y = tensor(current), tensor(op.Outputs(0))
+        current = op.Outputs(0)
+        if x.Type() != tflite.TensorType.INT8 or y.Type() != tflite.TensorType.INT8:
+            raise ValueError("Expected INT8 activations")
+        peak = max(peak, int(np.prod(x.ShapeAsNumpy()) + np.prod(y.ShapeAsNumpy())))
+        if code in (34, 1, 22):
+            for field in ("ScaleAsNumpy", "ZeroPointAsNumpy"):
+                if not np.array_equal(getattr(x.Quantization(), field)(), getattr(y.Quantization(), field)()):
+                    raise ValueError("PAD, pooling and reshape must preserve quantization")
+        if code == tflite.BuiltinOperator.PAD:
+            raw = model.Buffers(tensor(op.Inputs(1)).Buffer()).DataAsNumpy()
+            pads = np.frombuffer(raw, dtype="<i4").reshape(4, 2)
+            p = int(pads[2, 0])
+            shape = x.ShapeAsNumpy().copy()
+            shape[2] += 2 * p
+            if (p <= 0 or not np.array_equal(pads, [[0, 0], [0, 0], [p, p], [0, 0]])
+                    or not np.array_equal(shape, y.ShapeAsNumpy())):
+                raise ValueError("Expected symmetric temporal padding")
+            padding.append(p)
+        if code in (3, 9):
+            w, b = tensor(op.Inputs(1)), tensor(op.Inputs(2))
+            weights = model.Buffers(w.Buffer()).DataAsNumpy().view(np.int8)
+            if (weights.size != np.prod(w.ShapeAsNumpy()) or np.any(weights == -128)
+                    or np.any(w.Quantization().ZeroPointAsNumpy() != 0)):
+                raise ValueError("Invalid symmetric INT8 weights")
+            expected = x.Quantization().Scale(0) * w.Quantization().ScaleAsNumpy()
+            if not np.allclose(b.Quantization().ScaleAsNumpy(), expected, atol=0, rtol=1e-5):
+                raise ValueError("Invalid bias quantization")
+        if code in (3, 1):
+            opts = tflite.Conv2DOptions() if code == 3 else tflite.Pool2DOptions()
+            table = op.BuiltinOptions()
+            opts.Init(table.Bytes, table.Pos)
+            if opts.Padding() != tflite.Padding.VALID or min(opts.StrideH(), opts.StrideW()) < 1:
+                raise ValueError("Expected VALID convolution/pooling with positive strides")
+            if code == 3:
+                strides.append((opts.StrideH(), opts.StrideW()))
             else:
-                fw = _slot_int32(opt_tbl, 3, 0)
-                fh = _slot_int32(opt_tbl, 4, 0)
-                if fw <= 0 or fh <= 0:
-                    raise ValueError(
-                        f"TFLite Pool2D operator {op_idx} invalid filter ({fh}, {fw})"
-                    )
-                pool_filters.append((fh, fw))
-
+                if min(opts.FilterHeight(), opts.FilterWidth()) < 1:
+                    raise ValueError("Invalid pooling dimensions")
+                filters.append((opts.FilterHeight(), opts.FilterWidth()))
+    if current != graph.Outputs(0):
+        raise ValueError("Disconnected classifier output")
     return {
-        "version": version,
-        "magic": "TFL3",
-        "buffer_count": len(buffers),
-        "tensor_count": len(tensors),
-        "operator_count": len(operators),
-        "builtin_codes": builtin_codes,
-        "conv_strides": conv_strides,
-        "pool_filters": pool_filters,
+        "version": model.Version(), "magic": "TFL3",
+        "buffer_count": model.BuffersLength(), "tensor_count": graph.TensorsLength(),
+        "operator_count": graph.OperatorsLength(), "builtin_codes": codes,
+        "conv_strides": strides, "pool_filters": filters,
+        "temporal_padding": padding, "peak_adjacent_int8_bytes": peak,
     }
 
 
@@ -1214,6 +1262,9 @@ def generate_sensor_params_header(
     standardizer: dict[str, Any] | None = None,
     class_names: Sequence[str] | None = None,
     channel_names: Sequence[str] | None = None,
+    dataset_type: str = "synthetic_imu",
+    sample_rate_hz: float = 100.0,
+    sensor_axes: Sequence[int] = (1, 2, 3),
 ) -> dict[str, Any]:
     """Generate C++17 ``sensor_params.h`` containing normalization stats & geometry.
 
@@ -1233,6 +1284,17 @@ def generate_sensor_params_header(
     in_channels = int(arch_config["in_channels"])
     window_length = int(arch_config["window_length"])
     num_classes = int(arch_config["num_classes"])
+
+    body_motion = dataset_type == "uci_har"
+    if not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0 or (body_motion and sample_rate_hz != 50):
+        raise ValueError("Invalid sample rate (UCI-HAR requires 50 Hz)")
+    if sorted(abs(a) for a in sensor_axes) != [1, 2, 3] or not all(type(a) is int for a in sensor_axes):
+        raise ValueError("sensor_axes must be a signed permutation of 1, 2, 3")
+    rotation = np.eye(3)[np.abs(sensor_axes) - 1] * np.sign(sensor_axes)[:, None]
+    if np.linalg.det(rotation) < 0:
+        raise ValueError("sensor_axes must define a right-handed rotation")
+    gravity_alpha = -math.expm1(-2 * math.pi * 0.3 / sample_rate_hz) if body_motion else 0.0
+    axes_cpp = ", ".join(map(str, sensor_axes))
 
     has_standardizer = (
         isinstance(standardizer, dict)
@@ -1274,6 +1336,10 @@ def generate_sensor_params_header(
         "#include <cstddef>\n"
         "#include <cstdint>\n\n"
         "// Auto-generated by edge-compress-pipeline Stage 4 (ESP32 TFLM export).\n"
+        f"inline constexpr bool kBodyMotion = {str(body_motion).lower()};\n"
+        f"inline constexpr float kGravityAlpha = {_format_cpp_float(gravity_alpha)};\n"
+        f"inline constexpr float kSampleRateHz = {_format_cpp_float(sample_rate_hz)};\n"
+        f"inline constexpr int kSensorAxes[3] = {{{axes_cpp}}};\n"
         f"inline constexpr int kInputBatch = 1;\n"
         f"inline constexpr int kInputChannels = {in_channels};\n"
         f"inline constexpr int kWindowLength = {window_length};\n"
@@ -1301,9 +1367,8 @@ def generate_sensor_params_header(
         "  if (scale <= 0.0f) {\n"
         "    return static_cast<int8_t>(std::clamp<int32_t>(zero_point, -128, 127));\n"
         "  }\n"
-        "  const long quantized =\n"
-        "      std::lround(normalized_value / scale) + static_cast<long>(zero_point);\n"
-        "  return static_cast<int8_t>(std::clamp<long>(quantized, -128L, 127L));\n"
+        "  const float q = std::nearbyint(normalized_value / scale) + zero_point;\n"
+        "  return static_cast<int8_t>(std::clamp(q, -128.0f, 127.0f));\n"
         "}\n\n"
         f"#endif  // {guard}\n"
     )
@@ -1312,6 +1377,11 @@ def generate_sensor_params_header(
     return {
         "sensor_params_header_path": str(header_path),
         "has_channel_standardizer": has_standardizer,
+        "sensor_axes": list(sensor_axes),
+        "sample_rate_hz": sample_rate_hz,
+        "acceleration": "body_g" if body_motion else "total_g",
+        "gyroscope": "rad/s" if body_motion else "deg/s",
+        "gravity_alpha": gravity_alpha,
         "input_shape": [1, in_channels, window_length],
         "tflm_input_shape": [1, 1, window_length, in_channels],
         "num_classes": num_classes,
@@ -1425,6 +1495,7 @@ def generate_test_sample_header(
         "#include <cstddef>\n"
         "#include <cstdint>\n\n"
         '#include "sensor_params.h"\n\n'
+        f"inline constexpr bool kGoldenFromLiteRT = {str(parity_backend == 'ai_edge_litert').lower()};\n"
         f"inline constexpr int kTestSampleIndex = {int(sample_index)};\n"
         f"inline constexpr int kTestSampleGroundTruthClass = {int(ground_truth_class)};\n"
         f"inline constexpr int kTestSampleExpectedClass = {expected_class};\n\n"
@@ -1468,93 +1539,23 @@ def generate_test_sample_header(
 def _resolve_fp32_folded_state(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
-    extra: dict[str, Any],
-    fallback_state: dict[str, torch.Tensor],
+    checkpoint: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
-    """Load and fuse the pre-quantization FP32 model when available for FP32/FP16 ONNX."""
-    src_str = extra.get("source_checkpoint")
-    src_path = Path(src_str) if isinstance(src_str, str) else None
-    if src_path is None or not src_path.is_file():
-        src_path = artifact_mgr.resolve_previous_checkpoint("quantize_qat", cfg)
-    if src_path is not None and src_path.is_file():
-        src_ckpt = torch.load(src_path, map_location="cpu", weights_only=False)
-        fp32_model = load_model_from_checkpoint(src_ckpt, device="cpu").eval()
-        fp32_model.fuse_model()
-        sd = fp32_model.state_dict()
-        return {
-            k: v.detach().cpu().clone()
-            for k, v in sd.items()
-            if k.endswith(
-                (".conv.weight", ".conv.bias", "classifier.weight", "classifier.bias")
-            )
-        }
-    return fallback_state
-
-
-def _resolve_esp32_standardizer(
-    cfg: dict[str, Any],
-    artifact_mgr: StageArtifactManager,
-    extra: dict[str, Any],
-    exp_dir: Path,
-) -> dict[str, Any] | None:
-    """Resolve train-split z-score standardizer without pulling stale stats when disabled."""
-    if "standardizer" in extra:
-        return extra["standardizer"]
-    base_ckpt_name = str(
-        cfg.get("stages", {}).get("train_base", {}).get("checkpoint_name", "base_fp32.pth")
-    )
-    base_ckpt_path = exp_dir / base_ckpt_name
-    if base_ckpt_path.is_file():
-        base_ckpt = artifact_mgr.load_checkpoint(base_ckpt_name, map_location="cpu")
-        return base_ckpt.get("extra", {}).get("standardizer")
-    return None
-
-
-def _resolve_esp32_golden_sample(
-    cfg: dict[str, Any],
-    extra: dict[str, Any],
-    arch_config: dict[str, Any],
-    data_bundle: Any | None,
-) -> tuple[np.ndarray, int, int, Sequence[str] | None]:
-    """Resolve golden normalized ``(C, T)`` test window, label, index, and class names."""
-    class_names = (
-        list(data_bundle.class_names)
-        if data_bundle is not None and hasattr(data_bundle, "class_names")
-        else cfg.get("dataset", {}).get("class_names")
-    )
-    golden_meta = extra.get("golden_test_sample")
-    if isinstance(golden_meta, dict) and "window" in golden_meta:
-        return (
-            np.asarray(golden_meta["window"], dtype=np.float32),
-            int(golden_meta.get("label", 0)),
-            int(golden_meta.get("index", 0)),
-            class_names,
+    """Only export FP weights from the verified pre-quantization parent."""
+    source = Path(checkpoint["extra"]["source_checkpoint"]).name
+    if source not in checkpoint["provenance"]["parents"]:
+        raise ValueError("Missing FP32 parent in quantization provenance")
+    src_ckpt = artifact_mgr.load_checkpoint(source, map_location="cpu")
+    fp32_model = load_model_from_checkpoint(src_ckpt, device="cpu").eval()
+    fp32_model.fuse_model()
+    sd = fp32_model.state_dict()
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in sd.items()
+        if k.endswith(
+            (".conv.weight", ".conv.bias", "classifier.weight", "classifier.bias")
         )
-
-    bundle = data_bundle
-    if bundle is None:
-        try:
-            bundle = build_dataloaders(cfg)
-        except (FileNotFoundError, ValueError, OSError):
-            bundle = None
-
-    if bundle is not None:
-        class_names = getattr(bundle, "class_names", class_names)
-        test_ds = bundle.datasets.get("test") if hasattr(bundle, "datasets") else None
-        if test_ds is not None and len(test_ds) > 0:
-            x0, y0 = test_ds[0]
-            return (
-                x0.detach().cpu().numpy().astype(np.float32),
-                int(y0),
-                0,
-                class_names,
-            )
-
-    seed = int(cfg.get("experiment", {}).get("seed", 42))
-    rng = np.random.default_rng(seed)
-    c_in = int(arch_config["in_channels"])
-    t_len = int(arch_config["window_length"])
-    return rng.normal(0.0, 1.0, size=(c_in, t_len)).astype(np.float32), 0, 0, class_names
+    }
 
 
 def run(
@@ -1570,6 +1571,14 @@ def run(
     if not enabled:
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
+            artifact_mgr.bind_run(cfg, data_bundle or build_dataloaders(cfg))
+            name = stage_cfg["checkpoint_name"]
+            artifact_mgr.load_checkpoint(name)
+            if metrics.get("source_sha256") != file_sha256(artifact_mgr.checkpoint_path(name)):
+                raise ValueError("Export provenance mismatch. Rerun Stage 4.")
+            for filename, digest in metrics["artifact_sha256"].items():
+                if file_sha256(artifact_mgr.experiment_dir / filename) != digest:
+                    raise ValueError(f"Export provenance mismatch for {filename}")
             logger.info("[Stage 4] Loaded existing export metrics '%s'", metrics_name)
             return metrics
         raise FileNotFoundError(
@@ -1587,6 +1596,8 @@ def run(
             )
         ckpt_path = resolved
 
+    data_bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, data_bundle)
     ckpt = artifact_mgr.load_checkpoint(ckpt_path.name, map_location="cpu")
     arch_config = ckpt.get("arch_config") or ckpt["model_config"]
     arch = str(arch_config.get("architecture", "imu_1d_cnn"))
@@ -1604,6 +1615,7 @@ def run(
         "stage": "export_edge",
         "target": target_name,
         "source_checkpoint": str(ckpt_path),
+        "source_sha256": file_sha256(ckpt_path),
         "arch_config": arch_config,
     }
 
@@ -1613,8 +1625,7 @@ def run(
             fp32_folded_state = _resolve_fp32_folded_state(
                 cfg=cfg,
                 artifact_mgr=artifact_mgr,
-                extra=extra,
-                fallback_state=folded_state,
+                checkpoint=ckpt,
             )
             export_metrics["onnx_fp32"] = export_vision_fp_onnx(
                 arch_config=arch_config,
@@ -1638,6 +1649,15 @@ def run(
                 onnx_path=exp_dir / "model_int8_qdq.onnx",
                 opset_version=opset,
             )
+            if stage_cfg.get("export_tensorrt_qdq", False):
+                export_metrics["onnx_tensorrt_qdq"] = export_vision_qdq_onnx(
+                    arch_config=arch_config,
+                    folded_state=folded_state,
+                    quant_params=quant_params,
+                    onnx_path=exp_dir / "model_int8_trt_qdq.onnx",
+                    opset_version=opset,
+                    tensorrt=True,
+                )
             export_metrics["onnx_int8_qdq"] = qdq_info
             export_metrics["onnx"] = qdq_info
 
@@ -1676,12 +1696,13 @@ def run(
                 arch_config=arch_config,
                 quant_params=quant_params,
             )
-            tflite_path.write_bytes(tflite_bytes)
             magic = tflite_bytes[4:8].decode("ascii", errors="replace")
             if magic != "TFL3":
                 raise RuntimeError(f"Generated .tflite invalid magic header: {magic!r}")
             fb_structure = verify_tflite_flatbuffer_structure(tflite_bytes)
+            tflite_path.write_bytes(tflite_bytes)
             export_metrics["tflite"] = {
+                "peak_adjacent_int8_bytes": fb_structure["peak_adjacent_int8_bytes"],
                 "tflite_path": str(tflite_path),
                 "tflite_backend": "flatbuffers_tfl3_int8",
                 "tflite_magic": magic,
@@ -1708,31 +1729,26 @@ def run(
             )
             export_metrics["c_array"] = c_info
 
-            standardizer_meta = _resolve_esp32_standardizer(
-                cfg=cfg,
-                artifact_mgr=artifact_mgr,
-                extra=extra,
-                exp_dir=exp_dir,
-            )
-            golden_window, golden_label, golden_index, class_names = (
-                _resolve_esp32_golden_sample(
-                    cfg=cfg,
-                    extra=extra,
-                    arch_config=arch_config,
-                    data_bundle=data_bundle,
-                )
-            )
+            # Use only the verified split. A fabricated or cherry-picked window
+            # would invalidate the firmware reference.
+            test_ds = data_bundle.datasets["test"]
+            if not len(test_ds):
+                raise ValueError("Firmware export requires a non-empty test split")
+            golden_window, golden_label = test_ds[0]
             sensor_params_info = generate_sensor_params_header(
                 header_path=exp_dir / "sensor_params.h",
                 arch_config=arch_config,
-                standardizer=standardizer_meta,
-                class_names=class_names,
+                standardizer=extra.get("standardizer"),
+                dataset_type=cfg["dataset"]["type"],
+                sample_rate_hz=float(cfg["dataset"].get("sample_rate_hz", 100.0)),
+                sensor_axes=cfg["dataset"].get("sensor_axes", [1, 2, 3]),
+                class_names=data_bundle.class_names,
             )
             test_sample_info = generate_test_sample_header(
                 header_path=exp_dir / "test_sample.h",
-                window_normalized=golden_window,
-                ground_truth_class=golden_label,
-                sample_index=golden_index,
+                window_normalized=golden_window.detach().cpu().numpy(),
+                ground_truth_class=int(golden_label),
+                sample_index=0,
                 tflite_bytes=tflite_bytes,
                 int8_model=int8_model,
                 quant_params=quant_params,
@@ -1747,5 +1763,13 @@ def run(
             export_metrics.get("c_array", {}).get("c_array_bytes", 0),
         )
 
+    export_metrics["artifact_sha256"] = {
+        Path(item[key]).name: file_sha256(Path(item[key]))
+        for item in export_metrics.values() if isinstance(item, dict)
+        for key in (
+            "onnx_path", "tflite_path", "c_header_path", "c_source_path",
+            "sensor_params_header_path", "test_sample_header_path",
+        ) if key in item
+    }
     artifact_mgr.save_metrics(metrics_name, export_metrics)
     return export_metrics

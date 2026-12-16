@@ -48,6 +48,8 @@ jobs:
         run: |
           python run_pipeline.py --config configs/imu_esp32.yaml --dry-run
           python run_pipeline.py --config configs/gpu_sbc.yaml --dry-run
+          python run_pipeline.py --config configs/imu_esp32_uci_har.yaml --dry-run
+          python run_pipeline.py --config configs/gpu_sbc_eurosat.yaml --dry-run
 
       - name: Run full test suite
         run: pytest -v

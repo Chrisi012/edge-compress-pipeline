@@ -113,12 +113,14 @@ def test_benchmark_run_logs_diagnostics_json_and_markdown(tmp_path: Path) -> Non
         strides=(2, 2, 2),
     )
     mgr = StageArtifactManager(cfg["experiment"]["name"], artifacts_root=tmp_path)
+    mgr.bind_run(cfg, bundle)
     mgr.save_checkpoint(
         filename=cfg["stages"]["train_base"]["checkpoint_name"],
         model_state_dict=model.state_dict(),
         model_config=model.export_architecture_config(),
         stage="train_base",
         seed=42,
+        extra={"standardizer": bundle.standardizer.to_dict()},
     )
 
     report = benchmark.run(cfg, mgr, data_bundle=bundle)

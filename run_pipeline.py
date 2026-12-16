@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from data import build_dataloaders
 from stages import STAGE_MODULES, STAGE_ORDER
 from utils.artifacts import StageArtifactManager
 from utils.config import load_config, validate_config
@@ -88,6 +89,7 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     }
 
     stages_cfg = cfg["stages"]
+    bundle = None if dry_run else build_dataloaders(cfg)
     for stage_name in STAGE_ORDER:
         stage_cfg = stages_cfg[stage_name]
         enabled = bool(stage_cfg.get("enabled", False))
@@ -103,6 +105,9 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
             )
             upstream_ckpt = artifact_mgr.resolve_previous_checkpoint(stage_name, cfg)
             resolved_ckpt = own_ckpt or upstream_ckpt
+            if resolved_ckpt is not None and not dry_run:
+                artifact_mgr.bind_run(cfg, bundle)
+                artifact_mgr.load_checkpoint(resolved_ckpt.name)
             logger.info(
                 "[SKIP] Stage '%s' disabled | resolved checkpoint: %s",
                 stage_name,
@@ -131,7 +136,7 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
         logger.info("[RUN] Executing stage '%s' (%s)", stage_name, STAGE_MODULES[stage_name])
         # Dynamic import is required because stage filenames start with digits (0_train_base, etc.).
         module = importlib.import_module(STAGE_MODULES[stage_name])
-        stage_result = module.run(cfg, artifact_mgr)
+        stage_result = module.run(cfg, artifact_mgr, data_bundle=bundle)
         summary["stages"][stage_name] = {
             "status": "completed",
             "result": stage_result,
@@ -147,7 +152,7 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
             bench_module = importlib.import_module("eval.benchmark")
             summary["benchmark"] = {
                 "status": "completed",
-                "result": bench_module.run(cfg, artifact_mgr),
+                "result": bench_module.run(cfg, artifact_mgr, data_bundle=bundle),
             }
     else:
         logger.info("[SKIP] Automated benchmark disabled")

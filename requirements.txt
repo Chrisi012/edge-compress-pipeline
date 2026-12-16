@@ -12,6 +12,7 @@ torch-pruning>=1.4.0,<2.0.0
 # Edge export & runtime verification (Stage 4 / Benchmarking)
 onnx>=1.16.0,<2.0.0
 onnxruntime>=1.18.0,<2.0.0
+tflite>=2.18.0,<3.0.0
 flatbuffers>=24.3.25,<28.0.0
 ai-edge-litert>=2.0.0,<3.0.0; sys_platform == "linux"
 

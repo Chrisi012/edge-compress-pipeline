@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from models import IMUNet
+from models import IMUNet, build_model
 from utils import (
     CHECKPOINT_SCHEMA_VERSION,
     StageArtifactManager,
@@ -80,6 +80,18 @@ def test_validate_config_rejects_malformed_configs() -> None:
     mismatched_channels["model"]["in_channels"] = 3
     with pytest.raises(ValueError, match="in_channels"):
         validate_config(mismatched_channels)
+
+
+@pytest.mark.parametrize("profile", ["imu_esp32", "gpu_sbc"])
+@pytest.mark.parametrize("guard", ["protect_input_channels", "protect_output_logits"])
+def test_pruning_cannot_disable_io_guards(profile: str, guard: str) -> None:
+    cfg = load_config(REPO_ROOT / "configs" / f"{profile}.yaml")
+    model = build_model(cfg)
+    cfg["stages"]["prune"][guard] = False
+    with pytest.raises(ValueError, match=guard):
+        validate_config(cfg)
+    with pytest.raises(ValueError, match="must preserve"):
+        importlib.import_module("stages.1_prune").prune_model(model, 0.5, **{guard: False})
 
 
 def test_set_deterministic_seed_repeatability() -> None:

@@ -79,6 +79,10 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"target.{budget_key} must be a positive number")
 
     dataset = cfg["dataset"]
+    for field, value in (("order_seed", exp.get("order_seed", exp["seed"])),
+                         ("split_seed", dataset.get("split_seed", exp["seed"]))):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{field} must be a non-negative integer")
     data_source_cfg = cfg.get("data", {})
     if not isinstance(data_source_cfg, dict):
         raise ValueError("data must be a mapping when provided")
@@ -199,6 +203,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
                 )
 
     prune_cfg = stages["prune"]
+    for guard in ("protect_input_channels", "protect_output_logits"):
+        if prune_cfg.get(guard, True) is not True:
+            raise ValueError(f"stages.prune.{guard} must be true")
     ratio = prune_cfg.get("target_ratio")
     if not isinstance(ratio, (int, float)) or not (0.0 < float(ratio) < 0.95):
         raise ValueError("stages.prune.target_ratio must be in (0.0, 0.95)")
@@ -216,6 +223,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError("stages.retrain.distillation.temperature must be > 0.0")
 
     ptq_cfg = stages["quantize_qat"].get("ptq", {})
+    batches = ptq_cfg.get("calibration_batches", 4)
+    if type(batches) is not int or batches < 0:
+        raise ValueError("calibration_batches must be a non-negative integer (0 means all)")
     observer = ptq_cfg.get("observer", "histogram")
     if observer not in VALID_PTQ_OBSERVERS:
         raise ValueError(

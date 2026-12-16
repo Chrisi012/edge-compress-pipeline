@@ -29,7 +29,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from data import build_dataloaders
 from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager
-from utils.reproducibility import set_deterministic_seed
+from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
     load_model_from_checkpoint,
@@ -71,11 +71,12 @@ def run(
                 f"Stage 'train_base' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
+        bundle = data_bundle or build_dataloaders(cfg)
+        artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_dataloaders(cfg)
             model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
             profile = profile_model(model, input_shape=bundle.input_shape)
@@ -98,6 +99,7 @@ def run(
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, bundle)
     model = build_model(cfg).to(device)
 
     epochs = int(stage_cfg.get("epochs", 30))
@@ -113,6 +115,7 @@ def run(
     best_state_dict = copy.deepcopy(model.state_dict())
     history: list[dict[str, float | int]] = []
 
+    reset_training_rng(bundle.train_loader, seed)
     for epoch in range(1, epochs + 1):
         model.train()
         running_loss = 0.0

@@ -112,6 +112,7 @@ stages:
     enabled: true
     export_onnx: true
     export_onnx_fp16: true
+    export_tensorrt_qdq: true  # Separate signed symmetric INT8 candidate
     onnx_opset: 17
     export_tflite_int8: false
     generate_c_array: false

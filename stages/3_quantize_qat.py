@@ -25,6 +25,7 @@ import copy
 import logging
 import warnings
 from collections.abc import Sequence
+from itertools import islice
 from typing import Any
 
 import torch
@@ -50,7 +51,7 @@ from torch.utils.data import DataLoader
 from data import build_dataloaders
 from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager, validate_checkpoint_contract
-from utils.reproducibility import set_deterministic_seed
+from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
     load_model_from_checkpoint,
@@ -130,7 +131,13 @@ def _activation_observer_cls(observer_type: str) -> Any:
     raise ValueError(f"Unsupported PTQ/QAT observer '{observer_type}'")
 
 
-def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
+def _weight_bounds(backend: str) -> tuple[int, int]:
+    # Pairwise unsigned x signed products can saturate INT16 on older x86
+    # kernels. Protect the entire activation range, including clipped outliers.
+    return (-64, 63) if backend in {"fbgemm", "x86"} else (-127, 127)
+
+
+def build_ptq_qconfig(observer_type: str = "histogram", backend: str = "qnnpack") -> QConfig:
     """Construct eager-mode PTQ ``QConfig`` for INT8 deployment."""
     act_obs_cls = _activation_observer_cls(observer_type)
     return QConfig(
@@ -140,13 +147,15 @@ def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
             reduce_range=False,
         ),
         weight=MinMaxObserver.with_args(
+            quant_min=_weight_bounds(backend)[0],
+            quant_max=_weight_bounds(backend)[1],
             dtype=torch.qint8,
             qscheme=torch.per_tensor_symmetric,
         ),
     )
 
 
-def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
+def build_qat_qconfig(observer_type: str = "histogram", backend: str = "qnnpack") -> QConfig:
     """Construct STE ``FakeQuantize`` ``QConfig`` for INT8 QAT."""
     obs_key = str(observer_type).lower()
     if obs_key == "minmax":
@@ -169,8 +178,8 @@ def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
         ),
         weight=FakeQuantize.with_args(
             observer=MovingAverageMinMaxObserver,
-            quant_min=-128,
-            quant_max=127,
+            quant_min=_weight_bounds(backend)[0],
+            quant_max=_weight_bounds(backend)[1],
             dtype=torch.qint8,
             qscheme=torch.per_tensor_symmetric,
         ),
@@ -214,6 +223,7 @@ def calibrate_ptq(
     calibration_batches: int = 4,
     backend: str = "qnnpack",
     fold_bn: bool = True,
+    coverage: dict[str, Any] | None = None,
 ) -> nn.Module:
     """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
     resolved_backend = resolve_quantization_backend(backend)
@@ -221,16 +231,30 @@ def calibrate_ptq(
     ptq_model = copy.deepcopy(fp32_model).cpu().eval()
     if fold_bn:
         ptq_model.fuse_model()
-    ptq_model.qconfig = build_ptq_qconfig(observer_type)
+    ptq_model.qconfig = build_ptq_qconfig(observer_type, resolved_backend)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(ptq_model, inplace=True)
         with torch.no_grad():
-            for batch_idx, (x_batch, _) in enumerate(calibration_loader):
-                if calibration_batches > 0 and batch_idx >= calibration_batches:
-                    break
+            samples = batches = 0
+            counts: dict[int, int] = {}
+            for x_batch, labels in islice(calibration_loader, calibration_batches or None):
                 _ = ptq_model(x_batch.cpu())
+                samples += len(x_batch)
+                batches += 1
+                if coverage is not None:
+                    for label in labels.tolist():
+                        counts[label] = counts.get(label, 0) + 1
+            if not samples:
+                raise ValueError("Empty PTQ calibration split")
+            if coverage is not None:
+                coverage.update(samples=samples, batches=batches, class_counts=counts)
+                dataset = calibration_loader.dataset
+                coverage["available"] = len(dataset)
+                ids = getattr(dataset, "subject_ids", None)
+                if ids is not None and isinstance(calibration_loader.sampler, torch.utils.data.SequentialSampler):
+                    coverage["subjects"] = sorted(set(ids[:samples].tolist()))
         return convert(ptq_model.eval(), inplace=False)
 
 
@@ -315,7 +339,7 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
     torch.backends.quantized.engine = backend
     model = build_model(arch_config).cpu().eval()
     model.fuse_model()
-    model.qconfig = build_ptq_qconfig(observer)
+    model.qconfig = build_ptq_qconfig(observer, backend)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(model, inplace=True)
@@ -349,11 +373,12 @@ def run(
                 f"Stage 'quantize_qat' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
+        bundle = data_bundle or build_dataloaders(cfg)
+        artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_dataloaders(cfg)
             int8_model = load_quantized_model_from_checkpoint(ckpt)
             test_eval = evaluate_classifier(int8_model, bundle.test_loader, device="cpu")
             arch_cfg = ckpt.get("arch_config") or ckpt["model_config"]
@@ -377,6 +402,7 @@ def run(
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, bundle)
 
     requested_backend = str(stage_cfg.get("backend", "qnnpack"))
     backend = resolve_quantization_backend(requested_backend)
@@ -398,7 +424,9 @@ def run(
     profile = profile_model(build_model(arch_config), input_shape=bundle.input_shape)
 
     # Diagnostic PTQ comparison: MinMax (spike-sensitive) vs configured observer
+    coverage: dict[str, Any] = {}
     ptq_minmax = calibrate_ptq(
+        coverage=coverage,
         fp32_model=fp32_model,
         calibration_loader=bundle.calibration_loader,
         observer_type="minmax",
@@ -443,7 +471,7 @@ def run(
         if fold_bn:
             for block in qat_model.blocks:
                 fuse_modules_qat(block, ["conv", "bn"], inplace=True)
-        qat_model.qconfig = build_qat_qconfig(observer_type)
+        qat_model.qconfig = build_qat_qconfig(observer_type, backend)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             prepare_qat(qat_model, inplace=True)
@@ -451,9 +479,7 @@ def run(
         # Warm up activation/weight observers on calibration split before STE training
         qat_model.eval()
         with torch.no_grad():
-            for batch_idx, (x_batch, _) in enumerate(bundle.calibration_loader):
-                if calibration_batches > 0 and batch_idx >= calibration_batches:
-                    break
+            for x_batch, _ in islice(bundle.calibration_loader, calibration_batches or None):
                 _ = qat_model(x_batch.cpu())
 
         qat_epochs = int(qat_cfg.get("epochs", 12))
@@ -468,6 +494,7 @@ def run(
         best_val_loss = float("inf")
         best_int8_model: nn.Module | None = None
 
+        reset_training_rng(bundle.train_loader, seed)
         for epoch in range(1, qat_epochs + 1):
             qat_model.train()
             if epoch > freeze_bn_after:
@@ -549,45 +576,21 @@ def run(
         else (bundle_std.to_dict() if bundle_std is not None else None)
     )
 
-    golden_test_sample: dict[str, Any] | None = None
-    test_ds = bundle.datasets.get("test") if hasattr(bundle, "datasets") else None
-    if test_ds is not None and len(test_ds) > 0:
-        first_x, _ = test_ds[0]
-        if isinstance(first_x, torch.Tensor) and first_x.ndim == 2:
-            chosen_idx = 0
-            chosen_x, chosen_y = test_ds[0]
-            scan_limit = min(len(test_ds), 32)
-            final_int8_model.eval()
-            with torch.no_grad():
-                for cand_idx in range(scan_limit):
-                    cand_x, cand_y = test_ds[cand_idx]
-                    cand_logits = final_int8_model(cand_x.unsqueeze(0).cpu())
-                    if int(cand_logits.argmax(dim=1).item()) == int(cand_y):
-                        chosen_idx = cand_idx
-                        chosen_x = cand_x
-                        chosen_y = cand_y
-                        break
-            golden_test_sample = {
-                "index": int(chosen_idx),
-                "label": int(chosen_y),
-                "window": chosen_x.detach().cpu().to(torch.float32).tolist(),
-            }
-
     extra_payload: dict[str, Any] = {
         "source_checkpoint": str(upstream_path),
         "backend": backend,
         "requested_backend": requested_backend,
+        "weight_code_range": list(_weight_bounds(backend)),
         "observer": observer_type,
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,
         "ptq_comparison": ptq_comparison,
+        "calibration_coverage": coverage,
         "quant_params": quant_params,
         "folded_fp32_state_dict": folded_fp32_sd,
         "history": qat_history,
         "standardizer": standardizer_meta,
     }
-    if golden_test_sample is not None:
-        extra_payload["golden_test_sample"] = golden_test_sample
 
     ckpt_path = artifact_mgr.save_checkpoint(
         filename=ckpt_name,
@@ -605,10 +608,12 @@ def run(
         "arch_config": arch_config,
         "backend": backend,
         "requested_backend": requested_backend,
+        "weight_code_range": list(_weight_bounds(backend)),
         "observer": observer_type,
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,
         "ptq_comparison": ptq_comparison,
+        "calibration_coverage": coverage,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
         "test_accuracy": float(test_final["accuracy"]),

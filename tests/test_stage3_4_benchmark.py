@@ -169,7 +169,7 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
     assert "BatchNormalization" not in op_types
     assert "QuantizeLinear" in op_types
     assert "DequantizeLinear" in op_types
-    assert exp_metrics["onnx"]["ort_max_abs_diff"] < 1e-4
+    assert exp_metrics["onnx"]["ort_max_diff_steps"] <= 1.0001
 
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_logits = sess.run(None, {"imu_window": x_probe[:1].numpy()})[0]
@@ -181,7 +181,9 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
 
     fb_info = stage4.verify_tflite_flatbuffer_structure(tflite_bytes)
     assert fb_info["version"] == 3
-    assert fb_info["operator_count"] == 6
+    assert fb_info["operator_count"] == 9
+    assert fb_info["temporal_padding"] == [3, 2, 1]
+    assert fb_info["peak_adjacent_int8_bytes"] == 2112
     assert all(sh > 0 and sw > 0 for sh, sw in fb_info["conv_strides"])
     assert all(fh > 0 and fw > 0 for fh, fw in fb_info["pool_filters"])
 
@@ -339,6 +341,16 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
     assert int8_row["peak_sram_kb"] == 2.0
     assert int8_row["size_source"] == "model_int8.tflite"
 
+    litert = report["litert_verification"]
+    assert litert["peak_adjacent_int8_bytes"] == 2112
+    assert "LiteRT" in md_text
+    if importlib.util.find_spec("ai_edge_litert") is not None:
+        assert litert["verified"]
+        assert litert["num_samples"] == litert["parity"]["samples"] == 150
+        assert litert["pytorch_int8_agreement_pct"] >= 95.0
+    else:
+        assert not litert["verified"]
+
     # Resume path: disable all stages and re-run benchmark only
     ckpt_mtimes = {
         name: mgr.checkpoint_path(name).stat().st_mtime_ns
@@ -356,6 +368,10 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
 
     for name, prev_mtime in ckpt_mtimes.items():
         assert mgr.checkpoint_path(name).stat().st_mtime_ns == prev_mtime
+
+    (mgr.experiment_dir / "model_int8.tflite").write_bytes(b"stale")
+    with pytest.raises(ValueError, match="Export provenance mismatch"):
+        run_pipeline(cfg_resume)
 
 
 def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -> None:
@@ -375,6 +391,11 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
 
     sp_norm = exp_norm["sensor_params"]
     ts_norm = exp_norm["test_sample"]
+    assert ts_norm["sample_index"] == 0
+    assert ts_norm["ground_truth_class"] == int(bundle_norm.datasets["test"][0][1])
+    assert {"sensor_params.h", "test_sample.h", "model_data.cc", "model_data.h"} <= set(
+        exp_norm["artifact_sha256"]
+    )
     std_dict = bundle_norm.standardizer.to_dict()
     assert sp_norm["has_channel_standardizer"] is True
     assert np.allclose(sp_norm["mean"], std_dict["mean"], atol=1e-5)
@@ -426,6 +447,12 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
     assert "0.0f" in sensor_raw_txt
     assert "1.0f" in sensor_raw_txt
 
+    disabled = copy.deepcopy(cfg_norm)
+    disabled["stages"]["export_edge"]["enabled"] = False
+    (mgr_norm.experiment_dir / "sensor_params.h").write_text("stale", encoding="utf-8")
+    with pytest.raises(ValueError, match="Export provenance mismatch for sensor_params.h"):
+        stage4.run(disabled, mgr_norm, data_bundle=bundle_norm)
+
     # Explicit fallback test: remove 'standardizer' from quantized_qat.pth and remove base_fp32.pth
     isolated_root = tmp_path / "isolated_no_std"
     iso_mgr = StageArtifactManager("iso_fallback", artifacts_root=isolated_root)
@@ -467,3 +494,54 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
             text=True,
         )
         assert res.returncode == 0, f"g++ identity fallback check failed: {res.stderr}"
+
+
+def test_litert_temporal_impulses_match_eager_padding() -> None:
+    """A stride-two center tap must retain samples 0, 8, ... through all three layers."""
+    Interpreter = pytest.importorskip("ai_edge_litert.interpreter").Interpreter
+    model = IMUNet(conv_channels=(4, 4, 4)).eval()
+    with torch.no_grad():
+        for block in model.blocks:
+            block.conv.weight.zero_()
+            block.conv.weight[0, 0, block.conv.kernel_size[0] // 2] = 1
+        model.classifier.weight.zero_()
+        model.classifier.weight[0, 0] = 1
+        model.classifier.bias.zero_()
+    probes = torch.zeros(6, 6, 128)
+    for row, t in enumerate([0, 1, 7, 8, 120, 127]):
+        probes[row, 0, t] = 4
+    eager = stage3.calibrate_ptq(model, [(torch.cat([probes, -probes]), None)], "minmax")
+    fb = stage4.build_tflite_v3_int8_flatbuffer(
+        eager, model.export_architecture_config(), stage3.extract_quant_params(eager)
+    )
+    interpreter = Interpreter(model_content=fb, experimental_preserve_all_tensors=True)
+    interpreter.allocate_tensors()
+    inp = interpreter.get_input_details()[0]
+    scale, zp = inp["quantization"]
+    assert zp != -128
+    tensors = {t["name"]: t["index"] for t in interpreter.get_tensor_details()}
+    for probe in probes:
+        x = probe.numpy().T[None, None]
+        interpreter.set_tensor(inp["index"], np.clip(np.round(x / scale) + zp, -128, 127).astype(np.int8))
+        interpreter.invoke()
+        ref = eager.quant(probe.unsqueeze(0))
+        for i, block in enumerate(eager.blocks):
+            ref = block(ref)
+            expected = ref.int_repr().numpy().transpose(0, 2, 1).astype(np.int16) - 128
+            actual = interpreter.get_tensor(tensors[f"blocks.{i}.act"])
+            np.testing.assert_allclose(actual[:, 0], expected, atol=1, rtol=0)
+
+
+def test_full_calibration_covers_last_subject_and_partial_batch() -> None:
+    for name in ("imu_esp32_uci_har", "gpu_sbc_eurosat"):
+        cfg = load_config(REPO_ROOT / "configs" / f"{name}.yaml")
+        assert cfg["stages"]["quantize_qat"]["ptq"]["calibration_batches"] == 0
+    data = torch.utils.data.TensorDataset(torch.randn(9, 6, 128), torch.arange(9) % 5)
+    data.subject_ids = np.array([26] * 8 + [13])
+    loader = torch.utils.data.DataLoader(data, batch_size=4)
+    for limit, subjects, count in [(2, [26], 8), (0, [13, 26], 9)]:
+        coverage = {}
+        stage3.calibrate_ptq(IMUNet(), loader, "minmax", limit, coverage=coverage)
+        assert coverage["subjects"] == subjects
+        assert coverage["samples"] == sum(coverage["class_counts"].values()) == count
+        assert coverage["available"] == 9
