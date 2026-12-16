@@ -1,0 +1,60 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Packaging / build artifacts
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Test / lint / type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+venv.bak/
+env.bak/
+
+# Pipeline outputs, experiment artifacts, and logs
+artifacts/
+runs/
+logs/
+
+# Binary model weights and exported edge artifacts
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.tflite
+*.pb
+*.bin
+
+# Editor / OS metadata
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
