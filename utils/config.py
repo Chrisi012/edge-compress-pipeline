@@ -18,8 +18,11 @@ REQUIRED_TOP_SECTIONS: tuple[str, ...] = (
     "benchmark",
 )
 VALID_PTQ_OBSERVERS: frozenset[str] = frozenset({"minmax", "histogram", "percentile"})
+VISION_DATASET_TYPES: frozenset[str] = frozenset(
+    {"synthetic_vision", "vision", "real_vision", "eurosat"}
+)
 VALID_DATASET_TYPES: frozenset[str] = frozenset(
-    {"synthetic_imu", "imu", "real_imu", "uci_har", "synthetic_vision"}
+    {"synthetic_imu", "imu", "real_imu", "uci_har", *VISION_DATASET_TYPES}
 )
 REQUIRED_SPLITS: tuple[str, ...] = ("train", "val", "calibration", "test")
 
@@ -100,7 +103,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError(
             f"dataset.type must be one of {sorted(VALID_DATASET_TYPES)}, got '{ds_type}'"
         )
-    if ds_type == "synthetic_vision":
+    if ds_type in VISION_DATASET_TYPES:
         img_sz = dataset.get("image_size")
         if isinstance(img_sz, bool) or not isinstance(img_sz, int) or img_sz <= 0:
             raise ValueError("dataset.image_size must be a positive integer")
@@ -152,6 +155,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
             f"model.num_classes ({model.get('num_classes')}) must match "
             f"dataset.num_classes ({dataset['num_classes']})"
         )
+    if arch == "edge_vision_2d_cnn" and ds_type in VISION_DATASET_TYPES:
+        if model.get("image_size") != dataset["image_size"]:
+            raise ValueError(
+                f"model.image_size ({model.get('image_size')}) must match "
+                f"dataset.image_size ({dataset['image_size']})"
+            )
 
     if arch in ("imu_1d_cnn", "edge_vision_2d_cnn"):
         conv_channels = model.get("conv_channels")
