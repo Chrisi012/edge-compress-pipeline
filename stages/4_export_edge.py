@@ -20,6 +20,7 @@ Export Pipeline:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
 import re
 import warnings
@@ -363,7 +364,7 @@ def build_tflite_v3_int8_flatbuffer(
     opt_conv2d = 1
     opt_pool2d = 5
     opt_fc = 8
-    opt_reshape = 18
+    opt_reshape = 17
     # ActivationFunctionType enum
     act_none = 0
     act_relu = 1
@@ -807,6 +808,15 @@ def run(
     tflite_bytes: bytes | None = None
     if bool(stage_cfg.get("export_tflite_int8", True)):
         tflite_path = exp_dir / "model_int8.tflite"
+        has_external = any(
+            importlib.util.find_spec(pkg) is not None
+            for pkg in ("ai_edge_torch", "onnx2tf")
+        )
+        if not has_external:
+            logger.info(
+                "[Stage 4] ai_edge_torch/onnx2tf not installed; using deterministic "
+                "INT8 TFLite v3 (TFL3) FlatBuffer builder."
+            )
         tflite_bytes = build_tflite_v3_int8_flatbuffer(
             int8_model=int8_model,
             arch_config=arch_config,
