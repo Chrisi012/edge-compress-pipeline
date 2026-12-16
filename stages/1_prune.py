@@ -164,11 +164,12 @@ def run(
                 f"Stage 'prune' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
+        bundle = data_bundle or build_dataloaders(cfg)
+        artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_dataloaders(cfg)
             model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
             profile = profile_model(model, input_shape=bundle.input_shape)
@@ -191,6 +192,7 @@ def run(
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, bundle)
 
     upstream_path = artifact_mgr.resolve_previous_checkpoint("prune", cfg)
     if upstream_path is None:

@@ -413,6 +413,7 @@ def run_pareto_sweep(
     base_mgr = StageArtifactManager(exp_name, artifacts_root=artifacts_root)
     data_bundle = build_dataloaders(cfg)
 
+    base_mgr.bind_run(cfg, data_bundle)
     baseline_fp32 = _ensure_baseline_checkpoint(cfg, base_mgr, data_bundle)
 
     base_ckpt_name = str(cfg["stages"]["train_base"]["checkpoint_name"])

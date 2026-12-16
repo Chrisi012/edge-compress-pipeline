@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from data import build_dataloaders
 from stages import STAGE_MODULES, STAGE_ORDER
 from utils.artifacts import StageArtifactManager
 from utils.config import load_config, validate_config
@@ -88,6 +89,7 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     }
 
     stages_cfg = cfg["stages"]
+    resume_bundle = None
     for stage_name in STAGE_ORDER:
         stage_cfg = stages_cfg[stage_name]
         enabled = bool(stage_cfg.get("enabled", False))
@@ -103,6 +105,11 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
             )
             upstream_ckpt = artifact_mgr.resolve_previous_checkpoint(stage_name, cfg)
             resolved_ckpt = own_ckpt or upstream_ckpt
+            if resolved_ckpt is not None and not dry_run:
+                if resume_bundle is None:
+                    resume_bundle = build_dataloaders(cfg)
+                    artifact_mgr.bind_run(cfg, resume_bundle)
+                artifact_mgr.load_checkpoint(resolved_ckpt.name)
             logger.info(
                 "[SKIP] Stage '%s' disabled | resolved checkpoint: %s",
                 stage_name,

@@ -637,7 +637,9 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
             class_names=expected_names,
         )
         x_all, y_all, loaded_names = loader.load()
-        class_names = tuple(expected_names) if expected_names is not None else loaded_names
+        if expected_names is not None and tuple(expected_names) != loaded_names:
+            raise ValueError("Dataset class_names do not match the configured label order")
+        class_names = loaded_names
         raw_splits = stratified_vision_split(
             x_all,
             y_all,

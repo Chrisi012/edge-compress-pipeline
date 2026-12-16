@@ -37,7 +37,7 @@ from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
 from data import build_dataloaders
 from models.imu_net import compute_conv1d_output_length
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, file_sha256
 from utils.training import load_model_from_checkpoint
 
 _stage3 = importlib.import_module("stages.3_quantize_qat")
@@ -1481,27 +1481,23 @@ def generate_test_sample_header(
 def _resolve_fp32_folded_state(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
-    extra: dict[str, Any],
-    fallback_state: dict[str, torch.Tensor],
+    checkpoint: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
-    """Load and fuse the pre-quantization FP32 model when available for FP32/FP16 ONNX."""
-    src_str = extra.get("source_checkpoint")
-    src_path = Path(src_str) if isinstance(src_str, str) else None
-    if src_path is None or not src_path.is_file():
-        src_path = artifact_mgr.resolve_previous_checkpoint("quantize_qat", cfg)
-    if src_path is not None and src_path.is_file():
-        src_ckpt = torch.load(src_path, map_location="cpu", weights_only=False)
-        fp32_model = load_model_from_checkpoint(src_ckpt, device="cpu").eval()
-        fp32_model.fuse_model()
-        sd = fp32_model.state_dict()
-        return {
-            k: v.detach().cpu().clone()
-            for k, v in sd.items()
-            if k.endswith(
-                (".conv.weight", ".conv.bias", "classifier.weight", "classifier.bias")
-            )
-        }
-    return fallback_state
+    """Only export FP weights from the verified pre-quantization parent."""
+    source = Path(checkpoint["extra"]["source_checkpoint"]).name
+    if source not in checkpoint["provenance"]["parents"]:
+        raise ValueError("Missing FP32 parent in quantization provenance")
+    src_ckpt = artifact_mgr.load_checkpoint(source, map_location="cpu")
+    fp32_model = load_model_from_checkpoint(src_ckpt, device="cpu").eval()
+    fp32_model.fuse_model()
+    sd = fp32_model.state_dict()
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in sd.items()
+        if k.endswith(
+            (".conv.weight", ".conv.bias", "classifier.weight", "classifier.bias")
+        )
+    }
 
 
 def _resolve_esp32_standardizer(
@@ -1583,6 +1579,14 @@ def run(
     if not enabled:
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
+            artifact_mgr.bind_run(cfg, data_bundle or build_dataloaders(cfg))
+            name = stage_cfg["checkpoint_name"]
+            artifact_mgr.load_checkpoint(name)
+            if metrics.get("source_sha256") != file_sha256(artifact_mgr.checkpoint_path(name)):
+                raise ValueError("Export provenance mismatch. Rerun Stage 4.")
+            for filename, digest in metrics["artifact_sha256"].items():
+                if file_sha256(artifact_mgr.experiment_dir / filename) != digest:
+                    raise ValueError(f"Export provenance mismatch for {filename}")
             logger.info("[Stage 4] Loaded existing export metrics '%s'", metrics_name)
             return metrics
         raise FileNotFoundError(
@@ -1600,6 +1604,8 @@ def run(
             )
         ckpt_path = resolved
 
+    data_bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, data_bundle)
     ckpt = artifact_mgr.load_checkpoint(ckpt_path.name, map_location="cpu")
     arch_config = ckpt.get("arch_config") or ckpt["model_config"]
     arch = str(arch_config.get("architecture", "imu_1d_cnn"))
@@ -1617,6 +1623,7 @@ def run(
         "stage": "export_edge",
         "target": target_name,
         "source_checkpoint": str(ckpt_path),
+        "source_sha256": file_sha256(ckpt_path),
         "arch_config": arch_config,
     }
 
@@ -1626,8 +1633,7 @@ def run(
             fp32_folded_state = _resolve_fp32_folded_state(
                 cfg=cfg,
                 artifact_mgr=artifact_mgr,
-                extra=extra,
-                fallback_state=folded_state,
+                checkpoint=ckpt,
             )
             export_metrics["onnx_fp32"] = export_vision_fp_onnx(
                 arch_config=arch_config,
@@ -1764,5 +1770,10 @@ def run(
             export_metrics.get("c_array", {}).get("c_array_bytes", 0),
         )
 
+    export_metrics["artifact_sha256"] = {
+        Path(item[key]).name: file_sha256(Path(item[key]))
+        for item in export_metrics.values() if isinstance(item, dict)
+        for key in ("onnx_path", "tflite_path") if key in item
+    }
     artifact_mgr.save_metrics(metrics_name, export_metrics)
     return export_metrics

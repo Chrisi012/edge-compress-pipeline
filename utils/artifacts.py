@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -27,21 +28,22 @@ def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(checkpoint, dict):
         raise TypeError(f"Checkpoint payload must be a dict, got {type(checkpoint).__name__}")
 
-    if "schema_version" in checkpoint:
-        version = str(checkpoint["schema_version"])
-        if version not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
-            raise ValueError(
-                f"Unsupported checkpoint schema_version '{version}'; "
-                f"expected one of {sorted(SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS)}."
-            )
+    if "schema_version" not in checkpoint:
+        raise ValueError("Missing checkpoint schema_version")
+    version = str(checkpoint["schema_version"])
+    if version not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported checkpoint schema_version '{version}'; "
+            f"expected one of {sorted(SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS)}."
+        )
 
     state_dict = checkpoint.get("model_state_dict")
     if not isinstance(state_dict, dict):
         raise ValueError("Checkpoint is missing a valid 'model_state_dict' mapping.")
 
-    arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
+    arch_config = checkpoint.get("arch_config")
     if not isinstance(arch_config, dict):
-        raise KeyError("Checkpoint is missing both 'arch_config' and 'model_config' metadata.")
+        raise KeyError("Checkpoint is missing required 'arch_config' metadata.")
 
     required_keys = (
         "architecture",
@@ -136,6 +138,46 @@ def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
     return arch_config
 
 
+def file_sha256(path: Path) -> str:
+    """Hash the exact serialized artifact, independent of its directory."""
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
+    """Bind the actual ordered data seen by the model, including labels and subjects."""
+    splits = {}
+    for name, dataset in bundle.datasets.items():
+        digest = hashlib.sha256()
+        for tensor in (dataset.x, dataset.y):
+            array = tensor.detach().cpu().contiguous().numpy()
+            digest.update(str((array.shape, array.dtype)).encode())
+            digest.update(memoryview(array).cast("B"))
+        subjects = getattr(dataset, "subject_ids", None)
+        if subjects is not None:
+            digest.update(_digest(subjects.tolist()).encode())
+        splits[name] = {"samples": len(dataset), "sha256": digest.hexdigest()}
+    return {
+        "seed": cfg["experiment"]["seed"],
+        "split_seed": cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]),
+        "dataset": cfg["dataset"]["type"],
+        "source": cfg.get("data", {}).get("source", "synthetic"),
+        "target": cfg["target"]["name"],
+        "model_sha256": _digest(cfg["model"]),
+        "dataset_config_sha256": _digest(cfg["dataset"]),
+        "class_names": list(bundle.class_names),
+        "standardizer": bundle.standardizer.to_dict() if bundle.standardizer else None,
+        "splits": splits,
+    }
+
+
 class StageArtifactManager:
     """Manages checkpoints and JSON metrics under ``artifacts/<experiment_name>/``.
 
@@ -161,6 +203,40 @@ class StageArtifactManager:
         self.artifacts_root = Path(artifacts_root)
         self.experiment_dir = self.artifacts_root / self.experiment_name
         self.experiment_dir.mkdir(parents=True, exist_ok=True)
+
+        self._manifest: dict[str, Any] | None = None
+        self._stage_hashes: dict[str, str] = {}
+        self._filenames: dict[str, str] = {}
+        self._parents: dict[str, str] = {}
+
+    def bind_run(self, cfg: dict[str, Any], bundle: Any) -> None:
+        """Start a stage with fresh provenance, including when reusing an existing manager."""
+        self._manifest = _run_manifest(cfg, bundle)
+        self._parents = {}
+        self._stage_hashes = {
+            stage: _digest({k: v for k, v in settings.items()
+                            if k not in {"enabled", "checkpoint_name", "metrics_name"}})
+            for stage, settings in cfg["stages"].items()
+        }
+        self._filenames = {cfg["stages"][key]["checkpoint_name"]: key for key in STAGE_ORDER[:-1]}
+
+    def _verify_provenance(self, payload: dict[str, Any], filename: str) -> None:
+        assert self._manifest is not None
+        stage = payload.get("stage")
+        provenance = payload.get("provenance", {})
+        if (stage not in self._stage_hashes or stage != self._filenames.get(filename)
+                or provenance.get("run") != self._manifest
+                or provenance.get("stage_sha256") != self._stage_hashes.get(stage)
+                or payload.get("seed") != self._manifest["seed"]
+                or payload.get("extra", {}).get("standardizer") != self._manifest["standardizer"]):
+            raise ValueError(f"Checkpoint provenance mismatch for {filename}. "
+                             "Use the original data and configuration or rerun the producing stage.")
+        for name, expected in provenance["parents"].items():
+            # Isolated deployment bundles need not contain training checkpoints.
+            if self.checkpoint_exists(name) and file_sha256(self.checkpoint_path(name)) != expected:
+                raise ValueError(f"Upstream checkpoint changed: {name}")
+        self._parents.update(provenance["parents"])
+        self._parents[filename] = file_sha256(self.checkpoint_path(filename))
 
     def checkpoint_path(self, filename: str) -> Path:
         """Return the resolved checkpoint path inside the experiment directory."""
@@ -215,6 +291,13 @@ class StageArtifactManager:
         }
         if extra is not None:
             payload["extra"] = extra
+        if self._manifest is not None:
+            payload["provenance"] = {
+                "run": self._manifest,
+                "parents": dict(self._parents),
+                "stage_sha256": self._stage_hashes[stage],
+            }
+            validate_checkpoint_contract(payload)
         torch.save(payload, out_path)
         return out_path
 
@@ -236,7 +319,11 @@ class StageArtifactManager:
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
         # Checkpoints store structured architecture/metric dicts alongside tensors.
-        return torch.load(ckpt_path, map_location=map_location, weights_only=False)
+        payload = torch.load(ckpt_path, map_location=map_location, weights_only=True)
+        if self._manifest is not None:
+            validate_checkpoint_contract(payload)
+            self._verify_provenance(payload, filename)
+        return payload
 
     def save_metrics(self, filename: str, metrics: dict[str, Any]) -> Path:
         """Serialize stage metrics to formatted JSON.

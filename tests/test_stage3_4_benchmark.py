@@ -359,6 +359,10 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
     for name, prev_mtime in ckpt_mtimes.items():
         assert mgr.checkpoint_path(name).stat().st_mtime_ns == prev_mtime
 
+    (mgr.experiment_dir / "model_int8.tflite").write_bytes(b"stale")
+    with pytest.raises(ValueError, match="Export provenance mismatch"):
+        run_pipeline(cfg_resume)
+
 
 def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -> None:
     """Verify sensor_params.h and test_sample.h with ChannelStandardizer and identity fallback."""

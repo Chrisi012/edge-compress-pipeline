@@ -360,6 +360,7 @@ def _run_single_seed_ablation(
 
     seed_cfg = copy.deepcopy(cfg)
     seed_cfg.setdefault("experiment", {})["seed"] = int(seed)
+    seed_cfg["stages"]["prune"]["target_ratio"] = float(pruning_ratio)
     deterministic = bool(seed_cfg["experiment"].get("deterministic", True))
     target = str(seed_cfg["target"]["name"])
 
@@ -531,7 +532,7 @@ def _run_single_seed_ablation(
     for subdir, label, observer, run_qat, should_verify_litert in quant_variants:
         q_mgr = StageArtifactManager(experiment_name=subdir, artifacts_root=seed_work_dir)
         shutil.copy2(retrained_src, q_mgr.checkpoint_path("retrained_model.pth"))
-        q_cfg = _configure_stage3_quant(seed_cfg, observer=observer, run_qat=run_qat)
+        q_cfg = _configure_stage3_quant(retrain_kd_cfg, observer=observer, run_qat=run_qat)
 
         set_deterministic_seed(seed, deterministic=deterministic)
         STAGE3_MOD.run(q_cfg, q_mgr, data_bundle=data_bundle)

@@ -351,11 +351,12 @@ def run(
                 f"Stage 'quantize_qat' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
+        bundle = data_bundle or build_dataloaders(cfg)
+        artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_dataloaders(cfg)
             int8_model = load_quantized_model_from_checkpoint(ckpt)
             test_eval = evaluate_classifier(int8_model, bundle.test_loader, device="cpu")
             arch_cfg = ckpt.get("arch_config") or ckpt["model_config"]
@@ -379,6 +380,7 @@ def run(
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, bundle)
 
     requested_backend = str(stage_cfg.get("backend", "qnnpack"))
     backend = resolve_quantization_backend(requested_backend)

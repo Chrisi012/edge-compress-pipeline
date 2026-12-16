@@ -29,7 +29,7 @@ from tabulate import tabulate
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, file_sha256
 from utils.reproducibility import set_deterministic_seed
 from utils.training import load_model_from_checkpoint
 
@@ -357,6 +357,19 @@ def run(
 
     target_name = str(cfg.get("target", {}).get("name", "esp32"))
     bundle = data_bundle or build_dataloaders(cfg)
+    artifact_mgr.bind_run(cfg, bundle)
+    export_name = cfg["stages"]["export_edge"]["metrics_name"]
+    export = artifact_mgr.load_metrics(export_name) if artifact_mgr.metrics_exists(export_name) else {}
+
+    def verified_export(path: Path) -> bool:
+        if not path.is_file() or path.name not in export.get("artifact_sha256", {}):
+            return False
+        source = artifact_mgr.checkpoint_path(cfg["stages"]["quantize_qat"]["checkpoint_name"])
+        if (not source.is_file() or export.get("source_sha256") != file_sha256(source)
+                or export["artifact_sha256"][path.name] != file_sha256(path)):
+            raise ValueError(f"Export provenance mismatch for {path.name}. Rerun Stage 4.")
+        return True
+
     num_classes = int(cfg["dataset"]["num_classes"])
     raw_names = tuple(
         getattr(bundle, "class_names", ()) or cfg["dataset"].get("class_names", ()) or ()
@@ -405,7 +418,7 @@ def run(
             peak_sram_kb = profile.peak_sram_kb_int8
             weight_flash_kb = profile.weight_kb_int8_est
             tflite_path = artifact_mgr.experiment_dir / "model_int8.tflite"
-            if target_name != "gpu_sbc" and tflite_path.is_file():
+            if target_name != "gpu_sbc" and verified_export(tflite_path):
                 disk_flash_kb = tflite_path.stat().st_size / 1024.0
                 size_source = "model_int8.tflite"
             else:
@@ -483,7 +496,7 @@ def run(
         )
         for label, stage_key, filename, np_dtype, peak_kb in onnx_specs:
             onnx_path = artifact_mgr.experiment_dir / filename
-            if not onnx_path.is_file():
+            if not verified_export(onnx_path):
                 continue
             disk_kb = onnx_path.stat().st_size / 1024.0
             onnx_eval = evaluate_onnx_classifier(
