@@ -39,7 +39,10 @@ edge-compress-pipeline/
 ├── eval/
 │   ├── __init__.py
 │   ├── benchmark.py            # Accuracy, Macro-F1, Confusion Matrix & latency benchmark
-│   └── pareto_sweep.py         # Automated pruning & quantization Pareto stress-test
+│   ├── pareto_sweep.py         # Automated pruning & quantization Pareto stress-test
+│   └── run_ablation.py         # Multi-seed controlled compression ablation runner
+├── examples/
+│   └── esp32_imu/              # Standalone ESP-IDF TFLM firmware for ESP32 / ESP32-C3
 ├── utils/
 │   ├── __init__.py
 │   ├── artifacts.py            # Stage checkpoint & JSON metric manager
@@ -47,6 +50,7 @@ edge-compress-pipeline/
 │   ├── reproducibility.py      # Deterministic seeding & DataLoader helpers
 │   └── training.py             # Shared device, evaluation, and checkpoint loaders
 ├── tests/
+│   ├── test_ablation.py
 │   ├── test_benchmark_metrics.py
 │   ├── test_config.py
 │   ├── test_gpu_sbc_pipeline.py
@@ -181,6 +185,18 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 ```
 
 For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for repository invariants, artifact paths, and verification commands.
+
+## End-to-End ESP32 Deployment
+
+For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-compile C++17 firmware files under `artifacts/<experiment_name>/`:
+
+- **`model_data.h` / `model_data.cc`**: 16-byte aligned INT8 `TFL3` FlatBuffer C array (`model_data`, `model_data_len`, `MODEL_DATA_SIZE_BYTES`).
+- **`sensor_params.h`**: Input geometry (`[1, 1, T, C]`), class names, and train-split z-score `kChannelMean` / `kChannelStd` (with safe identity fallback `mean=0.0f, std=1.0f` when unstandardized) plus inline `NormalizeSensorChannel()` / `QuantizeNormalizedToInt8()` helpers.
+- **`test_sample.h`**: Golden normalized test window, pre-quantized NHWC `int8` input (`kTestSampleInputInt8`), expected INT8 logits (`kTestSampleExpectedLogitsInt8`), and `kTestSampleExpectedClass` (verified against `ai_edge_litert`).
+
+A complete **ESP-IDF (`>= 5.0`)** reference firmware project for both **ESP32** and **ESP32-C3** lives in [examples/esp32_imu/](examples/esp32_imu/README.md). It uses `espressif/esp-tflite-micro` with a minimal `tflite::MicroMutableOpResolver<6>` (`Conv2D`, `AveragePool2D`, `FullyConnected`, `Reshape`, `Quantize`, `Dequantize`), prints exact `arena_used_bytes()`, verifies golden sample INT8 logit parity, runs an `N = 50` microsecond latency benchmark via `esp_timer_get_time()`, and includes an optional live MPU-6050 I2C driver (`USE_LIVE_MPU6050`).
+
+See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy commands, `idf.py` build/flash instructions, and I2C wiring.
 
 ## Measurement Methodology
 
