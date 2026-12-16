@@ -102,6 +102,7 @@ class IMUWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         features: np.ndarray | torch.Tensor,
         labels: np.ndarray | torch.Tensor,
         standardizer: ChannelStandardizer | None = None,
+        subject_ids: np.ndarray | Sequence[Any] | None = None,
     ) -> None:
         """Initialize the windowed IMU dataset.
 
@@ -128,12 +129,21 @@ class IMUWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             raise ValueError(
                 f"Labels shape {y_np.shape} incompatible with features shape {x_np.shape}"
             )
+        subjects_np = None if subject_ids is None else np.asarray(subject_ids)
+        if subjects_np is not None and (
+            subjects_np.ndim != 1 or subjects_np.shape[0] != x_np.shape[0]
+        ):
+            raise ValueError(
+                f"Subject IDs shape {subjects_np.shape} incompatible with "
+                f"features shape {x_np.shape}"
+            )
 
         if standardizer is not None:
             x_np = standardizer.transform(x_np)
 
         self.x = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32))
         self.y = torch.from_numpy(np.ascontiguousarray(y_np, dtype=np.int64))
+        self.subject_ids = subjects_np
 
     def __len__(self) -> int:
         return int(self.x.shape[0])
@@ -219,6 +229,222 @@ class IMUWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         x_arr = np.stack(windows, axis=0)
         y_arr = np.asarray(win_labels, dtype=np.int64)
         return cls(features=x_arr, labels=y_arr, standardizer=standardizer)
+
+
+def _validate_real_imu_arrays(
+    features: np.ndarray,
+    labels: np.ndarray,
+    subject_ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Validate and normalize the common windowed-array representation."""
+    x = np.asarray(features, dtype=np.float32)
+    y = np.asarray(labels)
+    subjects = np.asarray(subject_ids)
+    if x.ndim != 3 or x.shape[1] != len(CHANNEL_NAMES):
+        raise ValueError(f"Expected features with shape (N, 6, T), got {x.shape}")
+    if x.shape[0] == 0 or x.shape[2] == 0:
+        raise ValueError("Real IMU dataset must contain at least one non-empty window")
+    if y.ndim != 1 or y.shape[0] != x.shape[0]:
+        raise ValueError(f"Labels shape {y.shape} incompatible with features shape {x.shape}")
+    if subjects.ndim != 1 or subjects.shape[0] != x.shape[0]:
+        raise ValueError(
+            f"Subject IDs shape {subjects.shape} incompatible with features shape {x.shape}"
+        )
+    if not np.issubdtype(y.dtype, np.integer):
+        if not np.issubdtype(y.dtype, np.number) or not np.all(np.isfinite(y)):
+            raise ValueError("Real IMU labels must be finite integers")
+        if not np.all(y == np.floor(y)):
+            raise ValueError("Real IMU labels must be integers")
+    if not np.all(np.isfinite(x)):
+        raise ValueError("Real IMU features must contain only finite values")
+    if np.issubdtype(subjects.dtype, np.number) and not np.all(
+        np.isfinite(subjects)
+    ):
+        raise ValueError("Real IMU subject IDs must be finite")
+    if any(value is None or str(value).strip() == "" for value in subjects):
+        raise ValueError("Real IMU subject IDs must be present for every window")
+    return x, y.astype(np.int64), subjects
+
+
+def _load_npz_imu(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load windowed arrays from a NumPy archive with common key aliases."""
+    with np.load(path, allow_pickle=False) as archive:
+        aliases = {
+            "features": ("x", "features", "X"),
+            "labels": ("y", "labels", "Y"),
+            "subjects": ("subject_ids", "subject_id", "subjects", "subject"),
+        }
+        selected: dict[str, np.ndarray] = {}
+        for field, names in aliases.items():
+            key = next((name for name in names if name in archive), None)
+            if key is None:
+                raise ValueError(
+                    f"NumPy archive {path} must contain {field} "
+                    f"(one of {', '.join(names)})"
+                )
+            selected[field] = archive[key]
+    return _validate_real_imu_arrays(
+        selected["features"], selected["labels"], selected["subjects"]
+    )
+
+
+def _uci_har_root(path: Path) -> Path:
+    """Resolve a UCI HAR dataset root from the supplied directory."""
+    candidates = (path, path / "UCI HAR Dataset")
+    for candidate in candidates:
+        if all(
+            (candidate / split / f"subject_{split}.txt").is_file()
+            for split in ("train", "test")
+        ):
+            return candidate
+    raise ValueError(
+        f"Could not find UCI HAR train/test subject files under dataset path: {path}"
+    )
+
+
+def _load_uci_har(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load the six body acceleration/gyroscope channels from UCI HAR."""
+    root = _uci_har_root(path)
+    feature_names = tuple(
+        f"body_{sensor}_{axis}"
+        for sensor in ("acc", "gyro")
+        for axis in ("x", "y", "z")
+    )
+    features: list[np.ndarray] = []
+    labels: list[np.ndarray] = []
+    subjects: list[np.ndarray] = []
+    for split in ("train", "test"):
+        split_dir = root / split
+        signal_dir = split_dir / "Inertial Signals"
+        channels = [
+            np.loadtxt(signal_dir / f"{name}_{split}.txt", dtype=np.float32)
+            for name in feature_names
+        ]
+        split_x = np.stack(channels, axis=1)
+        split_y = np.loadtxt(split_dir / f"y_{split}.txt", dtype=np.int64).reshape(-1)
+        split_subjects = np.loadtxt(
+            split_dir / f"subject_{split}.txt", dtype=np.int64
+        ).reshape(-1)
+        features.append(split_x)
+        labels.append(split_y - 1)
+        subjects.append(split_subjects)
+    return _validate_real_imu_arrays(
+        np.concatenate(features), np.concatenate(labels), np.concatenate(subjects)
+    )
+
+
+def _load_subject_csv(
+    path: Path,
+    window_length: int,
+    stride: int,
+    feature_cols: Sequence[str],
+    label_col: str,
+    subject_col: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Window row-wise CSV recordings without crossing subject boundaries."""
+    if window_length <= 0 or stride <= 0:
+        raise ValueError("window_length and stride must be positive integers")
+    recordings: dict[str, tuple[list[list[float]], list[str]]] = {}
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError(f"CSV file has no header row: {path}")
+        required = (*feature_cols, label_col, subject_col)
+        missing = [column for column in required if column not in reader.fieldnames]
+        if missing:
+            raise ValueError(f"CSV missing required columns {missing}: {path}")
+        for row in reader:
+            subject = row[subject_col].strip()
+            if not subject:
+                raise ValueError(f"CSV has an empty {subject_col} value: {path}")
+            if subject not in recordings:
+                recordings[subject] = ([], [])
+            samples, labels = recordings[subject]
+            samples.append([float(row[column]) for column in feature_cols])
+            labels.append(row[label_col].strip())
+
+    if not recordings:
+        raise ValueError(f"CSV contains no recordings: {path}")
+    all_label_values = {label for _, labels in recordings.values() for label in labels}
+    try:
+        label_map = {label: int(label) for label in all_label_values}
+    except ValueError:
+        label_map = {label: index for index, label in enumerate(sorted(all_label_values))}
+
+    windows: list[np.ndarray] = []
+    window_labels: list[int] = []
+    window_subjects: list[str] = []
+    for subject, (samples, labels) in recordings.items():
+        if len(samples) < window_length:
+            continue
+        data = np.asarray(samples, dtype=np.float32)
+        label_array = np.asarray([label_map[label] for label in labels], dtype=np.int64)
+        for start in range(0, len(samples) - window_length + 1, stride):
+            end = start + window_length
+            windows.append(data[start:end].T)
+            window_labels.append(int(np.bincount(label_array[start:end]).argmax()))
+            window_subjects.append(subject)
+    if not windows:
+        raise ValueError(f"CSV contains no complete windows of length {window_length}: {path}")
+    return _validate_real_imu_arrays(
+        np.stack(windows),
+        np.asarray(window_labels, dtype=np.int64),
+        np.asarray(window_subjects),
+    )
+
+
+def load_imu_from_csv_or_npz(
+    dataset_path: str | Path,
+    window_length: int = 128,
+    stride: int = 64,
+    feature_cols: Sequence[str] = CHANNEL_NAMES,
+    label_col: str = "label",
+    subject_col: str = "subject_id",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load real windowed IMU arrays and subject metadata from CSV, NPZ, or UCI HAR.
+
+    NumPy archives contain ``x``/``features`` with shape ``(N, 6, T)``,
+    ``y``/``labels``, and ``subject_ids``/``subject_id``. CSV files contain
+    one timestamped sensor sample per row and must include a subject column;
+    windows are generated independently for each subject. UCI HAR directories
+    are read from their six body-acceleration and body-gyroscope signal files.
+    """
+    path = Path(dataset_path)
+    if not path.exists():
+        raise FileNotFoundError(f"IMU dataset path not found: {path}")
+    if path.is_file() and path.suffix.lower() == ".npz":
+        return _load_npz_imu(path)
+    if path.is_file() and path.suffix.lower() == ".csv":
+        return _load_subject_csv(
+            path, window_length, stride, feature_cols, label_col, subject_col
+        )
+    if path.is_dir():
+        return _load_uci_har(path)
+    raise ValueError(
+        f"Unsupported real IMU dataset path {path}; expected a CSV, NPZ, or UCI HAR directory"
+    )
+
+
+class RealIMUDatasetLoader:
+    """Convenience loader for real IMU files with strict subject-wise splitting."""
+
+    def __init__(
+        self,
+        dataset_path: str | Path,
+        window_length: int = 128,
+        stride: int = 64,
+    ) -> None:
+        self.dataset_path = Path(dataset_path)
+        self.window_length = window_length
+        self.stride = stride
+
+    def load(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return validated feature, label, and per-window subject arrays."""
+        return load_imu_from_csv_or_npz(
+            self.dataset_path,
+            window_length=self.window_length,
+            stride=self.stride,
+        )
 
 
 class SyntheticIMUGenerator:
@@ -476,6 +702,57 @@ class IMUDataBundle:
         return self.loaders["test"]
 
 
+def subject_wise_split(
+    subject_ids: np.ndarray | Sequence[Any],
+    split_sizes: dict[str, int],
+    seed: int = 0,
+) -> dict[str, np.ndarray]:
+    """Partition window indices by subject, never allowing a subject across splits.
+
+    The configured split sizes determine target proportions; actual split sample
+    counts depend on the number of windows per subject.
+    """
+    split_names = ("train", "val", "calibration", "test")
+    subjects = np.asarray(subject_ids)
+    if subjects.ndim != 1 or subjects.size == 0:
+        raise ValueError("subject_ids must be a non-empty one-dimensional array")
+    if set(split_sizes) != set(split_names):
+        raise ValueError(f"split_sizes must define exactly {split_names}")
+    targets = np.asarray([split_sizes[name] for name in split_names], dtype=np.float64)
+    if np.any(targets <= 0):
+        raise ValueError("Every subject-wise split must have a positive target size")
+
+    unique_subjects = np.unique(subjects)
+    if unique_subjects.size < len(split_names):
+        raise ValueError(
+            f"Need at least {len(split_names)} unique subjects for "
+            f"{len(split_names)} splits, got {unique_subjects.size}"
+        )
+
+    rng = np.random.default_rng(seed)
+    shuffled_subjects = rng.permutation(unique_subjects)
+    shuffled_subjects = sorted(
+        shuffled_subjects,
+        key=lambda subject: -int(np.count_nonzero(subjects == subject)),
+    )
+    assigned: dict[str, list[Any]] = {name: [] for name in split_names}
+    assigned_counts = np.zeros(len(split_names), dtype=np.int64)
+    subject_counts = {
+        subject: int(np.count_nonzero(subjects == subject)) for subject in unique_subjects
+    }
+
+    for subject in shuffled_subjects:
+        ratios = assigned_counts / targets
+        split_idx = int(np.argmin(ratios))
+        assigned[split_names[split_idx]].append(subject)
+        assigned_counts[split_idx] += subject_counts[subject]
+
+    return {
+        name: np.flatnonzero(np.isin(subjects, assigned[name]))
+        for name in split_names
+    }
+
+
 def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     """Build deterministic ``train``, ``val``, ``calibration``, and ``test`` DataLoaders.
 
@@ -487,6 +764,9 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     """
     seed = int(cfg["experiment"]["seed"])
     ds_cfg = cfg["dataset"]
+    data_cfg = cfg.get("data", {})
+    source = str(data_cfg.get("source", ds_cfg.get("source", "synthetic"))).lower()
+    dataset_path = data_cfg.get("dataset_path", ds_cfg.get("dataset_path"))
     num_channels = int(ds_cfg["num_channels"])
     window_length = int(ds_cfg["window_length"])
     sample_rate_hz = float(ds_cfg.get("sample_rate_hz", 100.0))
@@ -498,20 +778,55 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     batch_size = int(dl_cfg.get("batch_size", 64))
     num_workers = int(dl_cfg.get("num_workers", 0))
 
-    generator = SyntheticIMUGenerator(
-        num_channels=num_channels,
-        window_length=window_length,
-        sample_rate_hz=sample_rate_hz,
-        class_names=class_names,
-        noise_cfg=ds_cfg.get("noise"),
-    )
-
-    raw_splits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for split_name in ("train", "val", "calibration", "test"):
-        split_seed = seed + SPLIT_SEED_OFFSETS[split_name]
-        raw_splits[split_name] = generator.generate_split(
-            num_samples=int(splits_cfg[split_name]),
-            seed=split_seed,
+    if source == "synthetic":
+        generator = SyntheticIMUGenerator(
+            num_channels=num_channels,
+            window_length=window_length,
+            sample_rate_hz=sample_rate_hz,
+            class_names=class_names,
+            noise_cfg=ds_cfg.get("noise"),
+        )
+        raw_splits: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+        for split_name in ("train", "val", "calibration", "test"):
+            split_seed = seed + SPLIT_SEED_OFFSETS[split_name]
+            x_arr, y_arr = generator.generate_split(
+                num_samples=int(splits_cfg[split_name]),
+                seed=split_seed,
+            )
+            raw_splits[split_name] = (x_arr, y_arr, None)
+    elif source == "file":
+        if not dataset_path:
+            raise ValueError("data.dataset_path is required when data.source is 'file'")
+        x_arr, y_arr, subject_ids = RealIMUDatasetLoader(
+            dataset_path,
+            window_length=window_length,
+            stride=int(ds_cfg.get("stride", max(1, window_length // 2))),
+        ).load()
+        if x_arr.shape[1:] != (num_channels, window_length):
+            raise ValueError(
+                f"Real IMU windows must have shape (N, {num_channels}, {window_length}), "
+                f"got {x_arr.shape}"
+            )
+        num_classes = int(ds_cfg["num_classes"])
+        if int(y_arr.min()) < 0 or int(y_arr.max()) >= num_classes:
+            raise ValueError(
+                f"Real IMU labels must be in [0, {num_classes - 1}] to match "
+                "dataset.num_classes"
+            )
+        split_indices = subject_wise_split(
+            subject_ids,
+            split_sizes={name: int(splits_cfg[name]) for name in (
+                "train", "val", "calibration", "test"
+            )},
+            seed=seed,
+        )
+        raw_splits = {
+            name: (x_arr[indices], y_arr[indices], subject_ids[indices])
+            for name, indices in split_indices.items()
+        }
+    else:
+        raise ValueError(
+            f"Unsupported data.source '{source}'; expected 'synthetic' or 'file'"
         )
 
     # Fit channel statistics exclusively on train to avoid val/cal/test leakage
@@ -521,8 +836,10 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
 
     datasets: dict[str, IMUWindowDataset] = {}
     loaders: dict[str, DataLoader[tuple[torch.Tensor, torch.Tensor]]] = {}
-    for split_name, (x_arr, y_arr) in raw_splits.items():
-        dataset = IMUWindowDataset(x_arr, y_arr, standardizer=standardizer)
+    for split_name, (x_arr, y_arr, subject_ids) in raw_splits.items():
+        dataset = IMUWindowDataset(
+            x_arr, y_arr, standardizer=standardizer, subject_ids=subject_ids
+        )
         datasets[split_name] = dataset
         is_train = split_name == "train"
         split_seed = seed + SPLIT_SEED_OFFSETS[split_name]

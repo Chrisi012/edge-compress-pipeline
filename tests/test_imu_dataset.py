@@ -7,15 +7,19 @@ import csv
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from data import (
     CHANNEL_NAMES,
     ChannelStandardizer,
     IMUWindowDataset,
+    RealIMUDatasetLoader,
     SyntheticIMUGenerator,
     build_imu_dataloaders,
+    subject_wise_split,
 )
+from models.imu_net import IMUNet
 from utils import load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -158,3 +162,86 @@ def test_swappable_numpy_and_csv_dataset_loaders(tmp_path: Path) -> None:
     assert len(ds_csv) == 3
     assert ds_csv.x.shape == (3, 6, 128)
     assert ds_csv.y.tolist() == [0, 0, 4]
+
+
+def test_real_imu_subject_splits_and_train_only_normalization(tmp_path: Path) -> None:
+    """Real file splits isolate subjects and fit normalization on train windows only."""
+    rng = np.random.default_rng(12)
+    subject_ids = np.repeat(np.arange(16), 4)
+    features = np.stack(
+        [
+            rng.normal(loc=float(subject) * 10, scale=1.0, size=(6, 128))
+            for subject in subject_ids
+        ]
+    ).astype(np.float32)
+    labels = np.tile(np.arange(4, dtype=np.int64), len(subject_ids) // 4)
+    dataset_path = tmp_path / "wearable.npz"
+    np.savez(dataset_path, x=features, y=labels, subject_ids=subject_ids)
+
+    cfg = load_config(REPO_ROOT / "configs" / "imu_esp32.yaml")
+    cfg["data"] = {"source": "file", "dataset_path": str(dataset_path)}
+    bundle = build_imu_dataloaders(cfg)
+
+    subject_sets = {
+        split: set(bundle.datasets[split].subject_ids.tolist())
+        for split in ("train", "val", "calibration", "test")
+    }
+    for split_a, split_b in (
+        ("train", "val"),
+        ("train", "calibration"),
+        ("train", "test"),
+        ("val", "calibration"),
+        ("val", "test"),
+        ("calibration", "test"),
+    ):
+        assert subject_sets[split_a].isdisjoint(subject_sets[split_b])
+
+    assert bundle.standardizer is not None
+    expected_train_features = features[
+        np.isin(subject_ids, list(subject_sets["train"]))
+    ]
+    np.testing.assert_allclose(
+        bundle.standardizer.mean[:, 0],
+        expected_train_features.mean(axis=(0, 2)),
+    )
+    np.testing.assert_allclose(
+        bundle.standardizer.std[:, 0],
+        expected_train_features.std(axis=(0, 2)),
+    )
+    assert not np.allclose(
+        bundle.standardizer.mean[:, 0], features.mean(axis=(0, 2))
+    )
+
+    batch_x, _ = next(iter(bundle.train_loader))
+    assert batch_x.shape == (len(bundle.datasets["train"]), 6, 128)
+    assert batch_x.dtype == torch.float32
+    model = IMUNet()
+    assert model(batch_x).shape == (batch_x.shape[0], 5)
+
+
+def test_subject_wise_split_requires_one_subject_per_split() -> None:
+    """A subject-wise split must fail instead of allowing an empty split."""
+    with pytest.raises(ValueError, match="at least 4 unique subjects"):
+        subject_wise_split(
+            np.asarray([1, 1, 2, 2, 3, 3]),
+            {"train": 3, "val": 1, "calibration": 1, "test": 1},
+            seed=1,
+        )
+
+
+def test_real_imu_csv_loader_tracks_subjects(tmp_path: Path) -> None:
+    """CSV windowing preserves per-subject metadata and never spans subjects."""
+    csv_path = tmp_path / "recordings.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([*CHANNEL_NAMES, "label", "subject_id"])
+        for subject in range(4):
+            for idx in range(128):
+                writer.writerow([float(subject + idx / 128)] * 6 + [subject % 2, subject])
+
+    x, y, subject_ids = RealIMUDatasetLoader(
+        csv_path, window_length=128, stride=64
+    ).load()
+    assert x.shape == (4, 6, 128)
+    assert y.tolist() == [0, 1, 0, 1]
+    assert set(subject_ids.tolist()) == {"0", "1", "2", "3"}
