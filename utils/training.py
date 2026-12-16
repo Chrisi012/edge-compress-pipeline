@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from models import build_model
+from utils.artifacts import validate_checkpoint_contract
 
 
 def resolve_device(device_name: str = "cpu") -> torch.device:
@@ -85,13 +86,9 @@ def load_model_from_checkpoint(
     """Reconstruct a model from checkpoint ``arch_config`` and load weights.
 
     Supports both 1D ``IMUNet`` and 2D ``EdgeVisionNet`` using saved
-    ``arch_config`` so pruned channel widths are instantiated cleanly.
+    ``arch_config`` after verifying ``schema_version`` and channel geometry.
     """
-    arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
-    if not isinstance(arch_config, dict):
-        raise KeyError(
-            "Checkpoint is missing both 'arch_config' and 'model_config' metadata"
-        )
+    arch_config = validate_checkpoint_contract(checkpoint)
     target_device = torch.device(device) if isinstance(device, str) else device
     model = build_model(arch_config)
     model.load_state_dict(checkpoint["model_state_dict"])

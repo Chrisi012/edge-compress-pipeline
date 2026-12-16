@@ -48,7 +48,7 @@ from torch.utils.data import DataLoader
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, validate_checkpoint_contract
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
@@ -271,13 +271,11 @@ def extract_folded_fp32_state_dict(int8_model: nn.Module) -> dict[str, torch.Ten
 def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Module:
     """Reconstruct a converted INT8 model (1D or 2D) from ``quantized_qat.pth``.
 
-    Applies the exact pruned ``arch_config``, fuses ``Conv + BatchNorm``,
-    prepares/converts the eager quantized graph for the saved backend, and loads
-    the quantized ``state_dict()``.
+    Applies the exact pruned ``arch_config`` after schema and channel-geometry
+    validation, fuses ``Conv + BatchNorm``, prepares/converts the eager
+    quantized graph for the saved backend, and loads the quantized weights.
     """
-    arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
-    if not isinstance(arch_config, dict):
-        raise KeyError("Quantized checkpoint missing 'arch_config' metadata")
+    arch_config = validate_checkpoint_contract(checkpoint)
     extra = checkpoint.get("extra", {})
     backend = str(extra.get("backend", "qnnpack"))
     observer = str(extra.get("observer", "histogram"))

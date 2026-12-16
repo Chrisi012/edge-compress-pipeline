@@ -1,6 +1,10 @@
 """Utility modules for configuration, reproducibility, artifacts, and training."""
 
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import (
+    CHECKPOINT_SCHEMA_VERSION,
+    StageArtifactManager,
+    validate_checkpoint_contract,
+)
 from utils.config import load_config, validate_config
 from utils.reproducibility import (
     make_torch_generator,
@@ -15,6 +19,7 @@ from utils.training import (
 )
 
 __all__ = [
+    "CHECKPOINT_SCHEMA_VERSION",
     "StageArtifactManager",
     "evaluate_classifier",
     "load_config",
@@ -24,5 +29,6 @@ __all__ = [
     "make_worker_init_fn",
     "resolve_device",
     "set_deterministic_seed",
+    "validate_checkpoint_contract",
     "validate_config",
 ]
