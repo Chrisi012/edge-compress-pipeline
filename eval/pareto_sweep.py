@@ -28,7 +28,7 @@ from tabulate import tabulate
 
 from data import build_dataloaders
 from models.profiler import profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, atomic_output_path, atomic_write_text
 from utils.config import load_config, validate_config
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
@@ -73,7 +73,12 @@ def _ensure_baseline_checkpoint(
         model = load_model_from_checkpoint(ckpt, device=device)
         profile = profile_model(model, input_shape=data_bundle.input_shape)
         if base_mgr.metrics_exists(base_metrics_name):
-            metrics = base_mgr.load_metrics(base_metrics_name)
+            metrics = base_mgr.load_verified_stage_metrics(
+                base_metrics_name,
+                stage="train_base",
+                checkpoint_filename=base_ckpt_name,
+                checkpoint_payload=ckpt,
+            )
         else:
             test_eval = evaluate_classifier(model, data_bundle.test_loader, device=device)
             metrics = {
@@ -368,7 +373,8 @@ def plot_pareto_frontier(
         y=0.97,
     )
 
-    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    with atomic_output_path(out_path) as tmp_plot:
+        fig.savefig(tmp_plot, dpi=300, bbox_inches="tight")
     plt.close(fig)
     logger.info("[Pareto] Saved Pareto frontier plot to %s", out_path)
     return out_path
@@ -401,6 +407,7 @@ def run_pareto_sweep(
         raise ValueError(
             f"Unsupported Pareto sweep target '{target_name}' (expected 'esp32' or 'gpu_sbc')."
         )
+    validate_config(cfg)
     is_gpu_sbc = target_name == "gpu_sbc"
 
     exp_cfg = cfg["experiment"]
@@ -548,7 +555,8 @@ def run_pareto_sweep(
 
     base_mgr.save_metrics("pareto_sweep.json", report)
     md_path = base_mgr.experiment_dir / "pareto_table.md"
-    md_path.write_text(
+    atomic_write_text(
+        md_path,
         f"# Pareto Compression Sweep — `{exp_name}` ({cfg['target']['name']})\n\n"
         f"{markdown_table}\n",
         encoding="utf-8",

@@ -24,7 +24,7 @@ import torch_pruning as tp
 
 from data import build_dataloaders
 from models import profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, file_sha256
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
@@ -71,6 +71,13 @@ def prune_model(
         raise ValueError(f"iterative_steps must be >= 1, got {iterative_steps}")
     if min_channels < 1:
         raise ValueError(f"min_channels must be >= 1, got {min_channels}")
+    method_lower = str(method).lower()
+    if method_lower not in {"structured_l1", "structured_l2"}:
+        raise ValueError(
+            f"Unsupported pruning method '{method}'; expected 'structured_l1' or 'structured_l2'."
+        )
+    if round_to is not None and int(round_to) < 1:
+        raise ValueError(f"round_to must be >= 1, got {round_to}")
 
     orig_in_channels = int(model.blocks[0].conv.in_channels)
     orig_num_classes = int(model.classifier.out_features)
@@ -82,8 +89,7 @@ def prune_model(
     device = next(model.parameters()).device
     example_inputs = torch.randn(input_shape, dtype=torch.float32, device=device)
 
-    method_lower = method.lower()
-    norm_p = 2 if "l2" in method_lower else 1
+    norm_p = 2 if method_lower == "structured_l2" else 1
     importance = tp.importance.MagnitudeImportance(p=norm_p)
 
     ignored_layers: list[nn.Module] = [model.classifier]
@@ -170,7 +176,12 @@ def run(
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
         if artifact_mgr.metrics_exists(metrics_name):
-            metrics = artifact_mgr.load_metrics(metrics_name)
+            metrics = artifact_mgr.load_verified_stage_metrics(
+                metrics_name,
+                stage="prune",
+                checkpoint_filename=ckpt_name,
+                checkpoint_payload=ckpt,
+            )
         else:
             model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
@@ -183,6 +194,8 @@ def run(
                 "total_params": profile.total_params,
                 "total_macs": profile.total_macs,
                 "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
+                "checkpoint_sha256": file_sha256(artifact_mgr.checkpoint_path(ckpt_name)),
+                "provenance": ckpt.get("provenance"),
                 "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
             }
         logger.info(
@@ -311,6 +324,8 @@ def run(
         "test_accuracy": float(test_eval["accuracy"]),
         "test_loss": float(test_eval["loss"]),
         "disk_size_kb": disk_size_kb,
+        "checkpoint_sha256": file_sha256(ckpt_path),
+        "provenance": artifact_mgr.last_saved_provenance,
         "checkpoint_path": str(ckpt_path),
     }
     artifact_mgr.save_metrics(metrics_name, full_metrics)
