@@ -1,36 +1,287 @@
-"""Stage 1: Physical structured channel pruning (stub for upcoming milestone).
+"""Stage 1: Physical structured channel pruning via torch-pruning DepGraph.
 
-Expected Contract:
-    - Loads upstream baseline checkpoint ``(B, C_in, T) -> (B, K)`` from Stage 0.
-    - Applies dependency-aware physical channel removal (e.g., ``torch_pruning.DepGraph``
-      with L1 channel importance) so Conv1d/BatchNorm1d shapes and MACs shrink physically
-      rather than relying on unstructured zero-masking.
-    - Protects input sensor channels (``C_in = 6``) and output logits (``K = 5``)
-      while supporting configurable ``target_ratio`` and ``iterative_steps``.
-    - MCU memory assumption: reducing intermediate channels ``C_l`` quadratically shrinks
-      Conv MACs (``O(C_in * C_out)``) and linearly shrinks peak adjacent SRAM buffers.
-    - Outputs saved to ``artifacts/<experiment_name>/``:
-      * ``pruned_model.pth`` and ``pruned_metrics.json``
+Dependency & Tensor Shape Semantics:
+    - Traces the computational graph of ``IMUNet`` on ``(1, C_in, T)`` inputs:
+      ``Conv1d_i.out_channels -> BatchNorm1d_i -> Conv1d_{i+1}.in_channels``
+      and ``Conv1d_last.out_channels -> AvgPool1d -> Flatten -> Linear.in_features``.
+    - Filter groups are ranked by structured L1 or L2 norm:
+      ``I_j = ||W_j||_p`` across output filter slice ``W_j`` of shape ``(C_in, K)``.
+    - Unlike unstructured zero-masking, physical channel slicing removes filters
+      from ``Conv1d``, ``BatchNorm1d``, and downstream consumer weights so tensor
+      shapes, MACs (``O(C_in * C_out)``), and peak adjacent SRAM buffers shrink.
+    - Input sensor channels (``C_in = 6``) and output class logits (``K = 5``)
+      are explicitly protected from pruning.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
+import torch
+import torch_pruning as tp
+
+from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
+from models.imu_net import IMUNet, profile_model
 from utils.artifacts import StageArtifactManager
+from utils.reproducibility import set_deterministic_seed
+from utils.training import (
+    evaluate_classifier,
+    load_imunet_from_checkpoint,
+    resolve_device,
+)
+
+logger = logging.getLogger("edge_compress.stage1_prune")
 
 
-def run(cfg: dict[str, Any], artifact_mgr: StageArtifactManager) -> dict[str, Any]:
-    """Execute Stage 1 structured physical channel pruning.
+def prune_imunet(
+    model: IMUNet,
+    target_ratio: float,
+    method: str = "structured_l1",
+    iterative_steps: int = 2,
+    round_to: int = 4,
+    input_shape: tuple[int, int, int] = (1, 6, 128),
+    protect_input_channels: bool = True,
+    protect_output_logits: bool = True,
+) -> IMUNet:
+    """Physically prune structured channels from ``IMUNet`` using ``DepGraph``.
+
+    Args:
+        model: Pretrained ``IMUNet`` instance modified in-place and returned.
+        target_ratio: Fraction of prunable channels to remove in ``(0.0, 0.95)``.
+        method: Channel ranking norm (``"structured_l1"`` or ``"structured_l2"``).
+        iterative_steps: Number of incremental pruning steps to reach ``target_ratio``.
+        round_to: Hardware channel alignment multiple (e.g., 4 for ESP-DL SIMD).
+        input_shape: Static dummy input tensor shape ``(1, C_in, T)``.
+        protect_input_channels: Verify input channel count remains untouched.
+        protect_output_logits: Exclude ``model.classifier`` output logits from pruning.
+
+    Returns:
+        Physically narrowed ``IMUNet`` with reduced channel widths.
+    """
+    if not (0.0 < float(target_ratio) < 0.95):
+        raise ValueError(f"target_ratio must be in (0.0, 0.95), got {target_ratio}")
+    if iterative_steps < 1:
+        raise ValueError(f"iterative_steps must be >= 1, got {iterative_steps}")
+
+    orig_in_channels = int(model.blocks[0].conv.in_channels)
+    orig_num_classes = int(model.classifier.out_features)
+
+    was_training = model.training
+    model.eval()
+
+    device = next(model.parameters()).device
+    example_inputs = torch.randn(input_shape, dtype=torch.float32, device=device)
+
+    method_lower = method.lower()
+    norm_p = 2 if "l2" in method_lower else 1
+    importance = tp.importance.MagnitudeImportance(p=norm_p)
+    ignored_layers = [model.classifier] if protect_output_logits else []
+
+    pruner = tp.pruner.MagnitudePruner(
+        model=model,
+        example_inputs=example_inputs,
+        importance=importance,
+        pruning_ratio=float(target_ratio),
+        iterative_steps=int(iterative_steps),
+        round_to=int(round_to) if round_to and round_to > 1 else None,
+        ignored_layers=ignored_layers,
+    )
+
+    for _ in range(int(iterative_steps)):
+        pruner.step()
+
+    if protect_input_channels and int(model.blocks[0].conv.in_channels) != orig_in_channels:
+        raise RuntimeError(
+            f"Input channels were modified during pruning: "
+            f"{orig_in_channels} -> {model.blocks[0].conv.in_channels}"
+        )
+    if protect_output_logits and int(model.classifier.out_features) != orig_num_classes:
+        raise RuntimeError(
+            f"Output logits were modified during pruning: "
+            f"{orig_num_classes} -> {model.classifier.out_features}"
+        )
+
+    model.train(was_training)
+    return model
+
+
+def run(
+    cfg: dict[str, Any],
+    artifact_mgr: StageArtifactManager,
+    data_bundle: IMUDataBundle | None = None,
+) -> dict[str, Any]:
+    """Execute Stage 1 physical structured channel pruning.
 
     Args:
         cfg: Validated pipeline configuration dictionary.
         artifact_mgr: Artifact manager bound to ``artifacts/<experiment_name>/``.
+        data_bundle: Optional prebuilt ``IMUDataBundle``.
 
     Returns:
-        Dictionary of pruning ratios, updated MACs/SRAM, and test accuracy.
+        Dictionary recording before/after architecture widths, MACs, SRAM, and accuracy.
     """
-    raise NotImplementedError(
-        "Stage 1 (prune) is scaffolded in Milestone 1 and will be implemented "
-        "in feat/stage1-structured-pruning."
+    exp_cfg = cfg["experiment"]
+    seed = int(exp_cfg["seed"])
+    deterministic = bool(exp_cfg.get("deterministic", True))
+    device = resolve_device(exp_cfg.get("device", "cpu"))
+
+    stage_cfg = cfg["stages"]["prune"]
+    ckpt_name = str(stage_cfg["checkpoint_name"])
+    metrics_name = str(stage_cfg["metrics_name"])
+    enabled = bool(stage_cfg.get("enabled", True))
+
+    if not enabled:
+        if not artifact_mgr.checkpoint_exists(ckpt_name):
+            raise FileNotFoundError(
+                f"Stage 'prune' is disabled, but checkpoint '{ckpt_name}' "
+                f"does not exist in {artifact_mgr.experiment_dir}"
+            )
+        ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
+        if artifact_mgr.metrics_exists(metrics_name):
+            metrics = artifact_mgr.load_metrics(metrics_name)
+        else:
+            bundle = data_bundle or build_imu_dataloaders(cfg)
+            model = load_imunet_from_checkpoint(ckpt, device=device)
+            test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
+            profile = profile_model(model, input_shape=bundle.input_shape)
+            metrics = {
+                "stage": "prune",
+                "arch_config": model.export_architecture_config(),
+                "test_accuracy": float(test_eval["accuracy"]),
+                "test_loss": float(test_eval["loss"]),
+                "total_params": profile.total_params,
+                "total_macs": profile.total_macs,
+                "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
+                "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
+            }
+        logger.info(
+            "[Stage 1] Loaded existing pruned checkpoint '%s' (channels=%s)",
+            ckpt_name,
+            metrics.get("arch_config", {}).get("conv_channels"),
+        )
+        return metrics
+
+    set_deterministic_seed(seed=seed, deterministic=deterministic)
+    bundle = data_bundle or build_imu_dataloaders(cfg)
+
+    upstream_path = artifact_mgr.resolve_previous_checkpoint("prune", cfg)
+    if upstream_path is None:
+        raise FileNotFoundError(
+            f"No upstream checkpoint found prior to 'prune' in {artifact_mgr.experiment_dir}"
+        )
+    upstream_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location=device)
+    model = load_imunet_from_checkpoint(upstream_ckpt, device=device)
+
+    before_arch = model.export_architecture_config()
+    before_profile = profile_model(model, input_shape=bundle.input_shape)
+
+    target_ratio = float(stage_cfg.get("target_ratio", 0.50))
+    method = str(stage_cfg.get("method", "structured_l1"))
+    iterative_steps = int(stage_cfg.get("iterative_steps", 2))
+    round_to = int(stage_cfg.get("round_to", 4))
+    protect_in = bool(stage_cfg.get("protect_input_channels", True))
+    protect_out = bool(stage_cfg.get("protect_output_logits", True))
+
+    pruned_model = prune_imunet(
+        model=model,
+        target_ratio=target_ratio,
+        method=method,
+        iterative_steps=iterative_steps,
+        round_to=round_to,
+        input_shape=bundle.input_shape,
+        protect_input_channels=protect_in,
+        protect_output_logits=protect_out,
     )
+
+    after_arch = pruned_model.export_architecture_config()
+    after_profile = profile_model(pruned_model, input_shape=bundle.input_shape)
+    val_eval = evaluate_classifier(pruned_model, bundle.val_loader, device=device)
+    test_eval = evaluate_classifier(pruned_model, bundle.test_loader, device=device)
+
+    param_reduction_pct = 100.0 * (
+        1.0 - after_profile.total_params / max(before_profile.total_params, 1)
+    )
+    mac_reduction_pct = 100.0 * (
+        1.0 - after_profile.total_macs / max(before_profile.total_macs, 1)
+    )
+    sram_reduction_pct = 100.0 * (
+        1.0 - after_profile.peak_sram_bytes_fp32 / max(before_profile.peak_sram_bytes_fp32, 1)
+    )
+
+    ckpt_metrics = {
+        "target_ratio": target_ratio,
+        "val_accuracy": float(val_eval["accuracy"]),
+        "val_loss": float(val_eval["loss"]),
+        "test_accuracy": float(test_eval["accuracy"]),
+        "test_loss": float(test_eval["loss"]),
+        "total_params": after_profile.total_params,
+        "total_macs": after_profile.total_macs,
+        "peak_sram_kb_fp32": after_profile.peak_sram_kb_fp32,
+        "peak_sram_kb_int8": after_profile.peak_sram_kb_int8,
+    }
+
+    ckpt_path = artifact_mgr.save_checkpoint(
+        filename=ckpt_name,
+        model_state_dict={k: v.cpu() for k, v in pruned_model.state_dict().items()},
+        model_config=after_arch,
+        stage="prune",
+        metrics=ckpt_metrics,
+        seed=seed,
+        extra={
+            "source_checkpoint": str(upstream_path),
+            "before_arch_config": before_arch,
+            "pruning_config": {
+                "method": method,
+                "target_ratio": target_ratio,
+                "iterative_steps": iterative_steps,
+                "round_to": round_to,
+            },
+        },
+    )
+    disk_size_kb = ckpt_path.stat().st_size / 1024.0
+
+    full_metrics: dict[str, Any] = {
+        "stage": "prune",
+        "method": method,
+        "target_ratio": target_ratio,
+        "iterative_steps": iterative_steps,
+        "round_to": round_to,
+        "before_channels": before_arch["conv_channels"],
+        "after_channels": after_arch["conv_channels"],
+        "arch_config": after_arch,
+        "before_params": before_profile.total_params,
+        "total_params": after_profile.total_params,
+        "param_reduction_pct": param_reduction_pct,
+        "before_macs": before_profile.total_macs,
+        "total_macs": after_profile.total_macs,
+        "mac_reduction_pct": mac_reduction_pct,
+        "before_peak_sram_kb_fp32": before_profile.peak_sram_kb_fp32,
+        "peak_sram_kb_fp32": after_profile.peak_sram_kb_fp32,
+        "peak_sram_kb_int8": after_profile.peak_sram_kb_int8,
+        "sram_reduction_pct": sram_reduction_pct,
+        "weight_kb_fp32": after_profile.weight_kb_fp32,
+        "weight_kb_int8_est": after_profile.weight_kb_int8_est,
+        "val_accuracy": float(val_eval["accuracy"]),
+        "val_loss": float(val_eval["loss"]),
+        "test_accuracy": float(test_eval["accuracy"]),
+        "test_loss": float(test_eval["loss"]),
+        "disk_size_kb": disk_size_kb,
+        "checkpoint_path": str(ckpt_path),
+    }
+    artifact_mgr.save_metrics(metrics_name, full_metrics)
+
+    logger.info(
+        "[Stage 1] Pruned %s -> %s (ratio=%.2f) | params=%d (-%.1f%%) | MACs=%d (-%.1f%%) | SRAM=%.2f KB (-%.1f%%) | test_acc=%.2f%%",
+        before_arch["conv_channels"],
+        after_arch["conv_channels"],
+        target_ratio,
+        after_profile.total_params,
+        param_reduction_pct,
+        after_profile.total_macs,
+        mac_reduction_pct,
+        after_profile.peak_sram_kb_fp32,
+        sram_reduction_pct,
+        100.0 * full_metrics["test_accuracy"],
+    )
+    return full_metrics
