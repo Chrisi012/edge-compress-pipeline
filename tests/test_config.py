@@ -113,23 +113,28 @@ def test_artifact_manager_roundtrip_and_upstream_resolution(tmp_path: Path) -> N
         metrics={"test_acc": 0.95},
     )
 
-    loaded_ckpt = mgr.load_checkpoint("base_model.pth")
-    loaded_metrics = mgr.load_metrics("base_metrics.json")
+    base_ckpt_name = cfg["stages"]["train_base"]["checkpoint_name"]
+    base_metrics_name = cfg["stages"]["train_base"]["metrics_name"]
+    pruned_ckpt_name = cfg["stages"]["prune"]["checkpoint_name"]
+
+    loaded_ckpt = mgr.load_checkpoint(base_ckpt_name)
+    loaded_metrics = mgr.load_metrics(base_metrics_name)
     assert loaded_ckpt["stage"] == "train_base"
+    assert loaded_ckpt["arch_config"] == dummy_model_cfg
     assert loaded_ckpt["model_config"] == dummy_model_cfg
     assert torch.equal(loaded_ckpt["model_state_dict"]["weight"], dummy_state["weight"])
     assert loaded_metrics["test_acc"] == 0.95
 
-    # If prune and retrain were skipped/disabled, quantize_qat resolves back to base_model.pth
+    # If prune and retrain were skipped/disabled, quantize_qat resolves back to base_fp32.pth
     resolved = mgr.resolve_previous_checkpoint("quantize_qat", cfg)
-    assert resolved == mgr.checkpoint_path("base_model.pth")
+    assert resolved == mgr.checkpoint_path(base_ckpt_name)
 
     # Once pruned_model.pth exists, quantize_qat resolves to pruned_model.pth
     mgr.save_checkpoint(
-        filename=cfg["stages"]["prune"]["checkpoint_name"],
+        filename=pruned_ckpt_name,
         model_state_dict=dummy_state,
         model_config={"architecture": "imu_1d_cnn", "conv_channels": [16, 32, 48]},
         stage="prune",
     )
     resolved_after_prune = mgr.resolve_previous_checkpoint("quantize_qat", cfg)
-    assert resolved_after_prune == mgr.checkpoint_path("pruned_model.pth")
+    assert resolved_after_prune == mgr.checkpoint_path(pruned_ckpt_name)

@@ -60,7 +60,7 @@ stages:
     epochs: 50
     lr: 0.0005
     weight_decay: 0.01
-    checkpoint_name: base_model.pth
+    checkpoint_name: base_fp32.pth
     metrics_name: base_metrics.json
 
   prune:
@@ -72,7 +72,7 @@ stages:
     protect_input_channels: true
     protect_output_logits: true
     checkpoint_name: pruned_model.pth
-    metrics_name: pruned_metrics.json
+    metrics_name: prune_metrics.json
 
   retrain:
     enabled: false
@@ -84,7 +84,7 @@ stages:
       alpha: 0.5
       temperature: 4.0
     checkpoint_name: retrained_model.pth
-    metrics_name: retrained_metrics.json
+    metrics_name: retrain_metrics.json
 
   quantize_qat:
     enabled: false
@@ -99,8 +99,8 @@ stages:
       lr: 0.0001
       freeze_bn_after_epoch: 5
       freeze_observer_after_epoch: 7
-    checkpoint_name: quantized_int8_model.pth
-    metrics_name: quantize_metrics.json
+    checkpoint_name: quantized_qat.pth
+    metrics_name: quant_metrics.json
 
   export_edge:
     enabled: false
@@ -109,7 +109,7 @@ stages:
     export_tflite_int8: false
     export_tensorrt_engine: true
     generate_c_array: false
-    checkpoint_name: quantized_int8_model.pth
+    checkpoint_name: quantized_qat.pth
     metrics_name: export_metrics.json
 
 benchmark:
