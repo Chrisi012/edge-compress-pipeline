@@ -130,7 +130,13 @@ def _activation_observer_cls(observer_type: str) -> Any:
     raise ValueError(f"Unsupported PTQ/QAT observer '{observer_type}'")
 
 
-def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
+def _weight_bounds(backend: str) -> tuple[int, int]:
+    # Pairwise unsigned x signed products can saturate INT16 on older x86
+    # kernels. Protect the entire activation range, including clipped outliers.
+    return (-64, 63) if backend in {"fbgemm", "x86"} else (-127, 127)
+
+
+def build_ptq_qconfig(observer_type: str = "histogram", backend: str = "qnnpack") -> QConfig:
     """Construct eager-mode PTQ ``QConfig`` for INT8 deployment."""
     act_obs_cls = _activation_observer_cls(observer_type)
     return QConfig(
@@ -140,15 +146,15 @@ def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
             reduce_range=False,
         ),
         weight=MinMaxObserver.with_args(
-            quant_min=-127,
-            quant_max=127,
+            quant_min=_weight_bounds(backend)[0],
+            quant_max=_weight_bounds(backend)[1],
             dtype=torch.qint8,
             qscheme=torch.per_tensor_symmetric,
         ),
     )
 
 
-def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
+def build_qat_qconfig(observer_type: str = "histogram", backend: str = "qnnpack") -> QConfig:
     """Construct STE ``FakeQuantize`` ``QConfig`` for INT8 QAT."""
     obs_key = str(observer_type).lower()
     if obs_key == "minmax":
@@ -171,8 +177,8 @@ def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
         ),
         weight=FakeQuantize.with_args(
             observer=MovingAverageMinMaxObserver,
-            quant_min=-127,
-            quant_max=127,
+            quant_min=_weight_bounds(backend)[0],
+            quant_max=_weight_bounds(backend)[1],
             dtype=torch.qint8,
             qscheme=torch.per_tensor_symmetric,
         ),
@@ -223,7 +229,7 @@ def calibrate_ptq(
     ptq_model = copy.deepcopy(fp32_model).cpu().eval()
     if fold_bn:
         ptq_model.fuse_model()
-    ptq_model.qconfig = build_ptq_qconfig(observer_type)
+    ptq_model.qconfig = build_ptq_qconfig(observer_type, resolved_backend)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
@@ -317,7 +323,7 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
     torch.backends.quantized.engine = backend
     model = build_model(arch_config).cpu().eval()
     model.fuse_model()
-    model.qconfig = build_ptq_qconfig(observer)
+    model.qconfig = build_ptq_qconfig(observer, backend)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(model, inplace=True)
@@ -447,7 +453,7 @@ def run(
         if fold_bn:
             for block in qat_model.blocks:
                 fuse_modules_qat(block, ["conv", "bn"], inplace=True)
-        qat_model.qconfig = build_qat_qconfig(observer_type)
+        qat_model.qconfig = build_qat_qconfig(observer_type, backend)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             prepare_qat(qat_model, inplace=True)
@@ -570,6 +576,7 @@ def run(
         "source_checkpoint": str(upstream_path),
         "backend": backend,
         "requested_backend": requested_backend,
+        "weight_code_range": list(_weight_bounds(backend)),
         "observer": observer_type,
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,
@@ -598,6 +605,7 @@ def run(
         "arch_config": arch_config,
         "backend": backend,
         "requested_backend": requested_backend,
+        "weight_code_range": list(_weight_bounds(backend)),
         "observer": observer_type,
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,

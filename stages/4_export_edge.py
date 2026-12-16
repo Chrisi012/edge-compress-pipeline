@@ -70,6 +70,9 @@ def _make_frozen_fake_quant(
     fq.fake_quant_enabled.fill_(1)
     fq.scale.fill_(max(float(scale), 1e-12))
     fq.zero_point.fill_(int(zero_point))
+    # ONNX per-tensor QDQ requires scalars for ORT's fused quantized pool.
+    fq.scale = fq.scale.reshape(())
+    fq.zero_point = fq.zero_point.reshape(())
     return fq
 
 
@@ -129,8 +132,9 @@ class _FoldedQDQBlock(nn.Module):
             stride=self.conv.stride,
             padding=self.conv.padding,
         )
-        out = self.act(out)
-        return self.act_fq(out)
+        # Eager Conv requantizes before ReLU6. Keep the clipped output on
+        # that same grid (the upper bound 6 may fall between two codes).
+        return self.act_fq(self.act(self.act_fq(out)))
 
 
 class FoldedQDQIMUNet(nn.Module):
@@ -213,7 +217,8 @@ class FoldedQDQIMUNet(nn.Module):
         x = self.in_fq(x)
         for block in self.blocks:
             x = block(x)
-        x = self.global_pool(x)
+        # Quantized average pooling preserves input qparams and rounds its mean.
+        x = self.blocks[-1].act_fq(self.global_pool(x))
         x = self.flatten(x)
         w_q = self.cls_weight_fq(self.classifier.weight)
         logits = nn.functional.linear(x, w_q, self.classifier.bias)
@@ -256,8 +261,13 @@ def export_onnx_qdq(
     with torch.no_grad():
         pt_out = qdq_model(dummy_input).numpy()
     max_abs_diff = float(np.max(np.abs(ort_out - pt_out)))
+    output_step = float(qdq_model.cls_out_fq.scale.item())
+    if not math.isfinite(max_abs_diff):
+        raise ValueError(f"Nonfinite ONNX output at {onnx_path}")
 
     return {
+        "output_step": output_step,
+        "ort_max_diff_steps": max_abs_diff / output_step,
         "onnx_path": str(onnx_path),
         "onnx_size_bytes": int(onnx_path.stat().st_size),
         "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
@@ -326,8 +336,9 @@ class _FoldedQDQBlock2d(nn.Module):
             stride=self.conv.stride,
             padding=self.conv.padding,
         )
-        out = self.act(out)
-        return self.act_fq(out)
+        # Eager Conv requantizes before ReLU6. Keep the clipped output on
+        # that same grid (the upper bound 6 may fall between two codes).
+        return self.act_fq(self.act(self.act_fq(out)))
 
 
 class FoldedQDQVisionNet(nn.Module):
@@ -402,7 +413,8 @@ class FoldedQDQVisionNet(nn.Module):
         x = self.in_fq(x)
         for block in self.blocks:
             x = block(x)
-        x = self.global_pool(x)
+        # Quantized average pooling preserves input qparams and rounds its mean.
+        x = self.blocks[-1].act_fq(self.global_pool(x))
         x = self.flatten(x)
         w_q = self.cls_weight_fq(self.classifier.weight)
         logits = nn.functional.linear(x, w_q, self.classifier.bias)
@@ -523,15 +535,52 @@ def export_vision_fp_onnx(
     }
 
 
+def _signed_activation(affine: FakeQuantize) -> FakeQuantize:
+    """Cover both calibrated affine endpoints with a zero-centered INT8 grid."""
+    zp = int(affine.zero_point.item())
+    radius = max(zp, 255 - zp) * float(affine.scale.item())
+    return _make_frozen_fake_quant(radius / 127, 0, -128, 127, torch.qint8, torch.per_tensor_symmetric)
+
+
+def _check_signed_qdq(model: onnx.ModelProto) -> None:
+    """Require constant, signed, zero-valued zero points for every TensorRT Q/DQ."""
+    constants = {t.name: onnx.numpy_helper.to_array(t) for t in model.graph.initializer}
+    seen = set()
+    for node in model.graph.node:
+        if node.op_type == "Constant":
+            for attr in node.attribute:
+                if attr.name == "value":
+                    constants[node.output[0]] = onnx.numpy_helper.to_array(attr.t)
+        elif node.op_type == "Identity" and node.input[0] in constants:
+            constants[node.output[0]] = constants[node.input[0]]
+        elif node.op_type in {"QuantizeLinear", "DequantizeLinear"}:
+            seen.add(node.op_type)
+            scale = constants.get(node.input[1])
+            zp = constants.get(node.input[2]) if len(node.input) == 3 else None
+            if (zp is None or zp.dtype != np.int8 or np.any(zp != 0) or scale is None
+                    or not np.isfinite(scale).all() or np.any(scale <= 0)):
+                raise ValueError(f"Invalid symmetric INT8 QDQ parameters at {node.name}")
+    if len(seen) != 2:
+        raise ValueError("Missing signed QDQ operators")
+
+
 def export_vision_qdq_onnx(
     arch_config: dict[str, Any],
     folded_state: dict[str, torch.Tensor],
     quant_params: dict[str, Any],
     onnx_path: Path,
     opset_version: int = 17,
+    *,
+    tensorrt: bool = False,
 ) -> dict[str, Any]:
-    """Export static ``(1, C_in, H, W)`` QDQ INT8 ONNX graph for TensorRT / ORT."""
-    qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu().eval()
+    """Export eager affine QDQ or a separately labeled symmetric TensorRT candidate."""
+    qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu()
+    if tensorrt:
+        qdq_model.in_fq = _signed_activation(qdq_model.in_fq)
+        qdq_model.cls_out_fq = _signed_activation(qdq_model.cls_out_fq)
+        for block in qdq_model.blocks:
+            block.act_fq = _signed_activation(block.act_fq)
+    qdq_model.eval()
     in_ch = int(arch_config["in_channels"])
     img_sz = int(arch_config["image_size"])
     dummy_input = torch.randn(1, in_ch, img_sz, img_sz, dtype=torch.float32)
@@ -556,15 +605,24 @@ def export_vision_qdq_onnx(
     if "BatchNormalization" in op_types:
         raise RuntimeError(f"Unfolded BatchNormalization found in {onnx_path}")
 
+    if tensorrt:
+        _check_signed_qdq(onnx_model)
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_out = session.run(None, {"image": dummy_input.numpy()})[0]
     with torch.no_grad():
         pt_out = qdq_model(dummy_input).numpy()
     max_abs_diff = float(np.max(np.abs(ort_out - pt_out)))
+    output_step = float(qdq_model.cls_out_fq.scale.item())
+    if not math.isfinite(max_abs_diff):
+        raise ValueError(f"Nonfinite ONNX output at {onnx_path}")
 
     return {
+        "output_step": output_step,
+        "ort_max_diff_steps": max_abs_diff / output_step,
         "onnx_path": str(onnx_path),
         "precision": "int8_qdq",
+        "profile": "tensorrt_symmetric" if tensorrt else "ort_affine",
+        "verified_runtime": "onnxruntime_cpu",
         "onnx_size_bytes": int(onnx_path.stat().st_size),
         "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
         "opset_version": int(opset_version),
@@ -1657,6 +1715,15 @@ def run(
                 onnx_path=exp_dir / "model_int8_qdq.onnx",
                 opset_version=opset,
             )
+            if stage_cfg.get("export_tensorrt_qdq", False):
+                export_metrics["onnx_tensorrt_qdq"] = export_vision_qdq_onnx(
+                    arch_config=arch_config,
+                    folded_state=folded_state,
+                    quant_params=quant_params,
+                    onnx_path=exp_dir / "model_int8_trt_qdq.onnx",
+                    opset_version=opset,
+                    tensorrt=True,
+                )
             export_metrics["onnx_int8_qdq"] = qdq_info
             export_metrics["onnx"] = qdq_info
 

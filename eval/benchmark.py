@@ -208,16 +208,39 @@ def measure_cpu_latency_ms(
     }
 
 
+def _paired_logits(reference: np.ndarray, candidate: np.ndarray, labels: np.ndarray) -> dict[str, Any]:
+    """Quantify drift and prediction changes on the exact same ordered inputs."""
+    if reference.shape != candidate.shape or not np.isfinite(candidate).all() or not np.isfinite(reference).all():
+        raise ValueError("Invalid paired logits")
+    diff = np.abs(reference - candidate)
+    a, b = reference.argmax(1), candidate.argmax(1)
+    return {
+        "samples": len(labels),
+        "max_abs_diff": float(diff.max()),
+        "mean_abs_diff": float(diff.mean()),
+        "top1_agreement_pct": float(100 * np.mean(a == b)),
+        "disagreements": int(np.count_nonzero(a != b)),
+        "reference_only_correct": int(np.sum((a == labels) & (b != labels))),
+        "candidate_only_correct": int(np.sum((b == labels) & (a != labels))),
+    }
+
+
+@torch.inference_mode()
 def evaluate_onnx_classifier(
     onnx_path: Path,
     data_loader: Any,
     input_dtype: np.dtype[Any] = _FLOAT32_DTYPE,
     num_classes: int | None = None,
     class_names: Sequence[str] | None = None,
+    *,
+    references: tuple[nn.Module, nn.Module] | None = None,
+    signed_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a static batch-1 ONNX classifier sample-by-sample with ORT."""
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
+    signed = ort.InferenceSession(str(signed_path), providers=["CPUExecutionProvider"]) if signed_path else None
+    eager_logits, wrapper_logits, ort_logits, signed_logits = [], [], [], []
     y_true_list: list[int] = []
     y_pred_list: list[int] = []
     inferred_classes: int | None = int(num_classes) if num_classes is not None else None
@@ -227,6 +250,14 @@ def evaluate_onnx_classifier(
         y_np = targets.detach().cpu().numpy()
         for i in range(x_np.shape[0]):
             logits = session.run(None, {input_name: x_np[i : i + 1]})[0]
+            if references is not None:
+                eager, wrapper = references
+                sample = inputs[i : i + 1].cpu()
+                eager_logits.append(eager(sample).numpy())
+                wrapper_logits.append(wrapper(sample).numpy())
+                ort_logits.append(logits)
+                if signed is not None:
+                    signed_logits.append(signed.run(None, {input_name: x_np[i : i + 1]})[0])
             if inferred_classes is None:
                 inferred_classes = int(logits.shape[1])
             pred = int(np.argmax(logits, axis=1)[0])
@@ -242,6 +273,21 @@ def evaluate_onnx_classifier(
         num_classes=inferred_classes,
         class_names=class_names,
     )
+    if references is not None:
+        labels = np.asarray(y_true_list)
+        ref, fake, exported = map(np.concatenate, (eager_logits, wrapper_logits, ort_logits))
+        diag["parity"] = {
+            "eager_vs_wrapper": _paired_logits(ref, fake, labels),
+            "wrapper_vs_ort": _paired_logits(fake, exported, labels),
+            "eager_vs_ort": _paired_logits(ref, exported, labels),
+        }
+        if signed_logits:
+            candidate = np.concatenate(signed_logits)
+            diag["parity"]["eager_vs_symmetric_ort"] = {
+                **_paired_logits(ref, candidate, labels),
+                "accuracy_pct": float(100 * np.mean(candidate.argmax(1) == labels)),
+                "runtime": "onnxruntime_cpu",
+            }
     diag["total_samples"] = float(diag["total_samples"])
     return diag
 
@@ -395,6 +441,7 @@ def run(
     stages_cfg = cfg["stages"]
     last_arch_config: dict[str, Any] | None = None
     last_profile: Any | None = None
+    references = None
 
     for label, stage_key, is_quantized in stage_specs:
         ckpt_name = str(stages_cfg[stage_key]["checkpoint_name"])
@@ -415,6 +462,13 @@ def run(
 
         if is_quantized:
             eval_model = load_quantized_model_from_checkpoint(ckpt)
+            if target_name == "gpu_sbc":
+                stage4 = importlib.import_module("stages.4_export_edge")
+                wrapper = stage4.FoldedQDQVisionNet(
+                    arch_config, _stage3.extract_folded_fp32_state_dict(eval_model),
+                    _stage3.extract_quant_params(eval_model),
+                ).eval()
+                references = (eval_model, wrapper)
             peak_sram_kb = profile.peak_sram_kb_int8
             weight_flash_kb = profile.weight_kb_int8_est
             tflite_path = artifact_mgr.experiment_dir / "model_int8.tflite"
@@ -499,12 +553,16 @@ def run(
             if not verified_export(onnx_path):
                 continue
             disk_kb = onnx_path.stat().st_size / 1024.0
+            qdq = stage_key == "export_onnx_int8_qdq"
+            signed_path = artifact_mgr.experiment_dir / "model_int8_trt_qdq.onnx"
             onnx_eval = evaluate_onnx_classifier(
                 onnx_path,
                 bundle.test_loader,
                 input_dtype=np_dtype,
                 num_classes=num_classes,
                 class_names=class_names,
+                references=references if qdq else None,
+                signed_path=signed_path if qdq and verified_export(signed_path) else None,
             )
             onnx_lat = measure_onnx_latency_ms(
                 onnx_path,
@@ -518,6 +576,7 @@ def run(
                     "stage": label,
                     "stage_key": stage_key,
                     "runtime": "onnxruntime_cpu",
+                    **({"parity": onnx_eval["parity"]} if "parity" in onnx_eval else {}),
                     "channels": list(last_arch_config.get("conv_channels", [])),
                     "params": last_profile.total_params,
                     "disk_flash_kb": round(disk_kb, 2),

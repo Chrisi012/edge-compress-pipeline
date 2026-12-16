@@ -210,6 +210,15 @@ def test_gpu_sbc_qat_reload_and_onnx_exports(tmp_path: Path) -> None:
     assert fp32_onnx.is_file()
     assert fp16_onnx.is_file()
     assert qdq_onnx.is_file()
+    trt = onnx.load(str(exp_dir / "model_int8_trt_qdq.onnx"))
+    _stage4._check_signed_qdq(trt)
+    assert exp_metrics["onnx_tensorrt_qdq"]["profile"] == "tensorrt_symmetric"
+    assert exp_metrics["onnx_tensorrt_qdq"]["verified_runtime"] == "onnxruntime_cpu"
+    with pytest.raises(ValueError, match="symmetric"):
+        _stage4._check_signed_qdq(onnx.load(str(qdq_onnx)))
+    graph = onnx.load(str(qdq_onnx)).graph
+    pool = next(n for n in graph.node if n.op_type == "GlobalAveragePool")
+    assert any(n.op_type == "QuantizeLinear" and n.input[0] == pool.output[0] for n in graph.node)
 
     # ESP32 TFLite / C byte arrays / firmware headers must NOT exist for gpu_sbc target
     assert not (exp_dir / "model_int8.tflite").exists()
@@ -230,7 +239,12 @@ def test_gpu_sbc_qat_reload_and_onnx_exports(tmp_path: Path) -> None:
     assert "DequantizeLinear" in qdq_ops
 
     assert exp_metrics["onnx_fp32"]["ort_max_abs_diff"] < 1e-4
-    assert exp_metrics["onnx_int8_qdq"]["ort_max_abs_diff"] < 1e-4
+    # Fused ORT pooling can break half-step ties in the opposite direction.
+    assert exp_metrics["onnx_int8_qdq"]["ort_max_diff_steps"] <= 1.0001
+    if q_ckpt["extra"]["backend"] in {"fbgemm", "x86"}:
+        for block in reloaded_int8.blocks:
+            weights = block.conv.weight().int_repr()
+            assert weights.min() >= -64 and weights.max() <= 63
     assert exp_metrics["onnx_fp16"]["ort_max_abs_diff"] < 1e-2
 
     # Direct ORT check across FP32, FP16, and INT8 QDQ graphs
@@ -282,5 +296,11 @@ def test_gpu_sbc_end_to_end_pipeline_and_benchmark(tmp_path: Path) -> None:
     assert int8_ort_row["params"] < base_row["params"]
     assert int8_ort_row["macs"] < base_row["macs"]
     assert int8_ort_row["disk_size_mb"] > 0.0
+    paired = int8_ort_row["parity"]
+    assert paired["eager_vs_symmetric_ort"]["runtime"] == "onnxruntime_cpu"
+    for pair in paired.values():
+        assert pair["samples"] == cfg["dataset"]["splits"]["test"]
+        assert pair["disagreements"] >= pair["candidate_only_correct"] + pair["reference_only_correct"]
+    assert paired["eager_vs_ort"]["top1_agreement_pct"] >= 95.0
     assert int8_ort_row["cpu_latency_ms"] > 0.0
     assert not (mgr.experiment_dir / "model_int8.tflite").exists()

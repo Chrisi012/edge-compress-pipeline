@@ -169,7 +169,7 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
     assert "BatchNormalization" not in op_types
     assert "QuantizeLinear" in op_types
     assert "DequantizeLinear" in op_types
-    assert exp_metrics["onnx"]["ort_max_abs_diff"] < 1e-4
+    assert exp_metrics["onnx"]["ort_max_diff_steps"] <= 1.0001
 
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_logits = sess.run(None, {"imu_window": x_probe[:1].numpy()})[0]
