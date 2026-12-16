@@ -22,11 +22,13 @@ from typing import Any
 
 import numpy as np
 import torch
+from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
 from utils.reproducibility import make_torch_generator, make_worker_init_fn
 
 IMAGE_CHANNEL_NAMES: tuple[str, ...] = ("R", "G", "B")
+IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png"})
 DEFAULT_VISION_CLASS_NAMES: tuple[str, ...] = (
     "h_stripes",
     "v_stripes",
@@ -38,6 +40,18 @@ DEFAULT_VISION_CLASS_NAMES: tuple[str, ...] = (
     "square",
     "cross",
     "gradient",
+)
+EUROSAT_CLASS_NAMES: tuple[str, ...] = (
+    "AnnualCrop",
+    "Forest",
+    "HerbaceousVegetation",
+    "Highway",
+    "Industrial",
+    "Pasture",
+    "PermanentCrop",
+    "Residential",
+    "River",
+    "SeaLake",
 )
 VISION_SPLIT_SEED_OFFSETS: dict[str, int] = {
     "train": 100_000,
@@ -335,13 +349,275 @@ class VisionDataBundle:
         return self.loaders["test"]
 
 
+def _largest_remainder_allocation(total: int, weights: Sequence[float]) -> list[int]:
+    """Allocate integer counts summing to ``total`` proportionally to ``weights``."""
+    weight_sum = float(sum(weights))
+    if total < 0:
+        raise ValueError(f"total must be non-negative, got {total}")
+    if weight_sum <= 0.0:
+        raise ValueError("weights sum must be positive")
+    raw = [total * (float(w) / weight_sum) for w in weights]
+    floors = [int(np.floor(v)) for v in raw]
+    remainder = total - sum(floors)
+    if remainder > 0:
+        order = sorted(
+            range(len(weights)),
+            key=lambda i: (raw[i] - floors[i], weights[i]),
+            reverse=True,
+        )
+        for idx in order[:remainder]:
+            floors[idx] += 1
+    return floors
+
+
+def stratified_vision_split(
+    x: np.ndarray,
+    y: np.ndarray,
+    split_counts: dict[str, int] | None = None,
+    split_ratios: dict[str, float] | None = None,
+    seed: int = 42,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Deterministically partition ``(N, C, H, W)`` arrays with class stratification.
+
+    Guarantees disjoint ``train``, ``val``, ``calibration``, and ``test`` splits
+    with balanced per-class proportions across every split (and at least 1 sample
+    per split for any class having >= 4 samples).
+    """
+    if x.ndim != 4:
+        raise ValueError(f"Expected 4D image tensor (N, C, H, W), got shape {x.shape}")
+    if y.ndim != 1 or y.shape[0] != x.shape[0]:
+        raise ValueError(f"Labels shape {y.shape} incompatible with images shape {x.shape}")
+
+    total_available = int(x.shape[0])
+    split_order = ("train", "val", "calibration", "test")
+
+    if split_counts is not None:
+        weights = [int(split_counts[k]) for k in split_order]
+        if any(w <= 0 for w in weights):
+            raise ValueError(f"All split counts must be positive, got {split_counts}")
+        requested_total = sum(weights)
+        target_total = min(requested_total, total_available)
+    elif split_ratios is not None:
+        weights = [float(split_ratios[k]) for k in split_order]
+        if any(w <= 0.0 for w in weights):
+            raise ValueError(f"All split ratios must be positive, got {split_ratios}")
+        target_total = total_available
+    else:
+        weights = [0.70, 0.10, 0.05, 0.15]
+        target_total = total_available
+
+    rng = np.random.Generator(np.random.PCG64(int(seed)))
+    unique_classes = sorted(int(c) for c in np.unique(y).tolist())
+    if len(unique_classes) < 2:
+        raise ValueError(f"Expected >= 2 classes for stratified split, got {unique_classes}")
+
+    class_pools = {
+        cls_id: np.flatnonzero(y == cls_id)[rng.permutation(int(np.sum(y == cls_id)))]
+        for cls_id in unique_classes
+    }
+    class_sizes = [len(class_pools[cls_id]) for cls_id in unique_classes]
+    if target_total == total_available:
+        class_budgets = class_sizes
+    else:
+        class_budgets = _largest_remainder_allocation(target_total, class_sizes)
+
+    split_index_lists: dict[str, list[int]] = {name: [] for name in split_order}
+    for cls_id, cls_budget in zip(unique_classes, class_budgets):
+        pool = class_pools[cls_id][:cls_budget]
+        per_split = _largest_remainder_allocation(cls_budget, weights)
+        if cls_budget >= len(split_order):
+            # Ensure even small test fixtures leave no split empty for any class
+            for s_idx in range(len(split_order)):
+                if per_split[s_idx] == 0:
+                    donor = max(range(len(split_order)), key=lambda j: per_split[j])
+                    per_split[donor] -= 1
+                    per_split[s_idx] += 1
+
+        offset = 0
+        for s_name, count in zip(split_order, per_split):
+            if count > 0:
+                split_index_lists[s_name].extend(pool[offset : offset + count].tolist())
+                offset += count
+
+    splits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for split_name in split_order:
+        idx_arr = np.asarray(split_index_lists[split_name], dtype=np.int64)
+        if idx_arr.size == 0:
+            raise ValueError(f"Stratified split '{split_name}' ended up empty.")
+        split_rng = np.random.Generator(
+            np.random.PCG64(int(seed) + VISION_SPLIT_SEED_OFFSETS[split_name])
+        )
+        perm_idx = idx_arr[split_rng.permutation(len(idx_arr))]
+        splits[split_name] = (
+            np.ascontiguousarray(x[perm_idx]),
+            np.ascontiguousarray(y[perm_idx]),
+        )
+    return splits
+
+
+def load_vision_from_npz_or_folder(
+    dataset_path: str | Path,
+    expected_channels: int = 3,
+    expected_image_size: int | None = None,
+    expected_class_names: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
+    """Load real 2D RGB dataset from a ``.npz`` archive or class-folder tree.
+
+    Converts ``uint8`` pixel values cleanly to ``float32`` in ``[0.0, 1.0]`` and
+    normalizes array layout to ``(N, C, H, W)``.
+    """
+    path = Path(dataset_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Vision dataset path not found: {path}")
+
+    if path.is_file():
+        if path.suffix.lower() != ".npz":
+            raise ValueError(
+                f"Expected '.npz' archive or directory of class folders, got '{path}'"
+            )
+        with np.load(path, allow_pickle=False) as archive:
+            if "X" in archive and "y" in archive:
+                x_raw = archive["X"]
+                y_raw = archive["y"]
+            elif "images" in archive and "labels" in archive:
+                x_raw = archive["images"]
+                y_raw = archive["labels"]
+            else:
+                raise KeyError(
+                    f"NPZ archive '{path}' must contain ('X', 'y') or ('images', 'labels'); "
+                    f"found keys={list(archive.files)}"
+                )
+
+            if "class_names" in archive:
+                loaded_classes = tuple(str(v) for v in archive["class_names"].tolist())
+            elif expected_class_names is not None:
+                loaded_classes = tuple(str(v) for v in expected_class_names)
+            else:
+                num_cls = int(np.max(y_raw)) + 1
+                loaded_classes = (
+                    EUROSAT_CLASS_NAMES
+                    if num_cls == len(EUROSAT_CLASS_NAMES)
+                    else tuple(f"class_{i}" for i in range(num_cls))
+                )
+
+        if x_raw.ndim != 4:
+            raise ValueError(f"Expected 4D tensor in '{path}', got shape {x_raw.shape}")
+        if x_raw.shape[1] != expected_channels and x_raw.shape[-1] == expected_channels:
+            x_raw = np.transpose(x_raw, (0, 3, 1, 2))
+        if x_raw.shape[1] != expected_channels:
+            raise ValueError(
+                f"Expected {expected_channels} channels in '{path}', got shape {x_raw.shape}"
+            )
+        if expected_image_size is not None and (
+            x_raw.shape[2] != expected_image_size or x_raw.shape[3] != expected_image_size
+        ):
+            raise ValueError(
+                f"Expected spatial shape ({expected_image_size}, {expected_image_size}) "
+                f"in '{path}', got {tuple(x_raw.shape[2:])}"
+            )
+
+        if np.issubdtype(x_raw.dtype, np.integer):
+            x_float = (x_raw.astype(np.float32) / 255.0).astype(np.float32)
+        else:
+            x_float = x_raw.astype(np.float32)
+        y_int = np.asarray(y_raw, dtype=np.int64).reshape(-1)
+        return np.ascontiguousarray(x_float), y_int, loaded_classes
+
+    # Directory containing class folders (supports direct, EuroSAT_RGB/, or 2750/)
+    candidate_roots = (path, path / "EuroSAT_RGB", path / "2750")
+    class_root: Path | None = None
+    if expected_class_names is not None:
+        req = tuple(str(c) for c in expected_class_names)
+        for cand in candidate_roots:
+            if cand.is_dir() and all((cand / c).is_dir() for c in req):
+                class_root = cand
+                loaded_classes = req
+                break
+        if class_root is None:
+            raise FileNotFoundError(
+                f"Could not find expected class directories {req} under {path}"
+            )
+    else:
+        for cand in candidate_roots:
+            if cand.is_dir():
+                subdirs = sorted(p.name for p in cand.iterdir() if p.is_dir())
+                if len(subdirs) >= 2 and all(
+                    any(f.is_file() and f.suffix.lower() in IMAGE_SUFFIXES for f in (cand / d).iterdir())
+                    for d in subdirs
+                ):
+                    class_root = cand
+                    loaded_classes = tuple(subdirs)
+                    break
+        if class_root is None:
+            raise FileNotFoundError(
+                f"Could not find class image directories under {path}"
+            )
+
+    records: list[tuple[Path, int]] = []
+    for cls_idx, cls_name in enumerate(loaded_classes):
+        cls_dir = class_root / cls_name
+        img_paths = sorted(
+            p for p in cls_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+        )
+        if not img_paths:
+            raise ValueError(f"Class directory '{cls_dir}' contains no valid images.")
+        for img_path in img_paths:
+            records.append((img_path, cls_idx))
+
+    first_hw: int | None = expected_image_size
+    if first_hw is None:
+        with Image.open(records[0][0]) as im0:
+            first_hw = int(im0.size[0])
+
+    x_float = np.empty(
+        (len(records), expected_channels, int(first_hw), int(first_hw)), dtype=np.float32
+    )
+    y_int = np.empty(len(records), dtype=np.int64)
+    for idx, (img_path, cls_idx) in enumerate(records):
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (first_hw, first_hw):
+                rgb = rgb.resize((first_hw, first_hw), Image.Resampling.BILINEAR)
+            arr_hwc = np.asarray(rgb, dtype=np.float32) / 255.0
+        x_float[idx] = np.transpose(arr_hwc, (2, 0, 1))
+        y_int[idx] = cls_idx
+
+    return np.ascontiguousarray(x_float), y_int, loaded_classes
+
+
+class RealVisionDatasetLoader:
+    """Clean loader wrapper for real 2D RGB vision datasets (``.npz`` or folders)."""
+
+    def __init__(
+        self,
+        dataset_path: str | Path,
+        num_channels: int = 3,
+        image_size: int = 64,
+        class_names: Sequence[str] | None = None,
+    ) -> None:
+        self.dataset_path = Path(dataset_path)
+        self.num_channels = int(num_channels)
+        self.image_size = int(image_size)
+        self.class_names = None if class_names is None else tuple(class_names)
+
+    def load(self) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
+        """Load full image tensor ``(N, C, H, W)`` float32 in ``[0, 1]`` and labels."""
+        return load_vision_from_npz_or_folder(
+            dataset_path=self.dataset_path,
+            expected_channels=self.num_channels,
+            expected_image_size=self.image_size,
+            expected_class_names=self.class_names,
+        )
+
+
 def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     """Build deterministic ``train``, ``val``, ``calibration``, and ``test`` DataLoaders."""
     seed = int(cfg["experiment"]["seed"])
+    data_cfg = cfg.get("data", {})
+    source = str(data_cfg.get("source", "synthetic")).lower()
     ds_cfg = cfg["dataset"]
     num_channels = int(ds_cfg["num_channels"])
     image_size = int(ds_cfg["image_size"])
-    class_names = tuple(ds_cfg.get("class_names", DEFAULT_VISION_CLASS_NAMES))
     splits_cfg: dict[str, int] = ds_cfg["splits"]
     normalize = bool(ds_cfg.get("normalize", True))
 
@@ -349,21 +625,45 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     batch_size = int(dl_cfg.get("batch_size", 64))
     num_workers = int(dl_cfg.get("num_workers", 0))
 
-    generator = SyntheticVisionGenerator(
-        num_channels=num_channels,
-        image_size=image_size,
-        class_names=class_names,
-        noise_cfg=ds_cfg.get("noise"),
-    )
-
-    raw_splits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for split_name in ("train", "val", "calibration", "test"):
-        split_seed = seed + VISION_SPLIT_SEED_OFFSETS[split_name]
-        raw_splits[split_name] = generator.generate_split(
-            num_samples=int(splits_cfg[split_name]),
-            seed=split_seed,
+    if source == "file":
+        dataset_path = data_cfg.get("dataset_path")
+        if not dataset_path:
+            raise ValueError("data.dataset_path must be specified when data.source is 'file'")
+        expected_names = ds_cfg.get("class_names")
+        loader = RealVisionDatasetLoader(
+            dataset_path=dataset_path,
+            num_channels=num_channels,
+            image_size=image_size,
+            class_names=expected_names,
         )
+        x_all, y_all, loaded_names = loader.load()
+        class_names = tuple(expected_names) if expected_names is not None else loaded_names
+        raw_splits = stratified_vision_split(
+            x_all,
+            y_all,
+            split_counts={k: int(splits_cfg[k]) for k in ("train", "val", "calibration", "test")},
+            seed=seed,
+        )
+        del x_all, y_all
+    elif source == "synthetic":
+        class_names = tuple(ds_cfg.get("class_names", DEFAULT_VISION_CLASS_NAMES))
+        generator = SyntheticVisionGenerator(
+            num_channels=num_channels,
+            image_size=image_size,
+            class_names=class_names,
+            noise_cfg=ds_cfg.get("noise"),
+        )
+        raw_splits = {}
+        for split_name in ("train", "val", "calibration", "test"):
+            split_seed = seed + VISION_SPLIT_SEED_OFFSETS[split_name]
+            raw_splits[split_name] = generator.generate_split(
+                num_samples=int(splits_cfg[split_name]),
+                seed=split_seed,
+            )
+    else:
+        raise ValueError(f"Unsupported data.source '{source}'; expected 'synthetic' or 'file'.")
 
+    # Fit per-channel normalization strictly on the training split (zero data leakage)
     standardizer = (
         ImageChannelStandardizer.fit(raw_splits["train"][0]) if normalize else None
     )

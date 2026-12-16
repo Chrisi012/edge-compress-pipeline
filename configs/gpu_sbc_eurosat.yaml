@@ -1,0 +1,127 @@
+# Active Edge GPU / SBC Real-Data Benchmark Profile: EuroSAT RGB (64x64 Satellite Imagery)
+# Target Hardware: Jetson Orin Nano / Edge GPU SBC (TensorRT + ONNX Runtime FP16 & INT8 QDQ)
+# Download helper: python scripts/download_eurosat.py
+
+experiment:
+  name: gpu_sbc_eurosat_v1
+  seed: 42
+  deterministic: true
+  device: cpu                # Automatically uses CPU when CUDA is absent; "cuda" on SBC/workstation
+  artifacts_dir: artifacts
+
+target:
+  name: gpu_sbc
+  runtime: tensorrt
+  sram_budget_kb: 4194304.0  # 4 GB shared memory ceiling for Jetson-class SBC
+  arena_budget_kb: 524288.0  # 512 MB TensorRT workspace budget
+  flash_budget_kb: 1048576.0 # 1 GB storage budget
+  dtype_bytes_fp32: 4
+  dtype_bytes_int8: 1
+
+data:
+  source: "file"
+  dataset_path: "data/raw/eurosat_rgb.npz"
+
+dataset:
+  type: eurosat
+  num_channels: 3            # Sentinel-2 optical RGB patches (3, 64, 64)
+  image_size: 64
+  num_classes: 10
+  class_names:
+    - AnnualCrop
+    - Forest
+    - HerbaceousVegetation
+    - Highway
+    - Industrial
+    - Pasture
+    - PermanentCrop
+    - Residential
+    - River
+    - SeaLake
+  splits:
+    train: 18900             # 70% stratified split across 27,000 EuroSAT patches
+    val: 2700                # 10% validation
+    calibration: 1350        # 5% dedicated split for PTQ observer calibration
+    test: 4050               # 15% unseen stratified test set
+  normalize: true            # Fit per-channel z-score stats on train split only
+  dataloader:
+    batch_size: 128
+    num_workers: 0
+
+model:
+  architecture: edge_vision_2d_cnn
+  in_channels: 3
+  num_classes: 10
+  image_size: 64
+  conv_channels: [32, 64, 128, 256]
+  kernel_sizes: [3, 3, 3, 3]
+  strides: [2, 2, 2, 2]
+  dropout: 0.15
+  use_relu6: true
+
+stages:
+  train_base:
+    enabled: true
+    epochs: 15
+    lr: 0.002
+    weight_decay: 0.0001
+    checkpoint_name: base_fp32.pth
+    metrics_name: base_metrics.json
+
+  prune:
+    enabled: true
+    method: structured_l1
+    target_ratio: 0.50
+    iterative_steps: 2
+    round_to: 4              # Tensor Core / cuBLAS channel alignment
+    min_channels: 8
+    protect_input_channels: true
+    protect_output_logits: true
+    checkpoint_name: pruned_model.pth
+    metrics_name: prune_metrics.json
+
+  retrain:
+    enabled: true
+    epochs: 10
+    lr: 0.001
+    weight_decay: 0.0001
+    distillation:
+      enabled: true
+      alpha: 0.5
+      temperature: 4.0
+    checkpoint_name: retrained_model.pth
+    metrics_name: retrain_metrics.json
+
+  quantize_qat:
+    enabled: true
+    backend: fbgemm
+    fold_bn: true
+    ptq:
+      observer: percentile   # Clip satellite spectral outliers before computing INT8 scale
+      calibration_batches: 8
+    qat:
+      enabled: true
+      epochs: 6
+      lr: 0.0002
+      freeze_bn_after_epoch: 3
+      freeze_observer_after_epoch: 4
+    checkpoint_name: quantized_qat.pth
+    metrics_name: quant_metrics.json
+
+  export_edge:
+    enabled: true
+    export_onnx: true
+    export_onnx_fp16: true
+    onnx_opset: 17
+    export_tflite_int8: false
+    generate_c_array: false
+    checkpoint_name: quantized_qat.pth
+    metrics_name: export_metrics.json
+
+benchmark:
+  enabled: true
+  warmup_runs: 20
+  timed_runs: 200
+  batch_size: 1
+  report_json: benchmark_report.json
+  report_markdown: benchmark_table.md
