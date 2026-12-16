@@ -1,4 +1,8 @@
-"""Dataset and DataLoader builders for edge compression experiments."""
+"""Dataset and multi-target DataLoader builders for edge compression experiments."""
+
+from __future__ import annotations
+
+from typing import Any
 
 from data.imu_dataset import (
     CHANNEL_NAMES,
@@ -9,13 +13,41 @@ from data.imu_dataset import (
     SyntheticIMUGenerator,
     build_imu_dataloaders,
 )
+from data.vision_dataset import (
+    DEFAULT_VISION_CLASS_NAMES,
+    IMAGE_CHANNEL_NAMES,
+    ImageChannelStandardizer,
+    SyntheticVisionGenerator,
+    VisionDataBundle,
+    VisionTensorDataset,
+    build_vision_dataloaders,
+)
+
+
+def build_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle | VisionDataBundle:
+    """Unified factory dispatching between 1D IMU and 2D Vision DataLoaders."""
+    ds_type = str(cfg["dataset"].get("type", "synthetic_imu")).lower()
+    if ds_type == "synthetic_imu":
+        return build_imu_dataloaders(cfg)
+    if ds_type == "synthetic_vision":
+        return build_vision_dataloaders(cfg)
+    raise ValueError(f"Unsupported dataset.type '{ds_type}'")
+
 
 __all__ = [
     "CHANNEL_NAMES",
     "DEFAULT_CLASS_NAMES",
+    "DEFAULT_VISION_CLASS_NAMES",
+    "IMAGE_CHANNEL_NAMES",
     "ChannelStandardizer",
     "IMUDataBundle",
     "IMUWindowDataset",
+    "ImageChannelStandardizer",
     "SyntheticIMUGenerator",
+    "SyntheticVisionGenerator",
+    "VisionDataBundle",
+    "VisionTensorDataset",
+    "build_dataloaders",
     "build_imu_dataloaders",
+    "build_vision_dataloaders",
 ]

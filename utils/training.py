@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from models.imu_net import IMUNet, build_imu_net
+from models import build_model
 
 
 def resolve_device(device_name: str = "cpu") -> torch.device:
@@ -32,14 +32,14 @@ def evaluate_classifier(
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device | str = "cpu",
 ) -> dict[str, float | int]:
-    """Evaluate a classification model on ``(B, C, T)`` batches.
+    """Evaluate a classification model on ``(B, C, T)`` or ``(B, C, H, W)`` batches.
 
     Computes average multi-class cross-entropy loss:
         ``L_CE = -(1 / N) * sum_i log(softmax(z_i)[y_i])``
     and top-1 classification accuracy in ``[0.0, 1.0]``.
 
     Args:
-        model: Classification network accepting ``(B, C, T)`` tensors.
+        model: Classification network accepting 3D or 4D input tensors.
         loader: DataLoader yielding ``(x, y)`` pairs.
         device: Device to run evaluation on (INT8 quantized models must use CPU).
 
@@ -78,21 +78,14 @@ def evaluate_classifier(
     }
 
 
-def load_imunet_from_checkpoint(
+def load_model_from_checkpoint(
     checkpoint: dict[str, Any],
     device: torch.device | str = "cpu",
-) -> IMUNet:
-    """Reconstruct an ``IMUNet`` from checkpoint ``arch_config`` and load weights.
+) -> nn.Module:
+    """Reconstruct a model from checkpoint ``arch_config`` and load weights.
 
-    Using saved ``arch_config`` guarantees physically pruned channel widths
-    (e.g., ``[16, 32, 48]``) are instantiated cleanly before ``load_state_dict()``.
-
-    Args:
-        checkpoint: Loaded checkpoint dictionary produced by ``StageArtifactManager``.
-        device: Target device for the reconstructed model.
-
-    Returns:
-        Reconstructed ``IMUNet`` loaded with checkpoint parameters.
+    Supports both 1D ``IMUNet`` and 2D ``EdgeVisionNet`` using saved
+    ``arch_config`` so pruned channel widths are instantiated cleanly.
     """
     arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
     if not isinstance(arch_config, dict):
@@ -100,6 +93,10 @@ def load_imunet_from_checkpoint(
             "Checkpoint is missing both 'arch_config' and 'model_config' metadata"
         )
     target_device = torch.device(device) if isinstance(device, str) else device
-    model = build_imu_net(arch_config)
+    model = build_model(arch_config)
     model.load_state_dict(checkpoint["model_state_dict"])
     return model.to(target_device)
+
+
+# Backwards-compatible alias for earlier Milestone 2 callers
+load_imunet_from_checkpoint = load_model_from_checkpoint
