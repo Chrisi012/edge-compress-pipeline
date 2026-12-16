@@ -19,6 +19,7 @@ import logging
 from typing import Any
 
 import torch
+import torch.nn as nn
 import torch_pruning as tp
 
 from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
@@ -40,6 +41,7 @@ def prune_imunet(
     method: str = "structured_l1",
     iterative_steps: int = 2,
     round_to: int = 4,
+    min_channels: int = 4,
     input_shape: tuple[int, int, int] = (1, 6, 128),
     protect_input_channels: bool = True,
     protect_output_logits: bool = True,
@@ -52,6 +54,8 @@ def prune_imunet(
         method: Channel ranking norm (``"structured_l1"`` or ``"structured_l2"``).
         iterative_steps: Number of incremental pruning steps to reach ``target_ratio``.
         round_to: Hardware channel alignment multiple (e.g., 4 for ESP-DL SIMD).
+        min_channels: Minimum surviving output channels per ``Conv1d`` block so
+            extreme ratios never collapse a layer to zero channels.
         input_shape: Static dummy input tensor shape ``(1, C_in, T)``.
         protect_input_channels: Verify input channel count remains untouched.
         protect_output_logits: Exclude ``model.classifier`` output logits from pruning.
@@ -63,9 +67,12 @@ def prune_imunet(
         raise ValueError(f"target_ratio must be in (0.0, 0.95), got {target_ratio}")
     if iterative_steps < 1:
         raise ValueError(f"iterative_steps must be >= 1, got {iterative_steps}")
+    if min_channels < 1:
+        raise ValueError(f"min_channels must be >= 1, got {min_channels}")
 
     orig_in_channels = int(model.blocks[0].conv.in_channels)
     orig_num_classes = int(model.classifier.out_features)
+    orig_block_channels = [int(block.conv.out_channels) for block in model.blocks]
 
     was_training = model.training
     model.eval()
@@ -76,20 +83,38 @@ def prune_imunet(
     method_lower = method.lower()
     norm_p = 2 if "l2" in method_lower else 1
     importance = tp.importance.MagnitudeImportance(p=norm_p)
-    ignored_layers = [model.classifier] if protect_output_logits else []
 
-    pruner = tp.pruner.MagnitudePruner(
-        model=model,
-        example_inputs=example_inputs,
-        importance=importance,
-        pruning_ratio=float(target_ratio),
-        iterative_steps=int(iterative_steps),
-        round_to=int(round_to) if round_to and round_to > 1 else None,
-        ignored_layers=ignored_layers,
-    )
+    ignored_layers: list[nn.Module] = [model.classifier] if protect_output_logits else []
+    ratio_dict: dict[nn.Module, float] = {}
+    round_unit = int(round_to) if round_to and int(round_to) > 1 else 1
 
-    for _ in range(int(iterative_steps)):
-        pruner.step()
+    # Clamp per-layer pruning ratios so round_to never overshoots below min_channels.
+    for block in model.blocks:
+        c_out = int(block.conv.out_channels)
+        effective_min = min(int(min_channels), c_out)
+        max_prune = c_out - effective_min
+        if round_unit > 1:
+            max_prune = (max_prune // round_unit) * round_unit
+        if max_prune <= 0:
+            ignored_layers.append(block.conv)
+        else:
+            max_ratio = max_prune / float(c_out)
+            ratio_dict[block.conv] = min(float(target_ratio), max_ratio)
+
+    if ratio_dict:
+        pruner = tp.pruner.MagnitudePruner(
+            model=model,
+            example_inputs=example_inputs,
+            importance=importance,
+            pruning_ratio=float(target_ratio),
+            pruning_ratio_dict=ratio_dict,
+            iterative_steps=int(iterative_steps),
+            round_to=round_unit if round_unit > 1 else None,
+            ignored_layers=ignored_layers,
+        )
+
+        for _ in range(int(iterative_steps)):
+            pruner.step()
 
     if protect_input_channels and int(model.blocks[0].conv.in_channels) != orig_in_channels:
         raise RuntimeError(
@@ -101,6 +126,13 @@ def prune_imunet(
             f"Output logits were modified during pruning: "
             f"{orig_num_classes} -> {model.classifier.out_features}"
         )
+    for idx, (block, orig_c) in enumerate(zip(model.blocks, orig_block_channels)):
+        kept_c = int(block.conv.out_channels)
+        floor_c = min(int(min_channels), orig_c)
+        if kept_c < floor_c or kept_c <= 0:
+            raise RuntimeError(
+                f"Block {idx} collapsed below min_channels={floor_c}: kept={kept_c}"
+            )
 
     model.train(was_training)
     return model
@@ -180,6 +212,7 @@ def run(
     method = str(stage_cfg.get("method", "structured_l1"))
     iterative_steps = int(stage_cfg.get("iterative_steps", 2))
     round_to = int(stage_cfg.get("round_to", 4))
+    min_channels = int(stage_cfg.get("min_channels", 4))
     protect_in = bool(stage_cfg.get("protect_input_channels", True))
     protect_out = bool(stage_cfg.get("protect_output_logits", True))
 
@@ -189,6 +222,7 @@ def run(
         method=method,
         iterative_steps=iterative_steps,
         round_to=round_to,
+        min_channels=min_channels,
         input_shape=bundle.input_shape,
         protect_input_channels=protect_in,
         protect_output_logits=protect_out,
@@ -236,6 +270,7 @@ def run(
                 "target_ratio": target_ratio,
                 "iterative_steps": iterative_steps,
                 "round_to": round_to,
+                "min_channels": min_channels,
             },
         },
     )
@@ -247,6 +282,7 @@ def run(
         "target_ratio": target_ratio,
         "iterative_steps": iterative_steps,
         "round_to": round_to,
+        "min_channels": min_channels,
         "before_channels": before_arch["conv_channels"],
         "after_channels": after_arch["conv_channels"],
         "arch_config": after_arch,
