@@ -251,6 +251,8 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 - **`v0.3.0-pareto-sweep`**: Automated pruning/quantization Pareto stress-test sweep (`0.50`–`0.85`), `min_channels` safety guard, and 2-panel Pareto frontier visualization.
 - **`v0.4.0-gpu-sbc`**: MIT license, target-aware model/dataloader factory dispatch, active `configs/gpu_sbc.yaml` profile (`EdgeVisionNet` 2D-CNN + synthetic RGB dataset), 2D structured pruning/`fbgemm` QAT, static FP32/FP16/INT8-QDQ ONNX exports, and ORT benchmarking.
 - **`v0.5.0`**: Subject-wise real IMU loaders (CSV, NPZ, UCI-HAR), checkpoint `schema_version 1.0` contract validation, `models/profiler.py`, LiteRT-verified TFLite FlatBuffer fixes, `ruff` CI linting, Macro-F1 / Confusion Matrix diagnostics, `configs/imu_esp32_uci_har.yaml`, and SHA-256 download helper.
+- **`v0.6.0`**: Real-world UCI-HAR 3-seed controlled ablation study (`eval/run_ablation.py`), Stage 4 C++17 firmware header exports (`sensor_params.h` with train-split channel standardization and `test_sample.h` golden INT8 parity vector), and standalone ESP-IDF TFLM firmware example for ESP32 / ESP32-C3 in `examples/esp32_imu/`.
+- **`v0.7.0`**: Real-world EuroSAT RGB (`64×64`, 10-class) `gpu_sbc` benchmark (`configs/gpu_sbc_eurosat.yaml`), checksum-verified download and NPZ conversion helper (`scripts/download_eurosat.py`), stratified train-only vision loader, and verified static FP32/FP16/INT8-QDQ ONNX Runtime results (`93.53%` INT8 QDQ accuracy, `-74.7%` params, `-73.5%` MACs).
 
 ## License
 
