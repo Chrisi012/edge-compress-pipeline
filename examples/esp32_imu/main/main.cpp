@@ -164,14 +164,13 @@ extern "C" void app_main(void) {
     return;
   }
 
-  // Strictly register only the 6 TFLM operators used by IMUNet (no AllOpsResolver).
-  tflite::MicroMutableOpResolver<6> resolver;
+  // Strictly register only the 5 TFLM operators used by IMUNet (no AllOpsResolver).
+  tflite::MicroMutableOpResolver<5> resolver;
   if (resolver.AddConv2D() != kTfLiteOk ||
       resolver.AddAveragePool2D() != kTfLiteOk ||
       resolver.AddFullyConnected() != kTfLiteOk ||
       resolver.AddReshape() != kTfLiteOk ||
-      resolver.AddQuantize() != kTfLiteOk ||
-      resolver.AddDequantize() != kTfLiteOk) {
+      resolver.AddPad() != kTfLiteOk) {
     ESP_LOGE(kTag, "Failed to register IMUNet operators");
     return;
   }

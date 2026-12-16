@@ -181,7 +181,9 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
 
     fb_info = stage4.verify_tflite_flatbuffer_structure(tflite_bytes)
     assert fb_info["version"] == 3
-    assert fb_info["operator_count"] == 6
+    assert fb_info["operator_count"] == 9
+    assert fb_info["temporal_padding"] == [3, 2, 1]
+    assert fb_info["peak_adjacent_int8_bytes"] == 2112
     assert all(sh > 0 and sw > 0 for sh, sw in fb_info["conv_strides"])
     assert all(fh > 0 and fw > 0 for fh, fw in fb_info["pool_filters"])
 
@@ -467,3 +469,39 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
             text=True,
         )
         assert res.returncode == 0, f"g++ identity fallback check failed: {res.stderr}"
+
+
+def test_litert_temporal_impulses_match_eager_padding() -> None:
+    """A stride-two center tap must retain samples 0, 8, ... through all three layers."""
+    Interpreter = pytest.importorskip("ai_edge_litert.interpreter").Interpreter
+    model = IMUNet(conv_channels=(4, 4, 4)).eval()
+    with torch.no_grad():
+        for block in model.blocks:
+            block.conv.weight.zero_()
+            block.conv.weight[0, 0, block.conv.kernel_size[0] // 2] = 1
+        model.classifier.weight.zero_()
+        model.classifier.weight[0, 0] = 1
+        model.classifier.bias.zero_()
+    probes = torch.zeros(6, 6, 128)
+    for row, t in enumerate([0, 1, 7, 8, 120, 127]):
+        probes[row, 0, t] = 4
+    eager = stage3.calibrate_ptq(model, [(torch.cat([probes, -probes]), None)], "minmax")
+    fb = stage4.build_tflite_v3_int8_flatbuffer(
+        eager, model.export_architecture_config(), stage3.extract_quant_params(eager)
+    )
+    interpreter = Interpreter(model_content=fb, experimental_preserve_all_tensors=True)
+    interpreter.allocate_tensors()
+    inp = interpreter.get_input_details()[0]
+    scale, zp = inp["quantization"]
+    assert zp != -128
+    tensors = {t["name"]: t["index"] for t in interpreter.get_tensor_details()}
+    for probe in probes:
+        x = probe.numpy().T[None, None]
+        interpreter.set_tensor(inp["index"], np.clip(np.round(x / scale) + zp, -128, 127).astype(np.int8))
+        interpreter.invoke()
+        ref = eager.quant(probe.unsqueeze(0))
+        for i, block in enumerate(eager.blocks):
+            ref = block(ref)
+            expected = ref.int_repr().numpy().transpose(0, 2, 1).astype(np.int16) - 128
+            actual = interpreter.get_tensor(tensors[f"blocks.{i}.act"])
+            np.testing.assert_allclose(actual[:, 0], expected, atol=1, rtol=0)

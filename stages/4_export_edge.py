@@ -30,6 +30,7 @@ import flatbuffers
 import numpy as np
 import onnx
 import onnxruntime as ort
+import tflite
 import torch
 import torch.nn as nn
 from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
@@ -635,11 +636,11 @@ def _fb_create_tensor(
     return builder.EndObject()
 
 
-def _fb_create_operator_code(builder: flatbuffers.Builder, builtin_code: int) -> int:
+def _fb_create_operator_code(builder: flatbuffers.Builder, builtin_code: int, version: int = 1) -> int:
     builder.StartObject(4)
     # deprecated_builtin_code (int8) + builtin_code (int32)
     builder.PrependInt8Slot(0, int(builtin_code), 0)
-    builder.PrependInt32Slot(2, 1, 1)
+    builder.PrependInt32Slot(2, version, 1)
     builder.PrependInt32Slot(3, int(builtin_code), 0)
     return builder.EndObject()
 
@@ -653,7 +654,7 @@ def build_tflite_v3_int8_flatbuffer(
 
     Layout matches TensorFlow Lite ``schema.fbs`` v3 using NHWC 2D tensors
     ``[1, 1, T, C]`` (standard 1D-CNN lowering in TFLM / ESP-DL):
-        * ``CONV_2D`` (``Padding.SAME``, ``stride_w=s``, ``stride_h=1``, fused ``RELU6``)
+        * ``PAD`` (symmetric temporal zero padding), then ``CONV_2D`` (``Padding.VALID``, ``stride_w=s``, ``stride_h=1``, fused ``RELU6``)
         * ``AVERAGE_POOL_2D`` (``Padding.VALID``, ``filter_w=final_T``, ``filter_h=1``)
         * ``RESHAPE`` (``[1, 1, 1, C_last] -> [1, C_last]``)
         * ``FULLY_CONNECTED`` (``[1, C_last] -> [1, K]``)
@@ -679,7 +680,6 @@ def build_tflite_v3_int8_flatbuffer(
     act_relu = 1
     act_relu6 = 3
     # Padding enum
-    pad_same = 0
     pad_valid = 1
 
     act_type = act_relu6 if bool(arch_config.get("use_relu6", True)) else act_relu
@@ -736,6 +736,22 @@ def build_tflite_v3_int8_flatbuffer(
     for idx, block in enumerate(int8_model.blocks):
         conv = block.conv
         b_meta = quant_params["blocks"][idx]
+        pad = int(conv.padding[0])
+        if pad:
+            # SAME rounds an odd total down on the left. Explicit PAD preserves
+            # PyTorch's receptive field and fills with the signed input zero point.
+            pads = np.array([[0, 0], [0, 0], [pad, pad], [0, 0]], dtype="<i4")
+            pad_idx = add_tensor(f"blocks.{idx}.paddings", [4, 2], tfl_int32,
+                                 add_buffer(pads.tobytes()), [1.0], [0])
+            padded = add_tensor(f"blocks.{idx}.padded", [1, 1, cur_len + 2 * pad, conv.in_channels],
+                                tfl_int8, 0, [prev_scale], [prev_zp])
+            op_specs.append({
+                "opcode_index": 4,
+                "inputs": [cur_tensor_idx, pad_idx],
+                "outputs": [padded],
+                "options_type": tflite.BuiltinOptions.PadOptions,
+            })
+            cur_tensor_idx = padded
         w_q = conv.weight()
         # PyTorch Conv1d weight: (C_out, C_in, K) -> TFLite OHWI: (C_out, 1, K, C_in)
         w_int8 = w_q.int_repr().cpu().numpy().astype(np.int8)
@@ -748,8 +764,8 @@ def build_tflite_v3_int8_flatbuffer(
             shape=[int(d) for d in w_ohwi.shape],
             t_type=tfl_int8,
             buf_idx=w_buf,
-            scales=[w_scale],
-            zps=[0],
+            scales=[w_scale] * conv.out_channels,
+            zps=[0] * conv.out_channels,
         )
 
         bias_fp32 = (
@@ -765,8 +781,8 @@ def build_tflite_v3_int8_flatbuffer(
             shape=[int(conv.out_channels)],
             t_type=tfl_int32,
             buf_idx=b_buf,
-            scales=[bias_scale],
-            zps=[0],
+            scales=[bias_scale] * conv.out_channels,
+            zps=[0] * conv.out_channels,
         )
 
         k_size = int(b_meta["kernel_size"])
@@ -775,7 +791,7 @@ def build_tflite_v3_int8_flatbuffer(
             length_in=cur_len,
             kernel_size=k_size,
             stride=stride,
-            padding=k_size // 2,
+            padding=pad,
         )
         out_scale = float(b_meta["output_scale"])
         out_zp = int(b_meta["output_zero_point"]) - 128
@@ -796,7 +812,7 @@ def build_tflite_v3_int8_flatbuffer(
                 "options_type": opt_conv2d,
                 "stride_w": stride,
                 "stride_h": 1,
-                "padding": pad_same,
+                "padding": pad_valid,
                 "fused_activation": act_type,
             }
         )
@@ -955,6 +971,9 @@ def build_tflite_v3_int8_flatbuffer(
             builder.PrependInt32Slot(4, op["filter_height"], 0)
             builder.PrependInt8Slot(5, op["fused_activation"], 0)
             opt_off = builder.EndObject()
+        elif opt_type == tflite.BuiltinOptions.PadOptions:
+            builder.StartObject(0)
+            opt_off = builder.EndObject()
         elif opt_type == opt_reshape:
             new_shape_vec = _fb_create_int32_vec(builder, op["new_shape"])
             builder.StartObject(1)
@@ -991,10 +1010,11 @@ def build_tflite_v3_int8_flatbuffer(
 
     # 5. OperatorCodes
     opcode_offsets = [
-        _fb_create_operator_code(builder, op_conv_2d),
-        _fb_create_operator_code(builder, op_avg_pool_2d),
+        _fb_create_operator_code(builder, op_conv_2d, 3),
+        _fb_create_operator_code(builder, op_avg_pool_2d, 2),
         _fb_create_operator_code(builder, op_reshape),
-        _fb_create_operator_code(builder, op_fully_connected),
+        _fb_create_operator_code(builder, op_fully_connected, 4),
+        _fb_create_operator_code(builder, tflite.BuiltinOperator.PAD, 2),
     ]
     opcodes_vec = _fb_create_offset_vec(builder, opcode_offsets)
 
@@ -1021,119 +1041,89 @@ def verify_tflite_flatbuffer_structure(tflite_bytes: bytes) -> dict[str, Any]:
     if len(tflite_bytes) < 16 or tflite_bytes[4:8] != b"TFL3":
         raise ValueError("Invalid TFLite FlatBuffer: missing 'TFL3' file identifier")
 
-    root_pos = flatbuffers.encode.Get(flatbuffers.packer.uoffset, tflite_bytes, 0)
-    root = flatbuffers.table.Table(tflite_bytes, root_pos)
+    model = tflite.Model.GetRootAsModel(tflite_bytes, 0)
+    if model.Version() != 3 or model.SubgraphsLength() != 1 or model.BuffersLength() < 2:
+        raise ValueError("Invalid TFLite v3 model structure")
+    graph = model.Subgraphs(0)
+    if graph.InputsLength() != 1 or graph.OutputsLength() != 1 or not graph.OperatorsLength():
+        raise ValueError("Expected a single-input, single-output IMU graph")
+    codes = [model.OperatorCodes(i).BuiltinCode() for i in range(model.OperatorCodesLength())]
+    versions = {3: 3, 1: 2, 22: 1, 9: 4, 34: 2}
+    for i, code in enumerate(codes):
+        if versions.get(code) != model.OperatorCodes(i).Version():
+            raise ValueError(f"Unexpected TFLite operator or version at {i}")
 
-    def _slot_int32(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
-        o = tbl.Offset(4 + 2 * slot)
-        return int(tbl.Get(flatbuffers.number_types.Int32Flags, tbl.Pos + o)) if o else default
+    def tensor(index: int) -> tflite.Tensor:
+        if not 0 <= index < graph.TensorsLength():
+            raise ValueError(f"Unknown tensor {index}")
+        return graph.Tensors(index)
 
-    def _slot_uint32(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
-        o = tbl.Offset(4 + 2 * slot)
-        return int(tbl.Get(flatbuffers.number_types.Uint32Flags, tbl.Pos + o)) if o else default
+    for i in range(graph.TensorsLength()):
+        t = tensor(i)
+        if not t.ShapeLength() or np.any(t.ShapeAsNumpy() <= 0) or t.Buffer() >= model.BuffersLength():
+            raise ValueError(f"Invalid tensor shape or buffer at {i}")
+        q = t.Quantization()
+        if not q or not q.ScaleLength() or q.ScaleLength() != q.ZeroPointLength():
+            raise ValueError(f"Missing quantization parameters at {i}")
+        if not np.all(np.isfinite(q.ScaleAsNumpy()) & (q.ScaleAsNumpy() > 0)):
+            raise ValueError(f"Invalid quantization scale at {i}")
 
-    def _slot_uint8(tbl: flatbuffers.table.Table, slot: int, default: int = 0) -> int:
-        o = tbl.Offset(4 + 2 * slot)
-        return int(tbl.Get(flatbuffers.number_types.Uint8Flags, tbl.Pos + o)) if o else default
-
-    def _slot_table_vec(tbl: flatbuffers.table.Table, slot: int) -> list[flatbuffers.table.Table]:
-        o = tbl.Offset(4 + 2 * slot)
-        if not o:
-            return []
-        vec_start = tbl.Vector(o)
-        vec_len = tbl.VectorLen(o)
-        return [
-            flatbuffers.table.Table(tflite_bytes, tbl.Indirect(vec_start + idx * 4))
-            for idx in range(vec_len)
-        ]
-
-    def _slot_int32_vec(tbl: flatbuffers.table.Table, slot: int) -> list[int]:
-        o = tbl.Offset(4 + 2 * slot)
-        if not o:
-            return []
-        vec_start = tbl.Vector(o)
-        vec_len = tbl.VectorLen(o)
-        return [
-            int(flatbuffers.encode.Get(flatbuffers.packer.int32, tflite_bytes, vec_start + i * 4))
-            for i in range(vec_len)
-        ]
-
-    version = _slot_uint32(root, 0, 0)
-    if version != 3:
-        raise ValueError(f"Expected TFLite schema version 3, got {version}")
-
-    opcodes = _slot_table_vec(root, 1)
-    subgraphs = _slot_table_vec(root, 2)
-    buffers = _slot_table_vec(root, 4)
-    if not opcodes or not subgraphs or len(buffers) < 2:
-        raise ValueError(
-            f"Incomplete TFLite FlatBuffer: opcodes={len(opcodes)}, "
-            f"subgraphs={len(subgraphs)}, buffers={len(buffers)}"
-        )
-
-    builtin_codes = [_slot_int32(oc, 3, 0) for oc in opcodes]
-    sg = subgraphs[0]
-    tensors = _slot_table_vec(sg, 0)
-    sg_inputs = _slot_int32_vec(sg, 1)
-    sg_outputs = _slot_int32_vec(sg, 2)
-    operators = _slot_table_vec(sg, 3)
-
-    if not tensors or not operators or not sg_inputs or not sg_outputs:
-        raise ValueError("TFLite primary subgraph missing tensors, operators, inputs, or outputs")
-
-    for t_idx, t_tbl in enumerate(tensors):
-        shape = _slot_int32_vec(t_tbl, 0)
-        buf_idx = _slot_uint32(t_tbl, 2, 0)
-        if not shape or any(d <= 0 for d in shape):
-            raise ValueError(f"TFLite tensor {t_idx} has invalid shape: {shape}")
-        if buf_idx >= len(buffers):
-            raise ValueError(f"TFLite tensor {t_idx} references out-of-range buffer {buf_idx}")
-        q_off = t_tbl.Offset(4 + 2 * 4)
-        if not q_off:
-            raise ValueError(f"TFLite tensor {t_idx} missing QuantizationParameters")
-        q_tbl = flatbuffers.table.Table(tflite_bytes, t_tbl.Indirect(t_tbl.Pos + q_off))
-        scale_o = q_tbl.Offset(4 + 2 * 2)
-        if not scale_o or q_tbl.VectorLen(scale_o) == 0:
-            raise ValueError(f"TFLite tensor {t_idx} missing quantization scale vector")
-
-    conv_strides: list[tuple[int, int]] = []
-    pool_filters: list[tuple[int, int]] = []
-    for op_idx, op_tbl in enumerate(operators):
-        oc_idx = _slot_uint32(op_tbl, 0, 0)
-        if oc_idx >= len(builtin_codes):
-            raise ValueError(f"TFLite operator {op_idx} opcode_index {oc_idx} out of bounds")
-        opt_type = _slot_uint8(op_tbl, 3, 0)
-        opt_o = op_tbl.Offset(4 + 2 * 4)
-        if opt_type in (1, 5):  # Conv2DOptions or Pool2DOptions
-            if not opt_o:
-                raise ValueError(f"TFLite operator {op_idx} missing BuiltinOptions table")
-            opt_tbl = flatbuffers.table.Table(tflite_bytes, op_tbl.Indirect(op_tbl.Pos + opt_o))
-            stride_w = _slot_int32(opt_tbl, 1, 0)
-            stride_h = _slot_int32(opt_tbl, 2, 0)
-            if stride_w <= 0 or stride_h <= 0:
-                raise ValueError(
-                    f"TFLite operator {op_idx} invalid strides ({stride_h}, {stride_w})"
-                )
-            if opt_type == 1:
-                conv_strides.append((stride_h, stride_w))
+    strides, filters, padding = [], [], []
+    peak = 0
+    current = graph.Inputs(0)
+    for i in range(graph.OperatorsLength()):
+        op = graph.Operators(i)
+        if op.OpcodeIndex() >= len(codes) or op.Inputs(0) != current:
+            raise ValueError(f"Invalid operator or disconnected IMU graph at {i}")
+        code = codes[op.OpcodeIndex()]
+        x, y = tensor(current), tensor(op.Outputs(0))
+        current = op.Outputs(0)
+        if x.Type() != tflite.TensorType.INT8 or y.Type() != tflite.TensorType.INT8:
+            raise ValueError("Expected INT8 activations")
+        peak = max(peak, int(np.prod(x.ShapeAsNumpy()) + np.prod(y.ShapeAsNumpy())))
+        if code in (34, 1, 22):
+            for field in ("ScaleAsNumpy", "ZeroPointAsNumpy"):
+                if not np.array_equal(getattr(x.Quantization(), field)(), getattr(y.Quantization(), field)()):
+                    raise ValueError("PAD, pooling and reshape must preserve quantization")
+        if code == tflite.BuiltinOperator.PAD:
+            raw = model.Buffers(tensor(op.Inputs(1)).Buffer()).DataAsNumpy()
+            pads = np.frombuffer(raw, dtype="<i4").reshape(4, 2)
+            p = int(pads[2, 0])
+            shape = x.ShapeAsNumpy().copy()
+            shape[2] += 2 * p
+            if (p <= 0 or not np.array_equal(pads, [[0, 0], [0, 0], [p, p], [0, 0]])
+                    or not np.array_equal(shape, y.ShapeAsNumpy())):
+                raise ValueError("Expected symmetric temporal padding")
+            padding.append(p)
+        if code in (3, 9):
+            w, b = tensor(op.Inputs(1)), tensor(op.Inputs(2))
+            weights = model.Buffers(w.Buffer()).DataAsNumpy().view(np.int8)
+            if (weights.size != np.prod(w.ShapeAsNumpy()) or np.any(weights == -128)
+                    or np.any(w.Quantization().ZeroPointAsNumpy() != 0)):
+                raise ValueError("Invalid symmetric INT8 weights")
+            expected = x.Quantization().Scale(0) * w.Quantization().ScaleAsNumpy()
+            if not np.allclose(b.Quantization().ScaleAsNumpy(), expected, atol=0, rtol=1e-5):
+                raise ValueError("Invalid bias quantization")
+        if code in (3, 1):
+            opts = tflite.Conv2DOptions() if code == 3 else tflite.Pool2DOptions()
+            table = op.BuiltinOptions()
+            opts.Init(table.Bytes, table.Pos)
+            if opts.Padding() != tflite.Padding.VALID or min(opts.StrideH(), opts.StrideW()) < 1:
+                raise ValueError("Expected VALID convolution/pooling with positive strides")
+            if code == 3:
+                strides.append((opts.StrideH(), opts.StrideW()))
             else:
-                fw = _slot_int32(opt_tbl, 3, 0)
-                fh = _slot_int32(opt_tbl, 4, 0)
-                if fw <= 0 or fh <= 0:
-                    raise ValueError(
-                        f"TFLite Pool2D operator {op_idx} invalid filter ({fh}, {fw})"
-                    )
-                pool_filters.append((fh, fw))
-
+                if min(opts.FilterHeight(), opts.FilterWidth()) < 1:
+                    raise ValueError("Invalid pooling dimensions")
+                filters.append((opts.FilterHeight(), opts.FilterWidth()))
+    if current != graph.Outputs(0):
+        raise ValueError("Disconnected classifier output")
     return {
-        "version": version,
-        "magic": "TFL3",
-        "buffer_count": len(buffers),
-        "tensor_count": len(tensors),
-        "operator_count": len(operators),
-        "builtin_codes": builtin_codes,
-        "conv_strides": conv_strides,
-        "pool_filters": pool_filters,
+        "version": model.Version(), "magic": "TFL3",
+        "buffer_count": model.BuffersLength(), "tensor_count": graph.TensorsLength(),
+        "operator_count": graph.OperatorsLength(), "builtin_codes": codes,
+        "conv_strides": strides, "pool_filters": filters,
+        "temporal_padding": padding, "peak_adjacent_int8_bytes": peak,
     }
 
 
@@ -1676,12 +1666,13 @@ def run(
                 arch_config=arch_config,
                 quant_params=quant_params,
             )
-            tflite_path.write_bytes(tflite_bytes)
             magic = tflite_bytes[4:8].decode("ascii", errors="replace")
             if magic != "TFL3":
                 raise RuntimeError(f"Generated .tflite invalid magic header: {magic!r}")
             fb_structure = verify_tflite_flatbuffer_structure(tflite_bytes)
+            tflite_path.write_bytes(tflite_bytes)
             export_metrics["tflite"] = {
+                "peak_adjacent_int8_bytes": fb_structure["peak_adjacent_int8_bytes"],
                 "tflite_path": str(tflite_path),
                 "tflite_backend": "flatbuffers_tfl3_int8",
                 "tflite_magic": magic,

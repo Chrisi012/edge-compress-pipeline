@@ -140,6 +140,8 @@ def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
             reduce_range=False,
         ),
         weight=MinMaxObserver.with_args(
+            quant_min=-127,
+            quant_max=127,
             dtype=torch.qint8,
             qscheme=torch.per_tensor_symmetric,
         ),
@@ -169,7 +171,7 @@ def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
         ),
         weight=FakeQuantize.with_args(
             observer=MovingAverageMinMaxObserver,
-            quant_min=-128,
+            quant_min=-127,
             quant_max=127,
             dtype=torch.qint8,
             qscheme=torch.per_tensor_symmetric,
