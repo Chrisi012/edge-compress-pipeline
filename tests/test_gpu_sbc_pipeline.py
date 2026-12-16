@@ -211,10 +211,12 @@ def test_gpu_sbc_qat_reload_and_onnx_exports(tmp_path: Path) -> None:
     assert fp16_onnx.is_file()
     assert qdq_onnx.is_file()
 
-    # ESP32 TFLite / C byte arrays must NOT exist for gpu_sbc target
+    # ESP32 TFLite / C byte arrays / firmware headers must NOT exist for gpu_sbc target
     assert not (exp_dir / "model_int8.tflite").exists()
     assert not (exp_dir / "model_data.h").exists()
     assert not (exp_dir / "model_data.cc").exists()
+    assert not (exp_dir / "sensor_params.h").exists()
+    assert not (exp_dir / "test_sample.h").exists()
 
     # Verify onnx.checker, zero BatchNormalization nodes, and QDQ op presence
     for p in (fp32_onnx, fp16_onnx, qdq_onnx):

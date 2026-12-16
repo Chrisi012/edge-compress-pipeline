@@ -17,7 +17,7 @@ import onnxruntime as ort
 import pytest
 import torch
 
-from data import build_imu_dataloaders
+from data import build_dataloaders, build_imu_dataloaders
 from models import IMUNet
 from run_pipeline import run_pipeline
 from utils import StageArtifactManager, load_config
@@ -157,6 +157,10 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
     assert tflite_path.is_file()
     assert header_path.is_file()
     assert source_path.is_file()
+    sensor_header_path = mgr.experiment_dir / "sensor_params.h"
+    test_sample_header_path = mgr.experiment_dir / "test_sample.h"
+    assert sensor_header_path.is_file()
+    assert test_sample_header_path.is_file()
     assert mgr.metrics_exists("export_metrics.json")
 
     onnx_model = onnx.load(str(onnx_path))
@@ -220,12 +224,18 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
 
     header_txt = header_path.read_text(encoding="utf-8")
     source_txt = source_path.read_text(encoding="utf-8")
+    sensor_txt = sensor_header_path.read_text(encoding="utf-8")
+    sample_txt = test_sample_header_path.read_text(encoding="utf-8")
     assert f"#define MODEL_DATA_SIZE_BYTES {len(tflite_bytes)}U" in header_txt
     assert "extern const unsigned char model_data[];" in header_txt
     assert "extern const unsigned int model_data_len;" in header_txt
     assert "alignas(MODEL_DATA_ALIGNMENT) const unsigned char model_data[]" in source_txt
     assert "const unsigned int model_data_len = MODEL_DATA_SIZE_BYTES;" in source_txt
     assert "static_assert(sizeof(model_data) == MODEL_DATA_SIZE_BYTES" in source_txt
+    assert "kHasChannelStandardizer = true;" in sensor_txt
+    assert "kChannelMean[kInputChannels]" in sensor_txt
+    assert "kTestSampleInputInt8[kWindowLength * kInputChannels]" in sample_txt
+    assert "kTestSampleExpectedLogitsInt8[kNumClasses]" in sample_txt
     hex_bytes = re.findall(r"0x[0-9a-f]{2}", source_txt)
     assert len(hex_bytes) == len(tflite_bytes)
 
@@ -240,6 +250,55 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
         )
         assert res.returncode == 0, f"g++ compilation failed: {res.stderr}"
         assert obj_path.is_file() and obj_path.stat().st_size > 0
+
+        probe_cpp = mgr.experiment_dir / "firmware_probe.cpp"
+        probe_cpp.write_text(
+            '#include <cassert>\n'
+            '#include "model_data.h"\n'
+            '#include "sensor_params.h"\n'
+            '#include "test_sample.h"\n'
+            "int main() {\n"
+            "  assert(model_data_len == MODEL_DATA_SIZE_BYTES);\n"
+            "  assert(kHasChannelStandardizer);\n"
+            "  assert(kClassNames[kTestSampleExpectedClass] != nullptr);\n"
+            "  (void)kTestSampleExpectedLogitsFp32[0];\n"
+            "  (void)model_data[0];\n"
+            "  for (int c = 0; c < kNumClasses; ++c) {\n"
+            "    if (kTestSampleExpectedLogitsInt8[c] >\n"
+            "        kTestSampleExpectedLogitsInt8[kTestSampleExpectedClass]) return 3;\n"
+            "  }\n"
+            "  for (int i = 0; i < kWindowLength * kInputChannels; ++i) {\n"
+            "    const int8_t q = QuantizeNormalizedToInt8(\n"
+            "        kTestSampleWindowFloat[i], kTestSampleInputScale, kTestSampleInputZeroPoint);\n"
+            "    const int diff = static_cast<int>(q) - static_cast<int>(kTestSampleInputInt8[i]);\n"
+            "    if (diff < -1 || diff > 1) return 2;\n"
+            "  }\n"
+            "  return (model_data_len == MODEL_DATA_SIZE_BYTES) ? 0 : 1;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        probe_bin = tmp_path / "firmware_probe"
+        link_res = subprocess.run(
+            [
+                gxx,
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                str(mgr.experiment_dir),
+                str(probe_cpp),
+                str(source_path),
+                "-o",
+                str(probe_bin),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert link_res.returncode == 0, f"g++ probe link failed: {link_res.stderr}"
+        run_res = subprocess.run([str(probe_bin)], check=False, capture_output=True, text=True)
+        assert run_res.returncode == 0, f"firmware_probe execution failed: rc={run_res.returncode}"
 
 
 def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
@@ -297,3 +356,114 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
 
     for name, prev_mtime in ckpt_mtimes.items():
         assert mgr.checkpoint_path(name).stat().st_mtime_ns == prev_mtime
+
+
+def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -> None:
+    """Verify sensor_params.h and test_sample.h with ChannelStandardizer and identity fallback."""
+    # Case 1: train-only ChannelStandardizer enabled
+    cfg_norm = _fast_e2e_cfg(tmp_path / "with_std", exp_name="fw_with_std")
+    cfg_norm["dataset"]["normalize"] = True
+    mgr_norm = StageArtifactManager(cfg_norm["experiment"]["name"], artifacts_root=tmp_path / "with_std")
+    bundle_norm = build_dataloaders(cfg_norm)
+    assert bundle_norm.standardizer is not None
+
+    stage0.run(cfg_norm, mgr_norm, data_bundle=bundle_norm)
+    stage1.run(cfg_norm, mgr_norm, data_bundle=bundle_norm)
+    stage2.run(cfg_norm, mgr_norm, data_bundle=bundle_norm)
+    stage3.run(cfg_norm, mgr_norm, data_bundle=bundle_norm)
+    exp_norm = stage4.run(cfg_norm, mgr_norm, data_bundle=bundle_norm)
+
+    sp_norm = exp_norm["sensor_params"]
+    ts_norm = exp_norm["test_sample"]
+    std_dict = bundle_norm.standardizer.to_dict()
+    assert sp_norm["has_channel_standardizer"] is True
+    assert np.allclose(sp_norm["mean"], std_dict["mean"], atol=1e-5)
+    assert np.allclose(sp_norm["std"], std_dict["std"], atol=1e-5)
+    assert (mgr_norm.experiment_dir / "sensor_params.h").is_file()
+    assert (mgr_norm.experiment_dir / "test_sample.h").is_file()
+
+    if importlib.util.find_spec("ai_edge_litert") is not None:
+        from ai_edge_litert.interpreter import Interpreter  # type: ignore[import-not-found]
+
+        assert ts_norm["parity_backend"] == "ai_edge_litert"
+        interp = Interpreter(model_path=exp_norm["tflite"]["tflite_path"])
+        interp.allocate_tensors()
+        in_det = interp.get_input_details()[0]
+        out_det = interp.get_output_details()[0]
+        sample_txt = (mgr_norm.experiment_dir / "test_sample.h").read_text(encoding="utf-8")
+        arr_match = re.search(
+            r"kTestSampleInputInt8\[kWindowLength \* kInputChannels\]\s*=\s*\{(.*?)\};",
+            sample_txt,
+            re.DOTALL,
+        )
+        assert arr_match is not None
+        vals = np.asarray([int(x.strip()) for x in arr_match.group(1).split(",")], dtype=np.int8)
+        interp.set_tensor(in_det["index"], vals.reshape(1, 1, 128, 6))
+        interp.invoke()
+        out_logits = interp.get_tensor(out_det["index"]).astype(np.int8).reshape(-1).tolist()
+        assert out_logits == ts_norm["expected_logits_int8"]
+        assert int(np.argmax(out_logits)) == ts_norm["expected_class"]
+
+    # Case 2: normalize=False + stripped extra fallback -> identity mean=0.0f, std=1.0f
+    cfg_raw = _fast_e2e_cfg(tmp_path / "no_std", exp_name="fw_no_std")
+    cfg_raw["dataset"]["normalize"] = False
+    mgr_raw = StageArtifactManager(cfg_raw["experiment"]["name"], artifacts_root=tmp_path / "no_std")
+    bundle_raw = build_dataloaders(cfg_raw)
+    assert bundle_raw.standardizer is None
+
+    stage0.run(cfg_raw, mgr_raw, data_bundle=bundle_raw)
+    stage1.run(cfg_raw, mgr_raw, data_bundle=bundle_raw)
+    stage2.run(cfg_raw, mgr_raw, data_bundle=bundle_raw)
+    stage3.run(cfg_raw, mgr_raw, data_bundle=bundle_raw)
+    exp_raw = stage4.run(cfg_raw, mgr_raw, data_bundle=bundle_raw)
+
+    sp_raw = exp_raw["sensor_params"]
+    assert sp_raw["has_channel_standardizer"] is False
+    assert sp_raw["mean"] == [0.0] * 6
+    assert sp_raw["std"] == [1.0] * 6
+    sensor_raw_txt = (mgr_raw.experiment_dir / "sensor_params.h").read_text(encoding="utf-8")
+    assert "kHasChannelStandardizer = false;" in sensor_raw_txt
+    assert "0.0f" in sensor_raw_txt
+    assert "1.0f" in sensor_raw_txt
+
+    # Explicit fallback test: remove 'standardizer' from quantized_qat.pth and remove base_fp32.pth
+    isolated_root = tmp_path / "isolated_no_std"
+    iso_mgr = StageArtifactManager("iso_fallback", artifacts_root=isolated_root)
+    q_ckpt = mgr_raw.load_checkpoint("quantized_qat.pth", map_location="cpu")
+    q_ckpt["extra"].pop("standardizer", None)
+    torch.save(q_ckpt, iso_mgr.checkpoint_path("quantized_qat.pth"))
+    exp_iso = stage4.run(cfg_raw, iso_mgr, data_bundle=bundle_raw)
+    assert exp_iso["sensor_params"]["has_channel_standardizer"] is False
+    assert exp_iso["sensor_params"]["mean"] == [0.0] * 6
+    assert exp_iso["sensor_params"]["std"] == [1.0] * 6
+
+    gxx = shutil.which("g++")
+    if gxx is not None:
+        probe_no_std = iso_mgr.experiment_dir / "probe_no_std.cpp"
+        probe_no_std.write_text(
+            '#include "model_data.h"\n'
+            '#include "sensor_params.h"\n'
+            '#include "test_sample.h"\n'
+            "float check_identity(float v, int ch) { return NormalizeSensorChannel(v, ch); }\n"
+            "int8_t check_q(float v) { return QuantizeNormalizedToInt8(v, kTestSampleInputScale, kTestSampleInputZeroPoint); }\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                gxx,
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                "-I",
+                str(iso_mgr.experiment_dir),
+                str(probe_no_std),
+                "-o",
+                str(tmp_path / "probe_no_std.o"),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"g++ identity fallback check failed: {res.stderr}"
