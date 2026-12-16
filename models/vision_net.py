@@ -186,7 +186,7 @@ def build_vision_net(cfg: dict[str, Any]) -> EdgeVisionNet:
 
 
 if __name__ == "__main__":
-    from models.imu_net import profile_model
+    from models.profiler import profile_model
 
     net = EdgeVisionNet()
     prof = profile_model(net, input_shape=(1, 3, 32, 32))

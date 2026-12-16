@@ -9,10 +9,12 @@ import torch.nn as nn
 from models.imu_net import (
     ConvBNActBlock,
     IMUNet,
-    LayerProfile,
-    ModelProfile,
     build_imu_net,
     compute_conv1d_output_length,
+)
+from models.profiler import (
+    LayerProfile,
+    ModelProfile,
     compute_macs,
     count_parameters,
     estimate_peak_sram_bytes,
