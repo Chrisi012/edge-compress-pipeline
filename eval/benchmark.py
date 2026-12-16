@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import logging
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +31,147 @@ from data import build_dataloaders
 from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager
 from utils.reproducibility import set_deterministic_seed
-from utils.training import evaluate_classifier, load_model_from_checkpoint
+from utils.training import load_model_from_checkpoint
 
 _stage3 = importlib.import_module("stages.3_quantize_qat")
 load_quantized_model_from_checkpoint = _stage3.load_quantized_model_from_checkpoint
 _FLOAT32_DTYPE: np.dtype[Any] = np.dtype(np.float32)
 
 logger = logging.getLogger("edge_compress.benchmark")
+
+
+def compute_classification_metrics(
+    y_true: np.ndarray | Sequence[int],
+    y_pred: np.ndarray | Sequence[int],
+    num_classes: int,
+    class_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Compute accuracy, Macro-F1, per-class Precision/Recall/F1, and confusion matrix.
+
+    Given ``K = num_classes`` and integer label arrays of shape ``(N,)``, builds
+    confusion matrix ``CM`` of shape ``(K, K)`` where ``CM[r, c]`` counts samples
+    with true class ``r`` predicted as class ``c``:
+        - ``TP_c = CM[c, c]``
+        - ``FP_c = sum_i CM[i, c] - TP_c``
+        - ``FN_c = sum_j CM[c, j] - TP_c``
+        - ``Support_c = sum_j CM[c, j]``
+        - ``Precision_c = TP_c / (TP_c + FP_c)`` (``0.0`` if ``TP_c + FP_c == 0``)
+        - ``Recall_c = TP_c / (TP_c + FN_c)`` (``0.0`` if ``TP_c + FN_c == 0``)
+        - ``F1_c = 2 * Precision_c * Recall_c / (Precision_c + Recall_c)`` (``0.0`` if ``0``)
+        - ``Macro_F1 = (1 / K) * sum_{c=0}^{K-1} F1_c``
+        - ``Accuracy = (sum_c TP_c) / N``
+    """
+    k = int(num_classes)
+    if k < 2:
+        raise ValueError(f"num_classes must be >= 2, got {num_classes}")
+
+    y_true_raw = np.asarray(y_true)
+    y_pred_raw = np.asarray(y_pred)
+    if y_true_raw.ndim != 1 or y_pred_raw.ndim != 1:
+        raise ValueError(
+            f"y_true and y_pred must be 1D arrays, got {y_true_raw.shape} and {y_pred_raw.shape}"
+        )
+    if y_true_raw.size == 0 or y_true_raw.shape != y_pred_raw.shape:
+        raise ValueError(
+            f"y_true and y_pred must be non-empty arrays of equal length, "
+            f"got {y_true_raw.shape} and {y_pred_raw.shape}"
+        )
+    if np.issubdtype(y_true_raw.dtype, np.floating) and not np.all(
+        np.isfinite(y_true_raw) & (y_true_raw == np.floor(y_true_raw))
+    ):
+        raise ValueError("y_true must contain finite integer class indices")
+    if np.issubdtype(y_pred_raw.dtype, np.floating) and not np.all(
+        np.isfinite(y_pred_raw) & (y_pred_raw == np.floor(y_pred_raw))
+    ):
+        raise ValueError("y_pred must contain finite integer class indices")
+
+    y_true_arr = y_true_raw.astype(np.int64, copy=False)
+    y_pred_arr = y_pred_raw.astype(np.int64, copy=False)
+    if int(y_true_arr.min()) < 0 or int(y_true_arr.max()) >= k:
+        raise ValueError(f"y_true class indices must lie in [0, {k - 1}]")
+    if int(y_pred_arr.min()) < 0 or int(y_pred_arr.max()) >= k:
+        raise ValueError(f"y_pred class indices must lie in [0, {k - 1}]")
+
+    if class_names is not None:
+        resolved_names = tuple(str(name) for name in class_names)
+        if len(resolved_names) != k:
+            raise ValueError(
+                f"Expected {k} class_names to match num_classes, got {len(resolved_names)}"
+            )
+    else:
+        resolved_names = tuple(f"class_{idx}" for idx in range(k))
+
+    cm = np.zeros((k, k), dtype=np.int64)
+    np.add.at(cm, (y_true_arr, y_pred_arr), 1)
+
+    tp = np.diag(cm).astype(np.float64)
+    col_sum = cm.sum(axis=0).astype(np.float64)
+    row_sum = cm.sum(axis=1).astype(np.float64)
+    support = cm.sum(axis=1)
+
+    precision = np.divide(tp, col_sum, out=np.zeros(k, dtype=np.float64), where=col_sum > 0.0)
+    recall = np.divide(tp, row_sum, out=np.zeros(k, dtype=np.float64), where=row_sum > 0.0)
+    f1_denom = precision + recall
+    f1 = np.divide(
+        2.0 * precision * recall,
+        f1_denom,
+        out=np.zeros(k, dtype=np.float64),
+        where=f1_denom > 0.0,
+    )
+
+    return {
+        "accuracy": float(tp.sum() / float(y_true_arr.size)),
+        "macro_f1": float(np.mean(f1)),
+        "class_names": list(resolved_names),
+        "per_class": {
+            name: {
+                "precision": float(precision[idx]),
+                "recall": float(recall[idx]),
+                "f1": float(f1[idx]),
+                "support": int(support[idx]),
+            }
+            for idx, name in enumerate(resolved_names)
+        },
+        "confusion_matrix": cm.tolist(),
+        "total_samples": int(y_true_arr.size),
+    }
+
+
+def evaluate_pytorch_classifier_diagnostics(
+    model: nn.Module,
+    data_loader: Any,
+    num_classes: int,
+    class_names: Sequence[str] | None = None,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Evaluate a PyTorch classifier and return accuracy, Macro-F1, and confusion matrix."""
+    target_device = torch.device(device) if isinstance(device, str) else device
+    was_training = model.training
+    targets_list: list[np.ndarray] = []
+    preds_list: list[np.ndarray] = []
+
+    try:
+        if target_device.type != "cpu":
+            model.to(target_device)
+        model.eval()
+        with torch.no_grad():
+            for x_batch, y_batch in data_loader:
+                logits = model(x_batch.to(target_device))
+                preds = logits.argmax(dim=1)
+                targets_list.append(y_batch.detach().cpu().numpy().astype(np.int64))
+                preds_list.append(preds.detach().cpu().numpy().astype(np.int64))
+    finally:
+        model.train(was_training)
+
+    if not targets_list:
+        raise ValueError("Cannot evaluate classifier on an empty DataLoader")
+
+    return compute_classification_metrics(
+        y_true=np.concatenate(targets_list),
+        y_pred=np.concatenate(preds_list),
+        num_classes=num_classes,
+        class_names=class_names,
+    )
 
 
 def measure_cpu_latency_ms(
@@ -77,26 +212,38 @@ def evaluate_onnx_classifier(
     onnx_path: Path,
     data_loader: Any,
     input_dtype: np.dtype[Any] = _FLOAT32_DTYPE,
-) -> dict[str, float]:
+    num_classes: int | None = None,
+    class_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Evaluate a static batch-1 ONNX classifier sample-by-sample with ORT."""
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
-    correct = 0
-    total = 0
+    y_true_list: list[int] = []
+    y_pred_list: list[int] = []
+    inferred_classes: int | None = int(num_classes) if num_classes is not None else None
 
     for inputs, targets in data_loader:
         x_np = inputs.detach().cpu().numpy().astype(input_dtype, copy=False)
         y_np = targets.detach().cpu().numpy()
         for i in range(x_np.shape[0]):
             logits = session.run(None, {input_name: x_np[i : i + 1]})[0]
+            if inferred_classes is None:
+                inferred_classes = int(logits.shape[1])
             pred = int(np.argmax(logits, axis=1)[0])
-            correct += int(pred == int(y_np[i]))
-            total += 1
+            y_true_list.append(int(y_np[i]))
+            y_pred_list.append(pred)
 
-    return {
-        "accuracy": float(correct) / float(max(total, 1)),
-        "total_samples": float(total),
-    }
+    if not y_true_list or inferred_classes is None:
+        raise ValueError("Cannot evaluate ONNX classifier on an empty DataLoader")
+
+    diag = compute_classification_metrics(
+        y_true=np.asarray(y_true_list, dtype=np.int64),
+        y_pred=np.asarray(y_pred_list, dtype=np.int64),
+        num_classes=inferred_classes,
+        class_names=class_names,
+    )
+    diag["total_samples"] = float(diag["total_samples"])
+    return diag
 
 
 def measure_onnx_latency_ms(
@@ -132,6 +279,67 @@ def measure_onnx_latency_ms(
     }
 
 
+def _round_per_class(per_class: dict[str, dict[str, Any]]) -> dict[str, dict[str, float | int]]:
+    """Round per-class metrics deterministically for structured JSON reporting."""
+    return {
+        name: {
+            "precision": round(float(vals["precision"]), 6),
+            "recall": round(float(vals["recall"]), 6),
+            "f1": round(float(vals["f1"]), 6),
+            "support": int(vals["support"]),
+        }
+        for name, vals in per_class.items()
+    }
+
+
+def format_classification_diagnostics_markdown(
+    records: Sequence[dict[str, Any]],
+    class_names: Sequence[str],
+) -> str:
+    """Format per-class Precision/Recall/F1 and confusion matrices as Markdown."""
+    lines: list[str] = ["## Classification Diagnostics"]
+    default_names = [str(name) for name in class_names]
+
+    for rec in records:
+        per_class = rec.get("per_class")
+        cm = rec.get("confusion_matrix")
+        if not per_class or not cm:
+            continue
+
+        stage_label = rec["stage"]
+        acc_pct = float(rec.get("test_accuracy_pct", 0.0))
+        macro_f1_pct = float(rec.get("macro_f1_pct", 0.0))
+        lines.append("")
+        lines.append(f"### {stage_label} — Acc: {acc_pct:.2f}% | Macro-F1: {macro_f1_pct:.2f}%")
+        lines.append("")
+
+        stage_classes = list(per_class.keys()) if per_class else default_names
+        pc_headers = ["Class", "Precision", "Recall", "F1", "Support"]
+        pc_rows = [
+            [
+                cls_name,
+                f"{float(per_class[cls_name]['precision']):.4f}",
+                f"{float(per_class[cls_name]['recall']):.4f}",
+                f"{float(per_class[cls_name]['f1']):.4f}",
+                int(per_class[cls_name]["support"]),
+            ]
+            for cls_name in stage_classes
+        ]
+        lines.append(tabulate(pc_rows, headers=pc_headers, tablefmt="github"))
+        lines.append("")
+
+        cm_headers = ["True \\ Pred", *stage_classes]
+        cm_rows = [
+            [cls_name, *(int(val) for val in row)]
+            for cls_name, row in zip(stage_classes, cm)
+        ]
+        lines.append("**Confusion Matrix**")
+        lines.append("")
+        lines.append(tabulate(cm_rows, headers=cm_headers, tablefmt="github"))
+
+    return "\n".join(lines)
+
+
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
@@ -149,6 +357,15 @@ def run(
 
     target_name = str(cfg.get("target", {}).get("name", "esp32"))
     bundle = data_bundle or build_dataloaders(cfg)
+    num_classes = int(cfg["dataset"]["num_classes"])
+    raw_names = tuple(
+        getattr(bundle, "class_names", ()) or cfg["dataset"].get("class_names", ()) or ()
+    )
+    if len(raw_names) == num_classes:
+        class_names = tuple(str(name) for name in raw_names)
+    else:
+        class_names = tuple(f"class_{idx}" for idx in range(num_classes))
+
     warmup_runs = int(bench_cfg.get("warmup_runs", 20))
     timed_runs = int(bench_cfg.get("timed_runs", 200))
     bench_bsz = int(bench_cfg.get("batch_size", 1))
@@ -201,7 +418,13 @@ def run(
             disk_flash_kb = ckpt_path.stat().st_size / 1024.0
             size_source = ckpt_name
 
-        test_eval = evaluate_classifier(eval_model, bundle.test_loader, device="cpu")
+        test_diag = evaluate_pytorch_classifier_diagnostics(
+            eval_model,
+            bundle.test_loader,
+            num_classes=num_classes,
+            class_names=class_names,
+            device="cpu",
+        )
         latency = measure_cpu_latency_ms(
             eval_model,
             input_shape=lat_shape,
@@ -223,7 +446,12 @@ def run(
                 "weight_flash_kb": round(weight_flash_kb, 2),
                 "macs": profile.total_macs,
                 "peak_sram_kb": round(peak_sram_kb, 2),
-                "test_accuracy_pct": round(100.0 * float(test_eval["accuracy"]), 2),
+                "accuracy": round(float(test_diag["accuracy"]), 6),
+                "test_accuracy_pct": round(100.0 * float(test_diag["accuracy"]), 2),
+                "macro_f1": round(float(test_diag["macro_f1"]), 6),
+                "macro_f1_pct": round(100.0 * float(test_diag["macro_f1"]), 2),
+                "per_class": _round_per_class(test_diag["per_class"]),
+                "confusion_matrix": test_diag["confusion_matrix"],
                 "cpu_latency_ms": round(latency["mean_ms"], 3),
                 "cpu_latency_p95_ms": round(latency["p95_ms"], 3),
             }
@@ -231,16 +459,40 @@ def run(
 
     if target_name == "gpu_sbc" and last_arch_config is not None and last_profile is not None:
         onnx_specs = (
-            ("ONNX FP32 (ORT)", "export_onnx_fp32", "model_fp32.onnx", np.dtype(np.float32), last_profile.peak_sram_kb_fp32),
-            ("ONNX FP16 (ORT)", "export_onnx_fp16", "model_fp16.onnx", np.dtype(np.float16), last_profile.peak_sram_kb_fp32 / 2.0),
-            ("ONNX INT8 QDQ (ORT)", "export_onnx_int8_qdq", "model_int8_qdq.onnx", np.dtype(np.float32), last_profile.peak_sram_kb_int8),
+            (
+                "ONNX FP32 (ORT)",
+                "export_onnx_fp32",
+                "model_fp32.onnx",
+                np.dtype(np.float32),
+                last_profile.peak_sram_kb_fp32,
+            ),
+            (
+                "ONNX FP16 (ORT)",
+                "export_onnx_fp16",
+                "model_fp16.onnx",
+                np.dtype(np.float16),
+                last_profile.peak_sram_kb_fp32 / 2.0,
+            ),
+            (
+                "ONNX INT8 QDQ (ORT)",
+                "export_onnx_int8_qdq",
+                "model_int8_qdq.onnx",
+                np.dtype(np.float32),
+                last_profile.peak_sram_kb_int8,
+            ),
         )
         for label, stage_key, filename, np_dtype, peak_kb in onnx_specs:
             onnx_path = artifact_mgr.experiment_dir / filename
             if not onnx_path.is_file():
                 continue
             disk_kb = onnx_path.stat().st_size / 1024.0
-            onnx_eval = evaluate_onnx_classifier(onnx_path, bundle.test_loader, input_dtype=np_dtype)
+            onnx_eval = evaluate_onnx_classifier(
+                onnx_path,
+                bundle.test_loader,
+                input_dtype=np_dtype,
+                num_classes=num_classes,
+                class_names=class_names,
+            )
             onnx_lat = measure_onnx_latency_ms(
                 onnx_path,
                 input_shape=bundle.input_shape,
@@ -262,7 +514,12 @@ def run(
                     "weight_flash_kb": round(disk_kb, 2),
                     "macs": last_profile.total_macs,
                     "peak_sram_kb": round(peak_kb, 2),
+                    "accuracy": round(float(onnx_eval["accuracy"]), 6),
                     "test_accuracy_pct": round(100.0 * float(onnx_eval["accuracy"]), 2),
+                    "macro_f1": round(float(onnx_eval["macro_f1"]), 6),
+                    "macro_f1_pct": round(100.0 * float(onnx_eval["macro_f1"]), 2),
+                    "per_class": _round_per_class(onnx_eval["per_class"]),
+                    "confusion_matrix": onnx_eval["confusion_matrix"],
                     "cpu_latency_ms": round(onnx_lat["mean_ms"], 3),
                     "cpu_latency_p95_ms": round(onnx_lat["p95_ms"], 3),
                 }
@@ -282,6 +539,7 @@ def run(
             "MACs",
             "Peak Mem (KB)",
             "Test Acc (%)",
+            "Macro-F1 (%)",
             "Latency (ms)",
         ]
         rows = [
@@ -293,6 +551,7 @@ def run(
                 f"{r['macs']:,}",
                 f"{r['peak_sram_kb']:.2f}",
                 f"{r['test_accuracy_pct']:.2f}",
+                f"{r['macro_f1_pct']:.2f}",
                 f"{r['cpu_latency_ms']:.3f} ({r['runtime']})",
             ]
             for r in records
@@ -306,6 +565,7 @@ def run(
             "MACs",
             "Peak SRAM (KB)",
             "Test Acc (%)",
+            "Macro-F1 (%)",
             "CPU Latency (ms)",
         ]
         rows = [
@@ -317,11 +577,13 @@ def run(
                 f"{r['macs']:,}",
                 f"{r['peak_sram_kb']:.2f}",
                 f"{r['test_accuracy_pct']:.2f}",
+                f"{r['macro_f1_pct']:.2f}",
                 f"{r['cpu_latency_ms']:.3f}",
             ]
             for r in records
         ]
     markdown_table = tabulate(rows, headers=headers, tablefmt="github")
+    diagnostics_md = format_classification_diagnostics_markdown(records, class_names)
 
     report_json_name = str(bench_cfg.get("report_json", "benchmark_report.json"))
     report_md_name = str(bench_cfg.get("report_markdown", "benchmark_table.md"))
@@ -329,6 +591,7 @@ def run(
     report: dict[str, Any] = {
         "experiment": exp_cfg["name"],
         "target": cfg["target"],
+        "class_names": list(class_names),
         "stages": records,
         "markdown_table": markdown_table,
     }
@@ -337,7 +600,8 @@ def run(
     md_path = artifact_mgr.experiment_dir / report_md_name
     md_content = (
         f"# Compression Benchmark — `{exp_cfg['name']}` ({cfg['target']['name']})\n\n"
-        f"{markdown_table}\n"
+        f"{markdown_table}\n\n"
+        f"{diagnostics_md}\n"
     )
     md_path.write_text(md_content, encoding="utf-8")
 
