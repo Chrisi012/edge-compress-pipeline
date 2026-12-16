@@ -18,6 +18,9 @@ REQUIRED_TOP_SECTIONS: tuple[str, ...] = (
     "benchmark",
 )
 VALID_PTQ_OBSERVERS: frozenset[str] = frozenset({"minmax", "histogram", "percentile"})
+VALID_DATASET_TYPES: frozenset[str] = frozenset(
+    {"synthetic_imu", "imu", "real_imu", "uci_har", "synthetic_vision"}
+)
 REQUIRED_SPLITS: tuple[str, ...] = ("train", "val", "calibration", "test")
 
 
@@ -87,27 +90,52 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     for key in ("num_channels", "num_classes"):
         val = dataset.get(key)
-        if not isinstance(val, int) or val <= 0:
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
             raise ValueError(f"dataset.{key} must be a positive integer")
     if dataset["num_classes"] < 2:
         raise ValueError("dataset.num_classes must be at least 2")
 
     ds_type = str(dataset.get("type", "synthetic_imu")).lower()
+    if ds_type not in VALID_DATASET_TYPES:
+        raise ValueError(
+            f"dataset.type must be one of {sorted(VALID_DATASET_TYPES)}, got '{ds_type}'"
+        )
     if ds_type == "synthetic_vision":
         img_sz = dataset.get("image_size")
-        if not isinstance(img_sz, int) or img_sz <= 0:
+        if isinstance(img_sz, bool) or not isinstance(img_sz, int) or img_sz <= 0:
             raise ValueError("dataset.image_size must be a positive integer")
     else:
         win_len = dataset.get("window_length")
-        if not isinstance(win_len, int) or win_len <= 0:
+        if isinstance(win_len, bool) or not isinstance(win_len, int) or win_len <= 0:
             raise ValueError("dataset.window_length must be a positive integer")
+
+    if "sample_rate_hz" in dataset and dataset["sample_rate_hz"] is not None:
+        sample_rate = dataset["sample_rate_hz"]
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, (int, float))
+            or float(sample_rate) <= 0.0
+        ):
+            raise ValueError("dataset.sample_rate_hz must be a positive number")
+
+    if "class_names" in dataset and dataset["class_names"] is not None:
+        class_names = dataset["class_names"]
+        if (
+            not isinstance(class_names, list)
+            or len(class_names) != dataset["num_classes"]
+            or any(not isinstance(name, str) or not name.strip() for name in class_names)
+        ):
+            raise ValueError(
+                f"dataset.class_names must be a list of {dataset['num_classes']} "
+                "non-empty strings matching dataset.num_classes"
+            )
 
     splits = dataset.get("splits")
     if not isinstance(splits, dict):
         raise ValueError("dataset.splits must be a mapping")
     for split_name in REQUIRED_SPLITS:
         count = splits.get(split_name)
-        if not isinstance(count, int) or count <= 0:
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
             raise ValueError(f"dataset.splits.{split_name} must be a positive integer")
 
     model = cfg["model"]

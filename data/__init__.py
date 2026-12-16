@@ -26,11 +26,15 @@ from data.vision_dataset import (
     build_vision_dataloaders,
 )
 
+IMU_DATASET_TYPES: frozenset[str] = frozenset(
+    {"synthetic_imu", "imu", "real_imu", "uci_har"}
+)
+
 
 def build_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle | VisionDataBundle:
     """Unified factory dispatching between 1D IMU and 2D Vision DataLoaders."""
     ds_type = str(cfg["dataset"].get("type", "synthetic_imu")).lower()
-    if ds_type == "synthetic_imu":
+    if ds_type in IMU_DATASET_TYPES:
         return build_imu_dataloaders(cfg)
     if ds_type == "synthetic_vision":
         return build_vision_dataloaders(cfg)
@@ -42,6 +46,7 @@ __all__ = [
     "DEFAULT_CLASS_NAMES",
     "DEFAULT_VISION_CLASS_NAMES",
     "IMAGE_CHANNEL_NAMES",
+    "IMU_DATASET_TYPES",
     "ChannelStandardizer",
     "IMUDataBundle",
     "IMUWindowDataset",

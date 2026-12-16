@@ -1,0 +1,125 @@
+# Active Edge AI Benchmark Profile: UCI-HAR 6-Axis Smartphone IMU Classification on ESP32
+# Inherits IMUNet 1D-CNN & TFLM/ESP-DL budgets for 6 real human activity classes @ 50 Hz
+# Download helper: python scripts/download_uci_har.py
+
+experiment:
+  name: imu_esp32_uci_har_v1
+  seed: 42
+  deterministic: true
+  device: cpu
+  artifacts_dir: artifacts
+
+target:
+  name: esp32
+  runtime: tflm
+  sram_budget_kb: 256.0      # Total usable MCU SRAM budget
+  arena_budget_kb: 64.0      # TFLM tensor arena cap for activations + scratch
+  flash_budget_kb: 256.0     # Flash budget for model weights + flatbuffer
+  dtype_bytes_fp32: 4
+  dtype_bytes_int8: 1
+
+data:
+  source: "file"
+  dataset_path: "data/raw/UCI HAR Dataset"
+
+dataset:
+  type: uci_har
+  num_channels: 6            # [body_acc_x, body_acc_y, body_acc_z, body_gyro_x, body_gyro_y, body_gyro_z]
+  window_length: 128         # T = 128 samples (2.56 s at 50 Hz)
+  sample_rate_hz: 50.0
+  num_classes: 6
+  class_names:
+    - walking
+    - walking_upstairs
+    - walking_downstairs
+    - sitting
+    - standing
+    - laying
+  splits:
+    train: 6500              # Subject-exclusive split targets across 30 UCI-HAR subjects (10,299 windows)
+    val: 1100
+    calibration: 700         # Dedicated split for PTQ observer calibration
+    test: 2000
+  normalize: true            # Fit per-channel z-score stats on train split only
+  dataloader:
+    batch_size: 64
+    num_workers: 0
+
+model:
+  architecture: imu_1d_cnn
+  in_channels: 6
+  num_classes: 6
+  window_length: 128
+  conv_channels: [32, 64, 96]
+  kernel_sizes: [7, 5, 3]
+  strides: [2, 2, 2]
+  dropout: 0.15
+  use_relu6: true            # ReLU6 bounds activations in [0, 6] for tighter INT8 ranges
+
+stages:
+  train_base:
+    enabled: true
+    epochs: 30
+    lr: 0.0015
+    weight_decay: 0.0001
+    checkpoint_name: base_fp32.pth
+    metrics_name: base_metrics.json
+
+  prune:
+    enabled: true
+    method: structured_l1
+    target_ratio: 0.50       # Channel pruning fraction (testable up to 0.80)
+    iterative_steps: 2
+    round_to: 4              # Align channel counts to multiples of 4 for SIMD/ESP-DL
+    protect_input_channels: true
+    protect_output_logits: true
+    checkpoint_name: pruned_model.pth
+    metrics_name: prune_metrics.json
+
+  retrain:
+    enabled: true
+    epochs: 20
+    lr: 0.0008
+    weight_decay: 0.0001
+    distillation:
+      enabled: true
+      alpha: 0.5
+      temperature: 4.0
+    checkpoint_name: retrained_model.pth
+    metrics_name: retrain_metrics.json
+
+  quantize_qat:
+    enabled: true
+    backend: qnnpack
+    fold_bn: true
+    ptq:
+      observer: histogram    # Options: minmax | histogram | percentile
+      calibration_batches: 4
+    qat:
+      enabled: true
+      epochs: 12
+      lr: 0.0002
+      freeze_bn_after_epoch: 6
+      freeze_observer_after_epoch: 8
+    checkpoint_name: quantized_qat.pth
+    metrics_name: quant_metrics.json
+
+  export_edge:
+    enabled: true
+    export_onnx: true
+    onnx_opset: 17
+    export_tflite_int8: true
+    generate_c_array: true
+    c_array_name: model_data
+    c_header_name: model_data.h
+    c_source_name: model_data.cc
+    checkpoint_name: quantized_qat.pth
+    metrics_name: export_metrics.json
+
+benchmark:
+  enabled: true
+  warmup_runs: 20
+  timed_runs: 200
+  batch_size: 1
+  report_json: benchmark_report.json
+  report_markdown: benchmark_table.md
