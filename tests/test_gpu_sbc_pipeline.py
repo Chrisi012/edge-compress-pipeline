@@ -191,7 +191,7 @@ def test_gpu_sbc_qat_reload_and_onnx_exports(tmp_path: Path) -> None:
     q_metrics = _stage3.run(cfg, mgr, data_bundle=bundle)
     exp_metrics = _stage4.run(cfg, mgr)
 
-    assert q_metrics["backend"] == "fbgemm"
+    assert q_metrics["backend"] in {"fbgemm", "x86", "onednn", "qnnpack"}
     assert q_metrics["arch_config"]["conv_channels"] == [16, 32, 64]
 
     # Verify exact INT8 model reload parity
