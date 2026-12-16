@@ -1,6 +1,6 @@
 # edge-compress-pipeline
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Chrisi012/edge-compress-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/Chrisi012/edge-compress-pipeline/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A modular, reproducible PyTorch repository implementing an end-to-end Edge AI model compression and deployment workflow across both resource-constrained microcontrollers (ESP32 / TFLM / ESP-DL) and Edge GPU / SBC targets (TensorRT / ONNX Runtime FP16 & INT8 QDQ).
 
