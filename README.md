@@ -8,7 +8,33 @@ A modular, reproducible PyTorch repository implementing an end-to-end Edge AI mo
 
 ![Workflow Overview](docs/assets/workflow_overview.jpeg)
 
-Each pipeline stage (`train_base`, `prune`, `retrain`, `quantize_qat`, `export_edge`) supports an `enabled: true/false` flag. When a stage is disabled or resumed, the orchestrator resolves and loads the latest upstream checkpoint from `artifacts/<experiment_name>/` so earlier stages are never needlessly recomputed.
+Set `enabled: false` to reuse a stage checkpoint. Keep the original data available for resume, export and evaluation. Use `--dry-run` to inspect the plan without loading data.
+
+## v0.8.0 deployment and reproducibility
+
+**Migrating from earlier releases**
+
+Start a fresh run with all stages enabled. Older checkpoints lack the provenance required for reuse even though the geometry schema remains `1.0`. Pass `--experiment-name imu_uci_v080` or another new name to preserve earlier results. The pipeline checks ordered split fingerprints, preprocessing, class order, seeds, stage configuration and available upstream checkpoints. The benchmark checks exported file digests against the source checkpoint.
+
+- **ESP32.** The INT8 graph applies explicit zero padding before VALID convolutions to preserve PyTorch sample alignment. `benchmark_report.json` includes `litert_verification` with accuracy, macro-F1, paired logit errors and prediction changes when LiteRT is installed. Other hosts record why verification was skipped. The four main rows use PyTorch.
+- **Vision.** `model_int8_qdq.onnx` follows eager activation boundaries through clipping and pooling. The QDQ row in `benchmark_report.json` compares eager, the export wrapper and ONNX Runtime on the same images. With `export_tensorrt_qdq: true`, Stage 4 also checks a signed symmetric `model_int8_trt_qdq.onnx` candidate in ORT. Validate engine construction and accuracy on the intended TensorRT target before deployment.
+- **Quantization.** FBGEMM and x86 use the reduced weight range `[-64, 63]` (seven effective bits in INT8 storage) to avoid saturation in pairwise products. Other backends use `[-127, 127]`. Backend choice can change accuracy.
+- **Experiments.** Both real profiles use `calibration_batches: 0` for the entire dedicated split. Inspect `calibration_coverage` in `quant_metrics.json`. Ablations keep `dataset.split_seed` fixed across seeds and replay the training order for paired variants. `experiment.order_seed` controls that order independently. The report includes per-seed KD minus CE differences.
+
+### Host verification with seed 42
+
+These are single runs on Linux CPU with PyTorch 2.16.0. Agreement compares top-1 predictions against the same run's eager INT8 model. The older tables below use different checkpoints and settings.
+
+| Test split | Runtime | Accuracy | Macro-F1 | Agreement |
+| --- | --- | ---: | ---: | ---: |
+| UCI-HAR (2,047 windows) | QNNPACK | 89.06% | 89.81% | Reference |
+| UCI-HAR (2,047 windows) | LiteRT 2.4.1 | 88.96% | 89.72% | 99.80% |
+| EuroSAT (4,050 images) | FBGEMM | 94.02% | 93.80% | Reference |
+| EuroSAT (4,050 images) | ORT 1.32.0 affine QDQ | 93.93% | 93.70% | 99.90% |
+
+UCI-HAR calibration used all 719 windows. LiteRT and eager disagreed on four test windows. The FlatBuffer occupies 14,184 bytes. Explicit padding raises the largest adjacent INT8 tensor pair from 2,048 structural bytes to 2,112 bytes in the exported graph. Measure the actual tensor arena on the board.
+
+EuroSAT calibration used all 1,350 images. Affine QDQ differed from eager on four images, all classified correctly by eager. The largest logit difference was two output steps. The separate symmetric graph scored 93.83% accuracy and 99.36% agreement in ORT (26 disagreements). TensorRT execution remains unverified. The QDQ graphs store floating-point weights and quantization operations, so their file sizes exceed the FP16 graph size.
 
 ## Directory Layout
 
@@ -60,6 +86,8 @@ edge-compress-pipeline/
 │   ├── test_imu_dataset.py
 │   ├── test_imu_net.py
 │   ├── test_pareto_sweep.py
+│   ├── test_provenance.py
+│   ├── test_sensor_preprocessing.py
 │   ├── test_stage0_base.py
 │   ├── test_stage1_2_prune_retrain.py
 │   ├── test_stage3_4_benchmark.py
@@ -68,6 +96,18 @@ edge-compress-pipeline/
 ├── pyproject.toml
 └── requirements.txt
 ```
+
+## Hardware Target Profiles
+
+| Profile | Target Hardware | Model / Runtime | Status |
+| :--- | :--- | :--- | :--- |
+| `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (Synthetic IMU) | Active |
+| `configs/imu_esp32_uci_har.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (UCI-HAR Subject-Wise) | Active |
+| `configs/gpu_sbc.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`, Synthetic RGB) | Active |
+| `configs/gpu_sbc_eurosat.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`, EuroSAT RGB) | Active |
+
+<details>
+<summary>Historical benchmarks through v0.7.0 (earlier export and calibration settings)</summary>
 
 ## Real-World Benchmark (UCI-HAR, Subject-Wise Split)
 
@@ -130,15 +170,6 @@ Automated **synthetic** 6-axis IMU (`5` classes with injected transient MEMS spi
 - **Resilience past 85% channel pruning**: Knowledge Distillation recovery plus STE INT8 QAT sustains **99.17% test accuracy** down to `[4, 8, 14]` (`791` params, `-97.4%`), cutting compute **33.3×** (`709,088 -> 21,318` MACs) with only `-0.33%` accuracy delta from the FP32 baseline (`99.50%`).
 - **ESP32 MCU headroom**: The 85%-pruned INT8 `.tflite` model occupies **3.21 KB** of Flash (`1.25%` of the 256 KB budget) and **1.00 KB** of peak activation SRAM (`1.56%` of the 64 KB TFLM arena cap).
 
-## Hardware Target Profiles
-
-| Profile | Target Hardware | Model / Runtime | Status |
-| :--- | :--- | :--- | :--- |
-| `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (Synthetic IMU) | Active |
-| `configs/imu_esp32_uci_har.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (UCI-HAR Subject-Wise) | Active |
-| `configs/gpu_sbc.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`, Synthetic RGB) | Active |
-| `configs/gpu_sbc_eurosat.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`, EuroSAT RGB) | Active |
-
 ## Edge GPU / SBC Benchmark (`gpu_sbc_v1`)
 
 End-to-end 2D `(3, 32, 32)` RGB classification (10 synthetic classes with hot-pixel outlier spikes) using `configs/gpu_sbc.yaml` (`target_ratio=0.50`, `round_to=4`, `min_channels=8`, `fbgemm` + `percentile` observer, static `(1, 3, 32, 32)` ONNX exports):
@@ -183,6 +214,8 @@ Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 sate
 - **Real-world 2D compression with `< 0.6%` accuracy loss**: DepGraph 50% channel pruning (`[32, 64, 128, 256] -> [16, 32, 64, 128]`) + KD recovery + INT8 QAT reduces parameters by **74.7%** (`391,466 -> 98,970`), MACs by **73.5%** (`15,043,072 -> 3,982,592`), and peak activation memory by **85.4%** (`192.00 KB -> 28.00 KB`) while reaching **93.53% Test Accuracy** (**93.29% Macro-F1**) on `ONNX INT8 QDQ (ORT)` across `4,050` unseen stratified test images (`-0.59%` vs. `94.12%` FP32 Base).
 - **Percentile calibration & ONNX Runtime parity**: Percentile PTQ outperforms MinMax PTQ before QAT (**92.30%** vs. **91.53%**, avoiding a `1.19×` input scale inflation from outlier bright pixels: `minmax` `S=0.0313` vs. `percentile` `S=0.0263`). All static `(1, 3, 64, 64)` ONNX exports pass `onnx.checker` with zero `BatchNormalization` nodes (`ort_max_abs_diff = 0.0` INT8 QDQ, `2.86e-6` FP32, `6.33e-3` FP16), with `model_fp16.onnx` cutting artifact disk size by **87.3%** (`196.07 KB` vs. `1542.96 KB` `base_fp32.pth`).
 
+</details>
+
 ## Quickstart
 
 ```bash
@@ -226,9 +259,9 @@ For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-com
 
 - **`model_data.h` / `model_data.cc`**: 16-byte aligned INT8 `TFL3` FlatBuffer C array (`model_data`, `model_data_len`, `MODEL_DATA_SIZE_BYTES`).
 - **`sensor_params.h`**: Input geometry (`[1, 1, T, C]`), class names, and train-split z-score `kChannelMean` / `kChannelStd` (with safe identity fallback `mean=0.0f, std=1.0f` when unstandardized) plus inline `NormalizeSensorChannel()` / `QuantizeNormalizedToInt8()` helpers.
-- **`test_sample.h`**: Golden normalized test window, pre-quantized NHWC `int8` input (`kTestSampleInputInt8`), expected INT8 logits (`kTestSampleExpectedLogitsInt8`), and `kTestSampleExpectedClass` (verified against `ai_edge_litert`).
+- **`test_sample.h`** contains the first normalized test window, its quantized NHWC input, reference logits and class. Generate it with LiteRT for firmware checks within one INT8 step. The PyTorch fallback supports a class check only.
 
-A complete **ESP-IDF (`>= 5.0`)** reference firmware project for both **ESP32** and **ESP32-C3** lives in [examples/esp32_imu/](examples/esp32_imu/README.md). It uses `espressif/esp-tflite-micro` with a minimal `tflite::MicroMutableOpResolver<6>` (`Conv2D`, `AveragePool2D`, `FullyConnected`, `Reshape`, `Quantize`, `Dequantize`), prints exact `arena_used_bytes()`, verifies golden sample INT8 logit parity, runs an `N = 50` microsecond latency benchmark via `esp_timer_get_time()`, and includes an optional live MPU-6050 I2C driver (`USE_LIVE_MPU6050`).
+The [ESP-IDF firmware](examples/esp32_imu/README.md) registers `Pad`, `Conv2D`, `AveragePool2D`, `FullyConnected` and `Reshape`. It checks I/O quantization, measures `arena_used_bytes()` and times 50 invocations. For live UCI-HAR input, set `dataset.sensor_axes` to the board mounting and start at rest. The 50 Hz MPU-6050 path converts angular velocity to rad/s and subtracts a continuous 0.3 Hz gravity estimate in g. This causal filter approximates offline preprocessing. Validate it on live recordings.
 
 See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy commands, `idf.py` build/flash instructions, and I2C wiring.
 
@@ -240,7 +273,7 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 
 ## Limitations
 
-- **Real Benchmark Scope & Remaining Synthetic Stress-Tests**: Real-data validation now covers both hardware targets — 30-subject UCI-HAR IMU (`89.15%` LiteRT INT8 single-seed and `89.12 ± 1.36%` 3-seed PyTorch INT8 across `2,047` unseen-subject test windows) and 10-class EuroSAT RGB satellite imagery (`93.53%` ONNX INT8 QDQ across `4,050` unseen stratified test images). Built-in synthetic generators remain used for fast CI checks and extreme ESP32 Pareto sweeps (`5` IMU classes and `10` `(3, 32, 32)` RGB classes), while multi-resolution datasets (e.g., CIFAR-10 / ImageNet) remain future work.
+- Real-data results cover subject-held-out UCI-HAR and stratified EuroSAT. Historical three-seed results predate the paired sampling controls. Synthetic data is used for fast CI and pruning sweeps.
 - **Host-Only Latency & No On-Device Power/Cycle Telemetry**: Physical ESP32-S3 / TFLM runtime latency, peak C++ `arena_used_bytes()`, power draw, and Jetson Orin Nano `trtexec` FP16/INT8 timings are outside this VM's hardware scope and must be profiled on target boards.
 - **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
@@ -253,6 +286,7 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 - **`v0.5.0`**: Subject-wise real IMU loaders (CSV, NPZ, UCI-HAR), checkpoint `schema_version 1.0` contract validation, `models/profiler.py`, LiteRT-verified TFLite FlatBuffer fixes, `ruff` CI linting, Macro-F1 / Confusion Matrix diagnostics, `configs/imu_esp32_uci_har.yaml`, and SHA-256 download helper.
 - **`v0.6.0`**: Real-world UCI-HAR 3-seed controlled ablation study (`eval/run_ablation.py`), Stage 4 C++17 firmware header exports (`sensor_params.h` with train-split channel standardization and `test_sample.h` golden INT8 parity vector), and standalone ESP-IDF TFLM firmware example for ESP32 / ESP32-C3 in `examples/esp32_imu/`.
 - **`v0.7.0`**: Real-world EuroSAT RGB (`64×64`, 10-class) `gpu_sbc` benchmark (`configs/gpu_sbc_eurosat.yaml`), checksum-verified download and NPZ conversion helper (`scripts/download_eurosat.py`), stratified train-only vision loader, and verified static FP32/FP16/INT8-QDQ ONNX Runtime results (`93.53%` INT8 QDQ accuracy, `-74.7%` params, `-73.5%` MACs).
+- **`v0.8.0`** added temporal padding checks, live IMU preprocessing, checkpoint provenance, paired runtime diagnostics, symmetric QDQ export and controlled calibration and ablations.
 
 ## License
 
