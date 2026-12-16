@@ -23,7 +23,8 @@ edge-compress-pipeline/
 │   └── vision_dataset.py       # Synthetic 2D RGB generator + NumPy/NPZ loaders
 ├── models/
 │   ├── __init__.py             # Target-aware build_model(cfg) factory
-│   ├── imu_net.py              # TFLM-compatible 1D-CNN + MAC & peak memory estimator
+│   ├── imu_net.py              # TFLM-compatible 1D-CNN (IMUNet)
+│   ├── profiler.py             # Target-agnostic MAC, params & peak SRAM profiler
 │   └── vision_net.py           # TensorRT/ONNX-friendly EdgeVisionNet 2D-CNN
 ├── stages/
 │   ├── __init__.py
@@ -127,6 +128,18 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 ```
 
 For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for repository invariants, artifact paths, and verification commands.
+
+## Measurement Methodology
+
+- **Analytical Compute & Peak Activation SRAM (`models/profiler.py`)**: Parameter counts, exact Multiply-Accumulate operations (`MACs`), and peak activation memory are evaluated deterministically via forward hooks on a structural FP32 instance built from the saved `arch_config` (since converted `torch.ao.nn.quantized` modules pack weights out of standard `nn.Parameters`). Peak SRAM follows a conservative ping-pong adjacent-buffer model: $\max_l (\text{numel}(x_l) + \text{numel}(y_l)) \times \text{dtype\_bytes}$, isolating tensor arena scaling without TFLM allocator fragmentation or runtime descriptor overhead.
+- **Artifact Disk / Flash Footprint**: Stage 0–2 entries measure serialized `.pth` checkpoints; ESP32 Stage 4 measures the exported INT8 `model_int8.tflite` FlatBuffer (`TFL3`) and its aligned C byte-array length; GPU/SBC Stage 4 reports both `.pth` checkpoints and static `(1, 3, 32, 32)` `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` file sizes in KB/MB.
+- **Latency Benchmarking**: Reported latencies measure single-sample (`batch_size=1`) host CPU execution in PyTorch (`eval.benchmark`) or ONNX Runtime `CPUExecutionProvider` after warmup. They provide reproducible relative speedups on this host rather than physical ESP32 microcontroller cycles or Jetson TensorRT GPU inference timings.
+
+## Limitations
+
+- **Synthetic Datasets Pending Real Validation**: Built-in generators provide repeatable 6-axis IMU waveforms (5 classes with transient spikes) and 10-class RGB geometric patterns (with hot-pixel outliers). While CSV/NumPy (`IMUWindowDataset`) and NPZ/NumPy (`VisionTensorDataset`) loaders are ready for drop-in replacement, subject-wise cross-validation on real human-activity IMU recordings (e.g., UCI-HAR, WISDM) and real vision datasets (e.g., CIFAR-10) has not yet been executed.
+- **Host-Only Latency & No On-Device Power/Cycle Telemetry**: Physical ESP32-S3 / TFLM runtime latency, peak C++ `arena_used_bytes()`, power draw, and Jetson Orin Nano `trtexec` FP16/INT8 timings are outside this VM's hardware scope and must be profiled on target boards.
+- **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
 ## Milestone Roadmap
 

@@ -6,7 +6,7 @@ Operational guide, invariants, and verification commands for AI coding agents an
 
 ```text
 edge-compress-pipeline/
-├── .github/workflows/ci.yml   # GitHub Actions CI (Python 3.12 CPU PyTorch + dry-runs + pytest)
+├── .github/workflows/ci.yml   # GitHub Actions CI (ruff + dry-runs + pytest on Python 3.12 CPU PyTorch)
 ├── configs/
 │   ├── imu_esp32.yaml         # Active ESP32 / TFLM 1D IMU classification profile (esp32)
 │   └── gpu_sbc.yaml           # Active Edge GPU / SBC 2D vision profile (gpu_sbc)
@@ -16,7 +16,8 @@ edge-compress-pipeline/
 │   └── vision_dataset.py      # Synthetic 2D RGB generator ((3, 32, 32), 10 classes + spikes) & NumPy/NPZ loaders
 ├── models/
 │   ├── __init__.py            # Factory dispatch: build_model(cfg, arch_config=...)
-│   ├── imu_net.py             # TFLM-compatible 1D-CNN (IMUNet) + MAC & peak activation memory profiler
+│   ├── imu_net.py             # TFLM-compatible 1D-CNN (IMUNet)
+│   ├── profiler.py            # Target-agnostic MAC, params, and peak activation SRAM profiler
 │   └── vision_net.py          # TensorRT/ONNX-friendly 2D-CNN (EdgeVisionNet)
 ├── stages/
 │   ├── __init__.py            # STAGE_ORDER and STAGE_MODULES registry
@@ -27,9 +28,9 @@ edge-compress-pipeline/
 │   └── 4_export_edge.py       # Stage 4: target-aware ONNX, INT8 TFLite FlatBuffer, and C byte-array export
 ├── eval/
 │   ├── benchmark.py           # Cross-stage accuracy, footprint, and PyTorch/ONNX Runtime latency report
-│   └── pareto_sweep.py        # Multi-ratio pruning & quantization sweep + Pareto frontier chart
+│   └── pareto_sweep.py        # Multi-target pruning & quantization sweep + Pareto frontier chart
 ├── utils/
-│   ├── artifacts.py           # StageArtifactManager (checkpoints, JSON metrics, upstream resolution)
+│   ├── artifacts.py           # StageArtifactManager & schema_version checkpoint contract validator
 │   ├── config.py              # YAML loader and multi-target schema validator
 │   ├── reproducibility.py     # set_deterministic_seed(), generator, and DataLoader worker seeding
 │   └── training.py            # Shared evaluate_classifier() and load_model_from_checkpoint()
@@ -42,7 +43,8 @@ edge-compress-pipeline/
 Use `.venv/bin/python` / `.venv/bin/pytest` in local development (or `python` / `pytest` in CI):
 
 ```bash
-# 1. Full test suite (MUST stay 100% passing across both esp32 and gpu_sbc targets)
+# 1. Static lint & full test suite (MUST stay 100% green across esp32 & gpu_sbc)
+ruff check .
 .venv/bin/pytest -v
 
 # 2. Multi-target config schema & dry-run validation
@@ -53,7 +55,7 @@ Use `.venv/bin/python` / `.venv/bin/pytest` in local development (or `python` / 
 .venv/bin/python run_pipeline.py --config configs/imu_esp32.yaml
 .venv/bin/python run_pipeline.py --config configs/gpu_sbc.yaml
 
-# 4. Pruning & quantization Pareto stress-test sweep (ESP32)
+# 4. Pruning & quantization Pareto stress-test sweep (esp32 or gpu_sbc)
 .venv/bin/python -m eval.pareto_sweep --config configs/imu_esp32.yaml
 
 # 5. Standalone analytical architecture footprint checks
@@ -74,13 +76,13 @@ Stage outputs are written under `artifacts/<experiment.name>/` (e.g. `artifacts/
 
 ## Hard Invariants & Guardrails
 
-1. **Always Persist `arch_config` in Checkpoints**:
-   Every saved checkpoint (`base_fp32.pth`, `pruned_model.pth`, `retrained_model.pth`, `quantized_qat.pth`) MUST save `arch_config` (live pruned channel widths from `model.export_architecture_config()`). Downstream stages rely on `build_model(arch_config)` before loading `state_dict()`.
+1. **Always Persist `arch_config` & Validate Checkpoint Contract (`utils/artifacts.py`)**:
+   Every saved checkpoint (`base_fp32.pth`, `pruned_model.pth`, `retrained_model.pth`, `quantized_qat.pth`) MUST save `schema_version` (`"1.0"`) and `arch_config` (live pruned channel widths from `model.export_architecture_config()`). Downstream loaders (`load_model_from_checkpoint`, `load_quantized_model_from_checkpoint`) enforce `validate_checkpoint_contract()` to verify schema version and block/classifier channel geometry before building `build_model(arch_config)` and loading `state_dict()`.
 2. **Physical Structured Pruning Guards (`stages/1_prune.py`)**:
    Use physical channel removal (`torch-pruning` `DepGraph`), never zero-masking. Enforce `min_channels` and `round_to` clamping so no `Conv1d`/`Conv2d` layer collapses below `min_channels`, and **never** prune input sensor/image channels (`C_in`) or output classifier logits (`num_classes`).
 3. **Keep Both Hardware Targets Mutually Intact**:
-   - **`esp32` (`configs/imu_esp32.yaml`)**: `IMUNet` must use strictly TFLM/ESP-DL compatible ops (`Conv1d`, `BatchNorm1d`, `ReLU6`, `AvgPool1d`, `Linear`). Stage 4 must emit `model.onnx`, INT8 `model_int8.tflite` (`TFL3` header), `model_data.h`, and `model_data.cc`, and `eval/benchmark.py` must preserve the 4-row table (`FP32 Base`, `Pruned`, `Retrained`, `INT8 Quantized`).
-   - **`gpu_sbc` (`configs/gpu_sbc.yaml`)**: `EdgeVisionNet` exports static `(1, 3, 32, 32)` `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` verified via `onnx.checker` and `onnxruntime` with zero `BatchNormalization` nodes, while skipping `.tflite` and C-array generation.
+   - **`esp32` (`configs/imu_esp32.yaml`)**: `IMUNet` must use strictly TFLM/ESP-DL compatible ops (`Conv1d`, `BatchNorm1d`, `ReLU6`, `AvgPool1d`, `Linear`). Stage 4 must emit `model.onnx`, INT8 `model_int8.tflite` (`TFL3` header verified via `verify_tflite_flatbuffer_structure()`), `model_data.h`, and `model_data.cc`, and `eval/benchmark.py` must preserve the 4-row table (`FP32 Base`, `Pruned`, `Retrained`, `INT8 Quantized`).
+   - **`gpu_sbc` (`configs/gpu_sbc.yaml`)**: `EdgeVisionNet` exports static `(1, 3, 32, 32)` `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` verified via `onnx.checker` and `onnxruntime` with zero `BatchNormalization` nodes, while skipping `.tflite` and C-array generation. Stage 3 (`resolve_quantization_backend`) warns and falls back cleanly if `fbgemm` is unavailable on ARM64/non-x86 hosts.
 4. **PyTorch Quantization & ONNX Export Rules**:
    - Fuse **only** `["conv", "bn"]` inside `fuse_model()` / `fuse_modules_qat` (never fuse `ReLU6` with `Conv+BN` in eager QAT).
    - Compute `Params`, `MACs`, and peak activation memory from the structural FP32 model (`build_model(arch_config)`), because `torch.ao.nn.quantized` packed weights are hidden from `nn.Parameters`.
