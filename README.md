@@ -126,6 +126,8 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 .venv/bin/python run_pipeline.py --config configs/gpu_sbc.yaml
 ```
 
+For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for repository invariants, artifact paths, and verification commands.
+
 ## Milestone Roadmap
 
 - **`v0.1.0-foundations`**: Repository scaffolding, deterministic utilities, multi-target YAML configs, synthetic 6-axis IMU dataset (`T=128`, 5 classes + transient spikes), and TFLM-compatible `IMUNet` with MAC & peak SRAM estimator.
