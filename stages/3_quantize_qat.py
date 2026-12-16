@@ -1,37 +1,562 @@
-"""Stage 3: BatchNorm folding, PTQ calibration, and INT8 QAT (stub).
+"""Stage 3: Conv+BN folding, spike-resilient PTQ calibration, and INT8 QAT.
 
-Expected Contract:
-    - Loads recovered model from Stage 2 (or nearest upstream enabled checkpoint).
-    - Folds ``Conv1d + BatchNorm1d`` layers in eval mode prior to quantization.
-    - Performs Post-Training Quantization (PTQ) calibration on the ``calibration`` split
-      supporting ``minmax`` and ``histogram``/``percentile`` observers to prevent transient
-      IMU spikes from inflating affine scale ``S = (r_max - r_min) / (q_max - q_min)``.
-    - Runs INT8 Quantization-Aware Training (QAT) with ``torch.ao.quantization``
-      (freezing observers and BN stats on configurable schedules) and converts to INT8.
-    - MCU memory assumption: INT8 activations cut peak SRAM arena by ~4x vs FP32, and
-      INT8 weights + INT32 folded biases shrink Flash footprint by ~3.8x-4x.
-    - Outputs saved to ``artifacts/<experiment_name>/``:
-      * ``quantized_int8_model.pth`` and ``quantize_metrics.json``
+Affine INT8 Quantization & IMU Spike Sensitivity:
+    - Real tensor values ``r`` map to quantized integers ``q in [q_min, q_max]`` via:
+      ``q = clip(round(r / S) + Z, q_min, q_max)``, where scale
+      ``S = (r_max - r_min) / (q_max - q_min)`` and zero-point
+      ``Z = round(q_min - r_min / S)``.
+    - Standard ``MinMax`` observers track absolute extremes ``(min(r), max(r))``;
+      rare transient MEMS IMU spikes inflate ``S``, compressing normal motion
+      waveforms into a small fraction of the 256 INT8 levels.
+    - ``Histogram`` (KL-minimization) and ``Percentile`` observers bound
+      ``[r_min, r_max]`` to high-density regions so ``S`` stays tight.
+    - Quantization-Aware Training (QAT) inserts ``FakeQuantize`` nodes with the
+      Straight-Through Estimator (STE) after folding ``Conv1d + BatchNorm1d``
+      statistics, fine-tuning weights to tolerate 8-bit rounding noise.
+
+MCU Memory Impact:
+    - INT8 activations cut peak adjacent SRAM buffers by 4x compared to FP32.
+    - INT8 weights + INT32 folded biases cut Flash footprint by ~3.8x-4.0x.
 """
 
 from __future__ import annotations
 
+import copy
+import logging
+import warnings
 from typing import Any
 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.ao.nn.intrinsic.qat import freeze_bn_stats
+from torch.ao.quantization import (
+    FakeQuantize,
+    HistogramObserver,
+    MinMaxObserver,
+    MovingAverageMinMaxObserver,
+    QConfig,
+    convert,
+    disable_observer,
+    fuse_modules_qat,
+    prepare,
+    prepare_qat,
+)
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.utils.data import DataLoader
+
+from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
+from models.imu_net import IMUNet, build_imu_net, profile_model
 from utils.artifacts import StageArtifactManager
+from utils.reproducibility import set_deterministic_seed
+from utils.training import (
+    evaluate_classifier,
+    load_imunet_from_checkpoint,
+)
+
+logger = logging.getLogger("edge_compress.stage3_quantize_qat")
 
 
-def run(cfg: dict[str, Any], artifact_mgr: StageArtifactManager) -> dict[str, Any]:
-    """Execute Stage 3 BN folding, PTQ calibration, and INT8 QAT.
+class PercentileObserver(HistogramObserver):
+    """Histogram-based affine observer clipping outlier tails by CDF percentiles.
 
-    Args:
-        cfg: Validated pipeline configuration dictionary.
-        artifact_mgr: Artifact manager bound to ``artifacts/<experiment_name>/``.
-
-    Returns:
-        Dictionary comparing PTQ observer scales/accuracy and final INT8 QAT metrics.
+    Prevents isolated MEMS transient spikes from expanding ``[r_min, r_max]``
+    and inflating the affine quantization scale ``S``.
     """
-    raise NotImplementedError(
-        "Stage 3 (quantize_qat) is scaffolded in Milestone 1 and will be implemented "
-        "in feat/stage3-ptq-qat."
+
+    def __init__(
+        self,
+        lower_percentile: float = 0.001,
+        upper_percentile: float = 0.999,
+        bins: int = 2048,
+        dtype: torch.dtype = torch.quint8,
+        qscheme: torch.qscheme = torch.per_tensor_affine,
+        reduce_range: bool = False,
+        quant_min: int | None = None,
+        quant_max: int | None = None,
+        factory_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            bins=bins,
+            dtype=dtype,
+            qscheme=qscheme,
+            reduce_range=reduce_range,
+            quant_min=quant_min,
+            quant_max=quant_max,
+            factory_kwargs=factory_kwargs,
+        )
+        if not (0.0 <= lower_percentile < upper_percentile <= 1.0):
+            raise ValueError("Percentile bounds must satisfy 0 <= lower < upper <= 1")
+        self.lower_percentile = float(lower_percentile)
+        self.upper_percentile = float(upper_percentile)
+
+    @torch.jit.export
+    def calculate_qparams(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute scale and zero-point from empirical histogram percentile bounds."""
+        is_uninitialized = self.min_val == float("inf") and self.max_val == float("-inf")
+        if is_uninitialized:
+            return torch.tensor([1.0], device=self.min_val.device), torch.tensor(
+                [0], device=self.min_val.device
+            )
+
+        total = self.histogram.sum()
+        if float(total.item()) <= 0.0 or self.max_val <= self.min_val:
+            return self._calculate_qparams(self.min_val, self.max_val)
+
+        cdf = torch.cumsum(self.histogram, dim=0) / total
+        bin_width = (self.max_val - self.min_val) / float(self.bins)
+        low_idx = int(torch.searchsorted(cdf, self.lower_percentile).clamp(0, self.bins - 1))
+        high_idx = int(
+            torch.searchsorted(cdf, self.upper_percentile).clamp(low_idx, self.bins - 1)
+        )
+        new_min = self.min_val + float(low_idx) * bin_width
+        new_max = self.min_val + float(high_idx + 1) * bin_width
+        return self._calculate_qparams(new_min, new_max)
+
+
+def _activation_observer_cls(observer_type: str) -> Any:
+    """Resolve PyTorch observer class from config string."""
+    obs_key = str(observer_type).lower()
+    if obs_key == "minmax":
+        return MinMaxObserver
+    if obs_key == "histogram":
+        return HistogramObserver
+    if obs_key == "percentile":
+        return PercentileObserver
+    raise ValueError(f"Unsupported PTQ/QAT observer '{observer_type}'")
+
+
+def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
+    """Construct eager-mode PTQ ``QConfig`` for INT8 MCU deployment (QNNPACK)."""
+    act_obs_cls = _activation_observer_cls(observer_type)
+    return QConfig(
+        activation=act_obs_cls.with_args(
+            dtype=torch.quint8,
+            qscheme=torch.per_tensor_affine,
+            reduce_range=False,
+        ),
+        weight=MinMaxObserver.with_args(
+            dtype=torch.qint8,
+            qscheme=torch.per_tensor_symmetric,
+        ),
     )
+
+
+def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
+    """Construct STE ``FakeQuantize`` ``QConfig`` for INT8 QAT."""
+    obs_key = str(observer_type).lower()
+    if obs_key == "minmax":
+        act_obs_cls: Any = MovingAverageMinMaxObserver
+    elif obs_key == "histogram":
+        act_obs_cls = HistogramObserver
+    elif obs_key == "percentile":
+        act_obs_cls = PercentileObserver
+    else:
+        raise ValueError(f"Unsupported QAT observer '{observer_type}'")
+
+    return QConfig(
+        activation=FakeQuantize.with_args(
+            observer=act_obs_cls,
+            quant_min=0,
+            quant_max=255,
+            dtype=torch.quint8,
+            qscheme=torch.per_tensor_affine,
+            reduce_range=False,
+        ),
+        weight=FakeQuantize.with_args(
+            observer=MovingAverageMinMaxObserver,
+            quant_min=-128,
+            quant_max=127,
+            dtype=torch.qint8,
+            qscheme=torch.per_tensor_symmetric,
+        ),
+    )
+
+
+def calibrate_ptq(
+    fp32_model: IMUNet,
+    calibration_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
+    observer_type: str = "histogram",
+    calibration_batches: int = 4,
+    backend: str = "qnnpack",
+    fold_bn: bool = True,
+) -> nn.Module:
+    """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
+    torch.backends.quantized.engine = backend
+    ptq_model = copy.deepcopy(fp32_model).cpu().eval()
+    if fold_bn:
+        ptq_model.fuse_model()
+    ptq_model.qconfig = build_ptq_qconfig(observer_type)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        prepare(ptq_model, inplace=True)
+        with torch.no_grad():
+            for batch_idx, (x_batch, _) in enumerate(calibration_loader):
+                if calibration_batches > 0 and batch_idx >= calibration_batches:
+                    break
+                _ = ptq_model(x_batch.cpu())
+        return convert(ptq_model.eval(), inplace=False)
+
+
+def extract_quant_params(int8_model: nn.Module) -> dict[str, Any]:
+    """Extract per-layer quantization scales, zero-points, and INT8 tensors."""
+    blocks_meta: list[dict[str, Any]] = []
+    for block in int8_model.blocks:
+        conv = block.conv
+        w_q = conv.weight()
+        bias = conv.bias()
+        blocks_meta.append(
+            {
+                "in_channels": int(conv.in_channels),
+                "out_channels": int(conv.out_channels),
+                "kernel_size": int(conv.kernel_size[0]),
+                "stride": int(conv.stride[0]),
+                "padding": int(conv.padding[0]),
+                "weight_scale": float(w_q.q_scale()),
+                "weight_zero_point": int(w_q.q_zero_point()),
+                "output_scale": float(conv.scale),
+                "output_zero_point": int(conv.zero_point),
+                "has_bias": bias is not None,
+            }
+        )
+
+    cls = int8_model.classifier
+    cls_wq = cls.weight()
+    return {
+        "input_scale": float(int8_model.quant.scale.item()),
+        "input_zero_point": int(int8_model.quant.zero_point.item()),
+        "blocks": blocks_meta,
+        "classifier": {
+            "in_features": int(cls.in_features),
+            "out_features": int(cls.out_features),
+            "weight_scale": float(cls_wq.q_scale()),
+            "weight_zero_point": int(cls_wq.q_zero_point()),
+            "output_scale": float(cls.scale),
+            "output_zero_point": int(cls.zero_point),
+        },
+    }
+
+
+def extract_folded_fp32_state_dict(int8_model: nn.Module) -> dict[str, torch.Tensor]:
+    """Extract dequantized BN-folded weights and FP32 biases from converted INT8 model."""
+    folded: dict[str, torch.Tensor] = {}
+    for idx, block in enumerate(int8_model.blocks):
+        conv = block.conv
+        folded[f"blocks.{idx}.conv.weight"] = conv.weight().dequantize().detach().cpu().clone()
+        bias = conv.bias()
+        if bias is not None:
+            folded[f"blocks.{idx}.conv.bias"] = bias.detach().cpu().clone()
+        else:
+            folded[f"blocks.{idx}.conv.bias"] = torch.zeros(
+                conv.out_channels, dtype=torch.float32
+            )
+
+    cls = int8_model.classifier
+    folded["classifier.weight"] = cls.weight().dequantize().detach().cpu().clone()
+    cls_bias = cls.bias()
+    folded["classifier.bias"] = (
+        cls_bias.detach().cpu().clone()
+        if cls_bias is not None
+        else torch.zeros(cls.out_features, dtype=torch.float32)
+    )
+    return folded
+
+
+def load_quantized_imunet_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Module:
+    """Reconstruct a converted INT8 ``IMUNet`` from ``quantized_qat.pth``.
+
+    Applies the exact pruned ``arch_config``, fuses ``Conv1d + BatchNorm1d``,
+    prepares/converts the eager quantized graph for the saved backend, and loads
+    the quantized ``state_dict()``.
+    """
+    arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
+    if not isinstance(arch_config, dict):
+        raise KeyError("Quantized checkpoint missing 'arch_config' metadata")
+    extra = checkpoint.get("extra", {})
+    backend = str(extra.get("backend", "qnnpack"))
+    observer = str(extra.get("observer", "histogram"))
+
+    torch.backends.quantized.engine = backend
+    model = build_imu_net(arch_config).cpu().eval()
+    model.fuse_model()
+    model.qconfig = build_ptq_qconfig(observer)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        prepare(model, inplace=True)
+        int8_model = convert(model, inplace=False)
+        int8_model.load_state_dict(checkpoint["model_state_dict"])
+    return int8_model.eval()
+
+
+def run(
+    cfg: dict[str, Any],
+    artifact_mgr: StageArtifactManager,
+    data_bundle: IMUDataBundle | None = None,
+) -> dict[str, Any]:
+    """Execute Stage 3 Conv+BN folding, PTQ comparison, and INT8 QAT."""
+    exp_cfg = cfg["experiment"]
+    seed = int(exp_cfg["seed"])
+    deterministic = bool(exp_cfg.get("deterministic", True))
+
+    stage_cfg = cfg["stages"]["quantize_qat"]
+    ckpt_name = str(stage_cfg["checkpoint_name"])
+    metrics_name = str(stage_cfg["metrics_name"])
+    enabled = bool(stage_cfg.get("enabled", True))
+
+    if not enabled:
+        if not artifact_mgr.checkpoint_exists(ckpt_name):
+            raise FileNotFoundError(
+                f"Stage 'quantize_qat' is disabled, but checkpoint '{ckpt_name}' "
+                f"does not exist in {artifact_mgr.experiment_dir}"
+            )
+        ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
+        if artifact_mgr.metrics_exists(metrics_name):
+            metrics = artifact_mgr.load_metrics(metrics_name)
+        else:
+            bundle = data_bundle or build_imu_dataloaders(cfg)
+            int8_model = load_quantized_imunet_from_checkpoint(ckpt)
+            test_eval = evaluate_classifier(int8_model, bundle.test_loader, device="cpu")
+            arch_cfg = ckpt.get("arch_config") or ckpt["model_config"]
+            profile = profile_model(build_imu_net(arch_cfg), input_shape=bundle.input_shape)
+            metrics = {
+                "stage": "quantize_qat",
+                "arch_config": arch_cfg,
+                "test_accuracy": float(test_eval["accuracy"]),
+                "test_loss": float(test_eval["loss"]),
+                "total_params": profile.total_params,
+                "total_macs": profile.total_macs,
+                "peak_sram_kb_int8": profile.peak_sram_kb_int8,
+                "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
+            }
+        logger.info(
+            "[Stage 3] Loaded existing quantized checkpoint '%s' (test_acc=%.2f%%)",
+            ckpt_name,
+            100.0 * float(metrics.get("test_accuracy", 0.0)),
+        )
+        return metrics
+
+    set_deterministic_seed(seed=seed, deterministic=deterministic)
+    bundle = data_bundle or build_imu_dataloaders(cfg)
+
+    backend = str(stage_cfg.get("backend", "qnnpack"))
+    if backend not in torch.backends.quantized.supported_engines:
+        backend = "qnnpack"
+    torch.backends.quantized.engine = backend
+
+    fold_bn = bool(stage_cfg.get("fold_bn", True))
+    ptq_cfg = stage_cfg.get("ptq", {})
+    observer_type = str(ptq_cfg.get("observer", "histogram"))
+    calibration_batches = int(ptq_cfg.get("calibration_batches", 4))
+
+    upstream_path = artifact_mgr.resolve_previous_checkpoint("quantize_qat", cfg)
+    if upstream_path is None:
+        raise FileNotFoundError(
+            f"No upstream checkpoint found prior to 'quantize_qat' in {artifact_mgr.experiment_dir}"
+        )
+    upstream_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location="cpu")
+    fp32_model = load_imunet_from_checkpoint(upstream_ckpt, device="cpu")
+    arch_config = fp32_model.export_architecture_config()
+    profile = profile_model(build_imu_net(arch_config), input_shape=bundle.input_shape)
+
+    # Diagnostic PTQ comparison: MinMax (spike-sensitive) vs configured observer
+    ptq_minmax = calibrate_ptq(
+        fp32_model=fp32_model,
+        calibration_loader=bundle.calibration_loader,
+        observer_type="minmax",
+        calibration_batches=calibration_batches,
+        backend=backend,
+        fold_bn=fold_bn,
+    )
+    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.test_loader, device="cpu")
+    minmax_input_scale = float(ptq_minmax.quant.scale.item())
+
+    if observer_type == "minmax":
+        ptq_configured = ptq_minmax
+        ptq_conf_eval = ptq_minmax_eval
+    else:
+        ptq_configured = calibrate_ptq(
+            fp32_model=fp32_model,
+            calibration_loader=bundle.calibration_loader,
+            observer_type=observer_type,
+            calibration_batches=calibration_batches,
+            backend=backend,
+            fold_bn=fold_bn,
+        )
+        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.test_loader, device="cpu")
+    conf_input_scale = float(ptq_configured.quant.scale.item())
+
+    ptq_comparison = {
+        "minmax_input_scale": minmax_input_scale,
+        "minmax_test_accuracy": float(ptq_minmax_eval["accuracy"]),
+        "configured_observer": observer_type,
+        "configured_input_scale": conf_input_scale,
+        "configured_test_accuracy": float(ptq_conf_eval["accuracy"]),
+        "scale_inflation_ratio": minmax_input_scale / max(conf_input_scale, 1e-12),
+    }
+
+    qat_cfg = stage_cfg.get("qat", {})
+    qat_enabled = bool(qat_cfg.get("enabled", True))
+    qat_history: list[dict[str, float | int]] = []
+    best_epoch = 0
+
+    if qat_enabled:
+        qat_model = copy.deepcopy(fp32_model).cpu().train()
+        if fold_bn:
+            for block in qat_model.blocks:
+                fuse_modules_qat(block, ["conv", "bn"], inplace=True)
+        qat_model.qconfig = build_qat_qconfig(observer_type)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            prepare_qat(qat_model, inplace=True)
+
+        # Warm up activation/weight observers on calibration split before STE training
+        qat_model.eval()
+        with torch.no_grad():
+            for batch_idx, (x_batch, _) in enumerate(bundle.calibration_loader):
+                if calibration_batches > 0 and batch_idx >= calibration_batches:
+                    break
+                _ = qat_model(x_batch.cpu())
+
+        qat_epochs = int(qat_cfg.get("epochs", 12))
+        qat_lr = float(qat_cfg.get("lr", 2e-4))
+        freeze_bn_after = int(qat_cfg.get("freeze_bn_after_epoch", 6))
+        freeze_obs_after = int(qat_cfg.get("freeze_observer_after_epoch", 8))
+
+        optimizer = AdamW(qat_model.parameters(), lr=qat_lr, weight_decay=1e-4)
+        scheduler = CosineAnnealingLR(optimizer, T_max=max(qat_epochs, 1))
+
+        best_val_acc = -1.0
+        best_val_loss = float("inf")
+        best_int8_model: nn.Module | None = None
+
+        for epoch in range(1, qat_epochs + 1):
+            qat_model.train()
+            if epoch > freeze_bn_after:
+                qat_model.apply(freeze_bn_stats)
+            if epoch > freeze_obs_after:
+                qat_model.apply(disable_observer)
+
+            running_loss = 0.0
+            running_correct = 0
+            running_total = 0
+
+            for x_batch, y_batch in bundle.train_loader:
+                optimizer.zero_grad(set_to_none=True)
+                logits = qat_model(x_batch.cpu())
+                loss = F.cross_entropy(logits, y_batch.cpu())
+                loss.backward()
+                optimizer.step()
+
+                bsz = int(y_batch.shape[0])
+                running_loss += float(loss.item()) * bsz
+                running_correct += int((logits.argmax(dim=1) == y_batch.cpu()).sum().item())
+                running_total += bsz
+
+            scheduler.step()
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                candidate_int8 = convert(copy.deepcopy(qat_model).eval(), inplace=False)
+            val_eval = evaluate_classifier(candidate_int8, bundle.val_loader, device="cpu")
+            val_acc = float(val_eval["accuracy"])
+            val_loss = float(val_eval["loss"])
+
+            qat_history.append(
+                {
+                    "epoch": epoch,
+                    "lr": float(optimizer.param_groups[0]["lr"]),
+                    "train_loss": running_loss / max(running_total, 1),
+                    "train_accuracy": running_correct / max(running_total, 1),
+                    "int8_val_loss": val_loss,
+                    "int8_val_accuracy": val_acc,
+                }
+            )
+
+            is_better = (val_acc > best_val_acc) or (
+                val_acc == best_val_acc and val_loss < best_val_loss
+            )
+            if is_better:
+                best_val_acc = val_acc
+                best_val_loss = val_loss
+                best_epoch = epoch
+                best_int8_model = candidate_int8
+
+        assert best_int8_model is not None
+        final_int8_model = best_int8_model
+    else:
+        final_int8_model = ptq_configured
+
+    val_final = evaluate_classifier(final_int8_model, bundle.val_loader, device="cpu")
+    test_final = evaluate_classifier(final_int8_model, bundle.test_loader, device="cpu")
+    quant_params = extract_quant_params(final_int8_model)
+    folded_fp32_sd = extract_folded_fp32_state_dict(final_int8_model)
+
+    ckpt_metrics = {
+        "best_epoch": best_epoch,
+        "val_accuracy": float(val_final["accuracy"]),
+        "val_loss": float(val_final["loss"]),
+        "test_accuracy": float(test_final["accuracy"]),
+        "test_loss": float(test_final["loss"]),
+        "total_params": profile.total_params,
+        "total_macs": profile.total_macs,
+        "peak_sram_kb_int8": profile.peak_sram_kb_int8,
+    }
+
+    ckpt_path = artifact_mgr.save_checkpoint(
+        filename=ckpt_name,
+        model_state_dict=final_int8_model.state_dict(),
+        model_config=arch_config,
+        stage="quantize_qat",
+        metrics=ckpt_metrics,
+        seed=seed,
+        extra={
+            "source_checkpoint": str(upstream_path),
+            "backend": backend,
+            "observer": observer_type,
+            "qat_enabled": qat_enabled,
+            "best_epoch": best_epoch,
+            "ptq_comparison": ptq_comparison,
+            "quant_params": quant_params,
+            "folded_fp32_state_dict": folded_fp32_sd,
+            "history": qat_history,
+        },
+    )
+    disk_size_kb = ckpt_path.stat().st_size / 1024.0
+
+    full_metrics: dict[str, Any] = {
+        "stage": "quantize_qat",
+        "arch_config": arch_config,
+        "backend": backend,
+        "observer": observer_type,
+        "qat_enabled": qat_enabled,
+        "best_epoch": best_epoch,
+        "ptq_comparison": ptq_comparison,
+        "val_accuracy": float(val_final["accuracy"]),
+        "val_loss": float(val_final["loss"]),
+        "test_accuracy": float(test_final["accuracy"]),
+        "test_loss": float(test_final["loss"]),
+        "total_params": profile.total_params,
+        "total_macs": profile.total_macs,
+        "weight_kb_int8_est": profile.weight_kb_int8_est,
+        "peak_sram_kb_int8": profile.peak_sram_kb_int8,
+        "disk_size_kb": disk_size_kb,
+        "quant_params": quant_params,
+        "checkpoint_path": str(ckpt_path),
+    }
+    artifact_mgr.save_metrics(metrics_name, full_metrics)
+
+    logger.info(
+        "[Stage 3] PTQ(minmax=%.2f%%, S=%.4f | %s=%.2f%%, S=%.4f, inflation=%.2fx) | Final INT8%s test_acc=%.2f%% | SRAM=%.2f KB",
+        100.0 * ptq_comparison["minmax_test_accuracy"],
+        minmax_input_scale,
+        observer_type,
+        100.0 * ptq_comparison["configured_test_accuracy"],
+        conf_input_scale,
+        ptq_comparison["scale_inflation_ratio"],
+        "+QAT" if qat_enabled else "",
+        100.0 * full_metrics["test_accuracy"],
+        profile.peak_sram_kb_int8,
+    )
+    return full_metrics
