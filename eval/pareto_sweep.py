@@ -123,17 +123,22 @@ def plot_pareto_frontier(
 
     Panels:
         - Left: INT8 QAT Test Accuracy (%) and Retrained FP32 Accuracy (%) vs.
-          Compute (kMACs), annotated with pruning ratio and narrowed channel widths.
+          Compute (kMACs, log scale), annotated with pruning ratio and channel widths.
         - Right: INT8 QAT Test Accuracy (%) vs. INT8 ``.tflite`` Flash Size (KB)
           on the bottom axis and Peak INT8 SRAM Arena (KB) on the top twin axis.
     """
+    from matplotlib.ticker import NullFormatter, ScalarFormatter
+
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     baseline = report["baseline_fp32"]
-    points = report["points"]
-    if not points:
+    raw_points = report["points"]
+    if not raw_points:
         raise ValueError("Cannot plot Pareto frontier with empty sweep points")
+
+    # Sort ascending by MACs so curve connects leftmost (heaviest pruning) to rightmost
+    points = sorted(raw_points, key=lambda p: p["macs"])
 
     ratios_pct = [round(100.0 * p["target_ratio"]) for p in points]
     kmacs = [p["macs"] / 1000.0 for p in points]
@@ -145,13 +150,14 @@ def plot_pareto_frontier(
 
     base_acc = float(baseline["test_accuracy_pct"])
     base_kmacs = float(baseline["macs"]) / 1000.0
+    base_ch = f"[{','.join(str(c) for c in baseline['channels'])}]"
 
     all_accs = [*int8_acc, *retrained_acc, base_acc]
     min_acc = min(all_accs)
     max_acc = max(all_accs)
     span = max(max_acc - min_acc, 1.0)
-    y_min = max(0.0, min_acc - max(2.5, 0.22 * span))
-    y_max = min(101.5, max(100.4, max_acc + max(0.9, 0.12 * span)))
+    y_min = max(0.0, min_acc - max(1.8, 0.35 * span))
+    y_max = min(101.5, max(100.55, max_acc + max(0.75, 0.20 * span)))
 
     plt.rcParams.update(
         {
@@ -163,11 +169,11 @@ def plot_pareto_frontier(
     )
 
     fig, (ax_mac, ax_mem) = plt.subplots(
-        1, 2, figsize=(13.8, 5.8), dpi=300, facecolor="white"
+        1, 2, figsize=(14.2, 6.0), dpi=300, facecolor="white"
     )
-    fig.subplots_adjust(wspace=0.25, top=0.80, bottom=0.14, left=0.065, right=0.965)
+    fig.subplots_adjust(wspace=0.23, top=0.80, bottom=0.14, left=0.06, right=0.97)
 
-    # --- Left Panel: Test Accuracy (%) vs Compute (kMACs) ---
+    # --- Left Panel: Test Accuracy (%) vs Compute (kMACs, log scale) ---
     ax_mac.plot(
         kmacs,
         retrained_acc,
@@ -195,7 +201,7 @@ def plot_pareto_frontier(
         [base_kmacs],
         [base_acc],
         marker="*",
-        s=150,
+        s=170,
         color="#dc2626",
         zorder=5,
         label=f"FP32 Base ({base_acc:.2f}% @ {base_kmacs:.0f}k MACs)",
@@ -208,13 +214,25 @@ def plot_pareto_frontier(
         alpha=0.7,
         zorder=1,
     )
+    ax_mac.annotate(
+        f"Base {base_ch}\n({base_acc:.2f}%)",
+        xy=(base_kmacs, base_acc),
+        xytext=(-14, -32),
+        textcoords="offset points",
+        fontsize=8.2,
+        color="#991b1b",
+        ha="right",
+        va="center",
+        bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#fecaca", alpha=0.95),
+        arrowprops=dict(arrowstyle="-", color="#dc2626", lw=0.8),
+    )
 
-    mac_offsets = [(8, -14), (-14, -24), (8, 8), (8, -6)]
+    mac_offsets = [(0, 34), (0, -42), (4, 30), (-10, 28)]
     for idx, (x_val, y_val, r_pct, ch_str) in enumerate(
         zip(kmacs, int8_acc, ratios_pct, channels_lbl)
     ):
         dx, dy = mac_offsets[idx % len(mac_offsets)]
-        ha = "left" if dx >= 0 else "right"
+        ha = "left" if dx >= 15 else ("right" if dx <= -10 else "center")
         ax_mac.annotate(
             f"{r_pct}% {ch_str}\n({y_val:.2f}%)",
             xy=(x_val, y_val),
@@ -224,17 +242,27 @@ def plot_pareto_frontier(
             color="#0f172a",
             ha=ha,
             va="center",
-            bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#cbd5e1", alpha=0.92),
-            arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.8),
+            bbox=dict(boxstyle="round,pad=0.24", fc="white", ec="#cbd5e1", alpha=0.95),
+            arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.85),
         )
 
-    ax_mac.set_title("Accuracy vs. Compute (MACs)", pad=18)
+    ax_mac.set_xscale("log")
+    x_min_mac = min(kmacs) * 0.62
+    x_max_mac = max(base_kmacs, max(kmacs)) * 1.45
+    ax_mac.set_xlim(x_min_mac, x_max_mac)
+    candidate_ticks = [15, 20, 30, 40, 70, 100, 200, 400, 700]
+    ticks = [t for t in candidate_ticks if x_min_mac <= t <= x_max_mac]
+    if ticks:
+        ax_mac.set_xticks(ticks)
+    ax_mac.xaxis.set_major_formatter(ScalarFormatter())
+    ax_mac.xaxis.set_minor_formatter(NullFormatter())
+
+    ax_mac.set_title("Accuracy vs. Compute (kMACs, Log Scale)", pad=18)
     ax_mac.set_xlabel("Compute per Window (kMACs)")
     ax_mac.set_ylabel("Test Accuracy (%)")
-    ax_mac.set_xlim(0.0, max(base_kmacs * 1.08, max(kmacs) * 1.15))
     ax_mac.set_ylim(y_min, y_max)
-    ax_mac.grid(True, linestyle="--", alpha=0.35, color="#94a3b8")
-    ax_mac.legend(loc="lower right", fontsize=8.5, frameon=True, framealpha=0.92)
+    ax_mac.grid(True, which="major", linestyle="--", alpha=0.38, color="#94a3b8")
+    ax_mac.legend(loc="lower right", fontsize=8.4, frameon=True, framealpha=0.95)
 
     # --- Right Panel: Test Accuracy (%) vs INT8 Flash (KB) & Peak INT8 SRAM (KB) ---
     ax_mem.plot(
@@ -271,14 +299,14 @@ def plot_pareto_frontier(
         zorder=3,
     )
 
-    mem_offsets = [(-10, -18), (-12, -24), (8, 9), (8, -6)]
-    for idx, (f_kb, s_kb, y_val, r_pct) in enumerate(
-        zip(flash_kb, sram_kb, int8_acc, ratios_pct)
+    mem_offsets = [(14, -42), (-6, 36), (34, -22), (-24, -38)]
+    for idx, (f_kb, s_kb, y_val, r_pct, ch_str) in enumerate(
+        zip(flash_kb, sram_kb, int8_acc, ratios_pct, channels_lbl)
     ):
         dx, dy = mem_offsets[idx % len(mem_offsets)]
-        ha = "left" if dx >= 0 else "right"
+        ha = "left" if dx >= 12 else ("right" if dx <= -12 else "center")
         ax_mem.annotate(
-            f"{r_pct}% ({f_kb:.2f} KB Flash / {s_kb:.2f} KB SRAM)",
+            f"{r_pct}% {ch_str}\n{f_kb:.2f} KB Flash | {s_kb:.2f} KB SRAM",
             xy=(f_kb, y_val),
             xytext=(dx, dy),
             textcoords="offset points",
@@ -286,8 +314,8 @@ def plot_pareto_frontier(
             color="#0f172a",
             ha=ha,
             va="center",
-            bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#cbd5e1", alpha=0.92),
-            arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.8),
+            bbox=dict(boxstyle="round,pad=0.24", fc="white", ec="#cbd5e1", alpha=0.95),
+            arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.85),
         )
 
     ax_mem.set_xlabel("INT8 .tflite Flash Size (KB)  [ESP32 Budget: 256 KB]", color="#1d4ed8")
@@ -298,18 +326,17 @@ def plot_pareto_frontier(
     ax_mem.tick_params(axis="x", colors="#1d4ed8")
     ax_sram.tick_params(axis="x", colors="#0f766e")
 
-    f_pad = max((max(flash_kb) - min(flash_kb)) * 0.22, 0.8)
-    s_pad = max((max(sram_kb) - min(sram_kb)) * 0.25, 0.3)
-    ax_mem.set_xlim(max(0.0, min(flash_kb) - f_pad), max(flash_kb) + f_pad * 1.35)
-    ax_sram.set_xlim(max(0.0, min(sram_kb) - s_pad), max(sram_kb) + s_pad * 1.2)
+    f_span = max(max(flash_kb) - min(flash_kb), 1.0)
+    s_span = max(max(sram_kb) - min(sram_kb), 0.25)
+    ax_mem.set_xlim(max(0.5, min(flash_kb) - 0.22 * f_span), max(flash_kb) + 0.20 * f_span)
+    ax_sram.set_xlim(max(0.2, min(sram_kb) - 0.28 * s_span), max(sram_kb) + 0.22 * s_span)
     ax_mem.set_ylim(y_min, y_max)
-    ax_mem.grid(True, linestyle="--", alpha=0.35, color="#94a3b8")
+    ax_mem.grid(True, linestyle="--", alpha=0.38, color="#94a3b8")
 
-    # Combine legends from bottom and twin top axes cleanly
     h1, l1 = ax_mem.get_legend_handles_labels()
     h2, l2 = ax_sram.get_legend_handles_labels()
     ax_mem.legend(
-        h1 + h2, l1 + l2, loc="lower right", fontsize=8.5, frameon=True, framealpha=0.92
+        h1 + h2, l1 + l2, loc="lower right", fontsize=8.4, frameon=True, framealpha=0.95
     )
 
     target_name = report.get("target", "esp32").upper()
@@ -317,7 +344,7 @@ def plot_pareto_frontier(
         f"IMUNet Compression Stress-Test: Structured Pruning + INT8 QAT Pareto Frontier ({target_name})",
         fontsize=13,
         fontweight="bold",
-        y=0.96,
+        y=0.97,
     )
 
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
