@@ -18,7 +18,8 @@ Analytical Baseline Footprint (``[32, 64, 128]``, ``k=[3,3,3]``, ``s=[2,2,2]``, 
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -136,7 +137,7 @@ class EdgeVisionNet(nn.Module):
         x = self.dequant(x)
         return x
 
-    def fuse_model(self) -> "EdgeVisionNet":
+    def fuse_model(self) -> EdgeVisionNet:
         """Fold ``Conv2d + BatchNorm2d`` in every block in-place for PTQ/QAT."""
         if self.training:
             raise RuntimeError("fuse_model() must be called while model is in eval() mode.")
@@ -186,7 +187,7 @@ def build_vision_net(cfg: dict[str, Any]) -> EdgeVisionNet:
 
 
 if __name__ == "__main__":
-    from models.imu_net import profile_model
+    from models.profiler import profile_model
 
     net = EdgeVisionNet()
     prof = profile_model(net, input_shape=(1, 3, 32, 32))

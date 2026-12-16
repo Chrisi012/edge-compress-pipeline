@@ -24,6 +24,7 @@ from __future__ import annotations
 import copy
 import logging
 import warnings
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -48,7 +49,7 @@ from torch.utils.data import DataLoader
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, validate_checkpoint_contract
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
@@ -176,6 +177,36 @@ def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
     )
 
 
+def resolve_quantization_backend(
+    requested_backend: str,
+    supported_engines: Sequence[str] | None = None,
+) -> str:
+    """Resolve an available PyTorch quantized backend with explicit fallback warning."""
+    engines = (
+        list(torch.backends.quantized.supported_engines)
+        if supported_engines is None
+        else list(supported_engines)
+    )
+    available = [eng for eng in engines if str(eng).lower() != "none"]
+    if not available:
+        raise RuntimeError(
+            f"No usable PyTorch quantized backend found in supported_engines={engines}."
+        )
+    requested = str(requested_backend or "").strip()
+    if requested in available:
+        return requested
+    fallback_order = ("qnnpack", "x86", "fbgemm", "onednn")
+    chosen = next((eng for eng in fallback_order if eng in available), available[0])
+    logger.warning(
+        "[Stage 3] Requested quantized backend '%s' unavailable on this host "
+        "(supported=%s); falling back cleanly to '%s'.",
+        requested,
+        available,
+        chosen,
+    )
+    return chosen
+
+
 def calibrate_ptq(
     fp32_model: nn.Module,
     calibration_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
@@ -185,7 +216,8 @@ def calibrate_ptq(
     fold_bn: bool = True,
 ) -> nn.Module:
     """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
-    torch.backends.quantized.engine = backend
+    resolved_backend = resolve_quantization_backend(backend)
+    torch.backends.quantized.engine = resolved_backend
     ptq_model = copy.deepcopy(fp32_model).cpu().eval()
     if fold_bn:
         ptq_model.fuse_model()
@@ -271,19 +303,15 @@ def extract_folded_fp32_state_dict(int8_model: nn.Module) -> dict[str, torch.Ten
 def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Module:
     """Reconstruct a converted INT8 model (1D or 2D) from ``quantized_qat.pth``.
 
-    Applies the exact pruned ``arch_config``, fuses ``Conv + BatchNorm``,
-    prepares/converts the eager quantized graph for the saved backend, and loads
-    the quantized ``state_dict()``.
+    Applies the exact pruned ``arch_config`` after schema and channel-geometry
+    validation, fuses ``Conv + BatchNorm``, prepares/converts the eager
+    quantized graph for the saved backend, and loads the quantized weights.
     """
-    arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
-    if not isinstance(arch_config, dict):
-        raise KeyError("Quantized checkpoint missing 'arch_config' metadata")
+    arch_config = validate_checkpoint_contract(checkpoint)
     extra = checkpoint.get("extra", {})
-    backend = str(extra.get("backend", "qnnpack"))
+    backend = resolve_quantization_backend(str(extra.get("backend", "qnnpack")))
     observer = str(extra.get("observer", "histogram"))
 
-    if backend not in torch.backends.quantized.supported_engines:
-        backend = "qnnpack"
     torch.backends.quantized.engine = backend
     model = build_model(arch_config).cpu().eval()
     model.fuse_model()
@@ -350,9 +378,8 @@ def run(
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
 
-    backend = str(stage_cfg.get("backend", "qnnpack"))
-    if backend not in torch.backends.quantized.supported_engines:
-        backend = "qnnpack"
+    requested_backend = str(stage_cfg.get("backend", "qnnpack"))
+    backend = resolve_quantization_backend(requested_backend)
     torch.backends.quantized.engine = backend
 
     fold_bn = bool(stage_cfg.get("fold_bn", True))
@@ -524,6 +551,7 @@ def run(
         extra={
             "source_checkpoint": str(upstream_path),
             "backend": backend,
+            "requested_backend": requested_backend,
             "observer": observer_type,
             "qat_enabled": qat_enabled,
             "best_epoch": best_epoch,
@@ -539,6 +567,7 @@ def run(
         "stage": "quantize_qat",
         "arch_config": arch_config,
         "backend": backend,
+        "requested_backend": requested_backend,
         "observer": observer_type,
         "qat_enabled": qat_enabled,
         "best_epoch": best_epoch,

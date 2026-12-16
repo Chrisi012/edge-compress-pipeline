@@ -39,6 +39,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install "ruff>=0.8.0,<1.0.0"
+
+      - name: Lint with ruff
+        run: ruff check .
 
       - name: Validate multi-target pipeline dry-run configs
         run: |

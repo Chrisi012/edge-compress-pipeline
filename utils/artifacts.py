@@ -3,12 +3,137 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import torch
 
 from stages import STAGE_ORDER
+
+CHECKPOINT_SCHEMA_VERSION = "1.0"
+SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
+_BLOCK_WEIGHT_RE = re.compile(r"^blocks\.(\d+)\.conv\.weight$")
+
+
+def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
+    """Validate checkpoint schema version, ``arch_config`` keys, and tensor shapes.
+
+    Raises:
+        KeyError: When required checkpoint containers are missing.
+        ValueError: When ``schema_version`` is unsupported or tensor shapes in
+            ``model_state_dict`` do not match ``arch_config`` channel geometry.
+    """
+    if not isinstance(checkpoint, dict):
+        raise TypeError(f"Checkpoint payload must be a dict, got {type(checkpoint).__name__}")
+
+    if "schema_version" in checkpoint:
+        version = str(checkpoint["schema_version"])
+        if version not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
+            raise ValueError(
+                f"Unsupported checkpoint schema_version '{version}'; "
+                f"expected one of {sorted(SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS)}."
+            )
+
+    state_dict = checkpoint.get("model_state_dict")
+    if not isinstance(state_dict, dict):
+        raise ValueError("Checkpoint is missing a valid 'model_state_dict' mapping.")
+
+    arch_config = checkpoint.get("arch_config") or checkpoint.get("model_config")
+    if not isinstance(arch_config, dict):
+        raise KeyError("Checkpoint is missing both 'arch_config' and 'model_config' metadata.")
+
+    required_keys = (
+        "architecture",
+        "in_channels",
+        "num_classes",
+        "conv_channels",
+        "kernel_sizes",
+        "strides",
+    )
+    missing = [k for k in required_keys if k not in arch_config]
+    if missing:
+        raise ValueError(f"Checkpoint arch_config missing required key(s): {missing}")
+
+    arch = str(arch_config["architecture"])
+    if arch == "imu_1d_cnn":
+        expected_weight_ndim = 3
+        if int(arch_config.get("window_length", 0)) <= 0:
+            raise ValueError("Checkpoint arch_config requires positive 'window_length'.")
+    elif arch == "edge_vision_2d_cnn":
+        expected_weight_ndim = 4
+        if int(arch_config.get("image_size", 0)) <= 0:
+            raise ValueError("Checkpoint arch_config requires positive 'image_size'.")
+    else:
+        raise ValueError(f"Unsupported architecture in checkpoint arch_config: '{arch}'")
+
+    in_channels = int(arch_config["in_channels"])
+    num_classes = int(arch_config["num_classes"])
+    conv_channels = [int(c) for c in arch_config["conv_channels"]]
+    kernel_sizes = [int(k) for k in arch_config["kernel_sizes"]]
+    strides = [int(s) for s in arch_config["strides"]]
+    if in_channels <= 0 or num_classes < 2:
+        raise ValueError(
+            f"Invalid checkpoint dimensions: in_channels={in_channels}, num_classes={num_classes}"
+        )
+    if not (len(conv_channels) == len(kernel_sizes) == len(strides) > 0):
+        raise ValueError(
+            "Checkpoint arch_config conv_channels, kernel_sizes, and strides must have equal non-zero lengths."
+        )
+    if any(c <= 0 for c in conv_channels):
+        raise ValueError(f"Checkpoint arch_config conv_channels must be positive, got {conv_channels}")
+
+    found_block_indices = {
+        int(m.group(1))
+        for key in state_dict
+        if (m := _BLOCK_WEIGHT_RE.match(key)) is not None
+    }
+    expected_indices = set(range(len(conv_channels)))
+    if found_block_indices != expected_indices:
+        raise ValueError(
+            f"Checkpoint block count mismatch: state_dict has block indices "
+            f"{sorted(found_block_indices)} vs arch_config {sorted(expected_indices)}."
+        )
+
+    expected_in = in_channels
+    for idx, (c_out, k_size) in enumerate(zip(conv_channels, kernel_sizes)):
+        w_key = f"blocks.{idx}.conv.weight"
+        weight = state_dict[w_key]
+        if weight.ndim != expected_weight_ndim:
+            raise ValueError(
+                f"Checkpoint weight '{w_key}' has {weight.ndim} dims, expected {expected_weight_ndim} for '{arch}'."
+            )
+        actual_out, actual_in = int(weight.shape[0]), int(weight.shape[1])
+        if actual_out != c_out or actual_in != expected_in:
+            raise ValueError(
+                f"Checkpoint channel geometry mismatch at '{w_key}': state_dict shape "
+                f"{tuple(weight.shape)} does not match expected (out={c_out}, in={expected_in})."
+            )
+        if any(int(weight.shape[dim]) != k_size for dim in range(2, expected_weight_ndim)):
+            raise ValueError(
+                f"Checkpoint kernel mismatch at '{w_key}': shape {tuple(weight.shape)} "
+                f"does not match arch_config kernel_size={k_size}."
+            )
+        expected_in = c_out
+
+    if "classifier.weight" in state_dict:
+        cls_shape = tuple(int(d) for d in state_dict["classifier.weight"].shape)
+    elif "classifier._packed_params._packed_params" in state_dict:
+        packed = state_dict["classifier._packed_params._packed_params"]
+        if not isinstance(packed, tuple) or not packed or not hasattr(packed[0], "shape"):
+            raise ValueError("Invalid packed classifier tensor tuple in quantized checkpoint.")
+        cls_shape = tuple(int(d) for d in packed[0].shape)
+    else:
+        raise ValueError("Checkpoint state_dict is missing classifier weight tensor.")
+
+    expected_cls_shape = (num_classes, conv_channels[-1])
+    if cls_shape != expected_cls_shape:
+        raise ValueError(
+            f"Checkpoint classifier geometry mismatch: state_dict shape {cls_shape} "
+            f"does not match expected {expected_cls_shape}."
+        )
+
+    return arch_config
 
 
 class StageArtifactManager:
@@ -63,7 +188,7 @@ class StageArtifactManager:
         seed: int | None = None,
         extra: dict[str, Any] | None = None,
     ) -> Path:
-        """Persist a stage checkpoint containing weights, architecture metadata, and metrics.
+        """Persist a stage checkpoint containing schema version, weights, and metadata.
 
         Args:
             filename: Checkpoint filename (e.g., ``base_model.pth``).
@@ -80,6 +205,7 @@ class StageArtifactManager:
         out_path = self.checkpoint_path(filename)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
             "stage": stage,
             "model_state_dict": model_state_dict,
             "arch_config": model_config,

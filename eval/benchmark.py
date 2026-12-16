@@ -34,6 +34,7 @@ from utils.training import evaluate_classifier, load_model_from_checkpoint
 
 _stage3 = importlib.import_module("stages.3_quantize_qat")
 load_quantized_model_from_checkpoint = _stage3.load_quantized_model_from_checkpoint
+_FLOAT32_DTYPE: np.dtype[Any] = np.dtype(np.float32)
 
 logger = logging.getLogger("edge_compress.benchmark")
 
@@ -75,7 +76,7 @@ def measure_cpu_latency_ms(
 def evaluate_onnx_classifier(
     onnx_path: Path,
     data_loader: Any,
-    input_dtype: np.dtype[Any] = np.dtype(np.float32),
+    input_dtype: np.dtype[Any] = _FLOAT32_DTYPE,
 ) -> dict[str, float]:
     """Evaluate a static batch-1 ONNX classifier sample-by-sample with ORT."""
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
@@ -101,7 +102,7 @@ def evaluate_onnx_classifier(
 def measure_onnx_latency_ms(
     onnx_path: Path,
     input_shape: tuple[int, ...],
-    input_dtype: np.dtype[Any] = np.dtype(np.float32),
+    input_dtype: np.dtype[Any] = _FLOAT32_DTYPE,
     warmup_runs: int = 20,
     timed_runs: int = 200,
 ) -> dict[str, float]:
