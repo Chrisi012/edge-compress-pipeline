@@ -76,6 +76,7 @@ class PercentileObserver(HistogramObserver):
         quant_min: int | None = None,
         quant_max: int | None = None,
         factory_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init__(
             bins=bins,
@@ -85,6 +86,7 @@ class PercentileObserver(HistogramObserver):
             quant_min=quant_min,
             quant_max=quant_max,
             factory_kwargs=factory_kwargs,
+            **kwargs,
         )
         if not (0.0 <= lower_percentile < upper_percentile <= 1.0):
             raise ValueError("Percentile bounds must satisfy 0 <= lower < upper <= 1")
