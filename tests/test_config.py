@@ -30,13 +30,17 @@ def test_load_and_validate_imu_esp32_config() -> None:
     assert cfg["stages"]["quantize_qat"]["ptq"]["observer"] == "histogram"
 
 
-def test_load_and_validate_gpu_sbc_stub_config() -> None:
-    """Future GPU SBC stub config must follow the schema with all stages disabled."""
+def test_load_and_validate_gpu_sbc_config() -> None:
+    """Active GPU SBC config must validate cleanly for 2D vision TensorRT/ONNX runs."""
     cfg = load_config(REPO_ROOT / "configs" / "gpu_sbc.yaml")
     validate_config(cfg)
+    assert cfg["target"]["name"] == "gpu_sbc"
     assert cfg["target"]["runtime"] == "tensorrt"
-    assert all(not stage["enabled"] for stage in cfg["stages"].values())
-    assert cfg["benchmark"]["enabled"] is False
+    assert cfg["model"]["architecture"] == "edge_vision_2d_cnn"
+    assert all(stage["enabled"] for stage in cfg["stages"].values())
+    assert cfg["stages"]["export_edge"]["export_tflite_int8"] is False
+    assert cfg["stages"]["export_edge"]["generate_c_array"] is False
+    assert cfg["benchmark"]["enabled"] is True
 
 
 def test_validate_config_rejects_malformed_configs() -> None:
