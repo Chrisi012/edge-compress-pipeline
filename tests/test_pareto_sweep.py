@@ -121,3 +121,50 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
     assert "0% (FP32 Base)" in md_txt
     assert "50%" in md_txt
     assert "85%" in md_txt
+
+
+def test_pareto_sweep_supports_gpu_sbc_target(tmp_path: Path) -> None:
+    """Pareto sweep must handle gpu_sbc 2D configs and reject unknown targets loudly."""
+    import pytest
+
+    cfg: dict[str, Any] = copy.deepcopy(load_config(REPO_ROOT / "configs" / "gpu_sbc.yaml"))
+    cfg["experiment"]["name"] = "pareto_gpu_smoke"
+    cfg["experiment"]["artifacts_dir"] = str(tmp_path)
+    cfg["dataset"]["splits"] = {
+        "train": 160,
+        "val": 40,
+        "calibration": 32,
+        "test": 60,
+    }
+    cfg["dataset"]["dataloader"]["batch_size"] = 32
+    cfg["stages"]["train_base"]["epochs"] = 2
+    cfg["stages"]["retrain"]["epochs"] = 2
+    cfg["stages"]["quantize_qat"]["ptq"]["calibration_batches"] = 1
+    cfg["stages"]["quantize_qat"]["qat"]["epochs"] = 2
+    cfg["stages"]["quantize_qat"]["qat"]["freeze_bn_after_epoch"] = 1
+    cfg["stages"]["quantize_qat"]["qat"]["freeze_observer_after_epoch"] = 1
+
+    bad_cfg = copy.deepcopy(cfg)
+    bad_cfg["target"]["name"] = "unknown_mcu"
+    with pytest.raises(ValueError, match="Unsupported Pareto sweep target"):
+        run_pareto_sweep(cfg=bad_cfg, ratios=(0.50,), plot_path=None)
+
+    plot_out = tmp_path / "pareto_gpu.png"
+    report = run_pareto_sweep(
+        cfg=cfg,
+        ratios=(0.50, 0.75),
+        round_to=4,
+        min_channels=8,
+        plot_path=plot_out,
+    )
+    assert report["target"] == "gpu_sbc"
+    assert len(report["points"]) == 2
+    p50, p75 = report["points"]
+    assert all(c >= 8 for c in p75["channels"])
+    assert p75["params"] < p50["params"] < report["baseline_fp32"]["params"]
+    assert p75["macs"] < p50["macs"] < report["baseline_fp32"]["macs"]
+    assert "onnx_int8_qdq_kb" in p50
+    assert p50["deployed_size_kb"] == p50["onnx_int8_qdq_kb"]
+    assert plot_out.is_file()
+    assert plot_out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert "ONNX INT8 (KB)" in report["markdown_table"]
