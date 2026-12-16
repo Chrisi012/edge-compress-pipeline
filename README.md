@@ -1,5 +1,7 @@
 # edge-compress-pipeline
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A modular, reproducible PyTorch repository implementing an end-to-end Edge AI model compression and deployment workflow for resource-constrained microcontrollers (ESP32 / TFLM / ESP-DL) and future edge GPU SBCs.
 
 ## Workflow Overview
@@ -104,3 +106,7 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 - **`v0.1.0-foundations`**: Repository scaffolding, deterministic utilities, multi-target YAML configs, synthetic 6-axis IMU dataset (`T=128`, 5 classes + transient spikes), and TFLM-compatible `IMUNet` with MAC & peak SRAM estimator.
 - **`v0.2.0-esp32-pipeline`**: End-to-end compression workflow (Stage 0 FP32 baseline, Stage 1 DepGraph structured pruning, Stage 2 KD recovery, Stage 3 BN-folded PTQ + INT8 QAT, Stage 4 ONNX/TFLite/C-array export, and automated cross-stage benchmarking).
 - **`v0.3.0-pareto-sweep`**: Automated pruning/quantization Pareto stress-test sweep (`0.50`–`0.85`), `min_channels` safety guard, and 2-panel Pareto frontier visualization.
+
+## License
+
+This project is released under the MIT License — see [LICENSE](LICENSE) for full details.
