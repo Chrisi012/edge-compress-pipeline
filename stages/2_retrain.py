@@ -22,17 +22,18 @@ import logging
 from typing import Any
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
-from models.imu_net import IMUNet, profile_model
+from data import build_dataloaders
+from models import profile_model
 from utils.artifacts import StageArtifactManager
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
-    load_imunet_from_checkpoint,
+    load_model_from_checkpoint,
     resolve_device,
 )
 
@@ -85,18 +86,9 @@ def compute_kd_loss(
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
-    data_bundle: IMUDataBundle | None = None,
+    data_bundle: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute Stage 2 recovery fine-tuning with optional Knowledge Distillation.
-
-    Args:
-        cfg: Validated pipeline configuration dictionary.
-        artifact_mgr: Artifact manager bound to ``artifacts/<experiment_name>/``.
-        data_bundle: Optional prebuilt ``IMUDataBundle``.
-
-    Returns:
-        Dictionary of recovery accuracy, KD configuration, and footprint metrics.
-    """
+    """Execute Stage 2 recovery fine-tuning with optional Knowledge Distillation."""
     exp_cfg = cfg["experiment"]
     seed = int(exp_cfg["seed"])
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -117,8 +109,8 @@ def run(
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_imu_dataloaders(cfg)
-            model = load_imunet_from_checkpoint(ckpt, device=device)
+            bundle = data_bundle or build_dataloaders(cfg)
+            model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
             profile = profile_model(model, input_shape=bundle.input_shape)
             metrics = {
@@ -139,7 +131,7 @@ def run(
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    bundle = data_bundle or build_imu_dataloaders(cfg)
+    bundle = data_bundle or build_dataloaders(cfg)
 
     upstream_path = artifact_mgr.resolve_previous_checkpoint("retrain", cfg)
     if upstream_path is None:
@@ -147,7 +139,7 @@ def run(
             f"No upstream checkpoint found prior to 'retrain' in {artifact_mgr.experiment_dir}"
         )
     student_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location=device)
-    student = load_imunet_from_checkpoint(student_ckpt, device=device)
+    student = load_model_from_checkpoint(student_ckpt, device=device)
     pre_retrain_test = evaluate_classifier(student, bundle.test_loader, device=device)
 
     kd_cfg = stage_cfg.get("distillation", {})
@@ -155,7 +147,7 @@ def run(
     alpha = float(kd_cfg.get("alpha", 0.5)) if kd_enabled else 0.0
     temperature = float(kd_cfg.get("temperature", 4.0))
 
-    teacher: IMUNet | None = None
+    teacher: nn.Module | None = None
     if kd_enabled and alpha > 0.0:
         teacher_ckpt_name = str(cfg["stages"]["train_base"]["checkpoint_name"])
         if not artifact_mgr.checkpoint_exists(teacher_ckpt_name):
@@ -164,7 +156,7 @@ def run(
                 f"'{teacher_ckpt_name}' not found in {artifact_mgr.experiment_dir}"
             )
         teacher_ckpt = artifact_mgr.load_checkpoint(teacher_ckpt_name, map_location=device)
-        teacher = load_imunet_from_checkpoint(teacher_ckpt, device=device)
+        teacher = load_model_from_checkpoint(teacher_ckpt, device=device)
         teacher.eval()
         for param in teacher.parameters():
             param.requires_grad_(False)

@@ -46,13 +46,13 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
 
-from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
-from models.imu_net import IMUNet, build_imu_net, profile_model
+from data import build_dataloaders
+from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
-    load_imunet_from_checkpoint,
+    load_model_from_checkpoint,
 )
 
 logger = logging.getLogger("edge_compress.stage3_quantize_qat")
@@ -61,7 +61,7 @@ logger = logging.getLogger("edge_compress.stage3_quantize_qat")
 class PercentileObserver(HistogramObserver):
     """Histogram-based affine observer clipping outlier tails by CDF percentiles.
 
-    Prevents isolated MEMS transient spikes from expanding ``[r_min, r_max]``
+    Prevents isolated transient spikes from expanding ``[r_min, r_max]``
     and inflating the affine quantization scale ``S``.
     """
 
@@ -128,7 +128,7 @@ def _activation_observer_cls(observer_type: str) -> Any:
 
 
 def build_ptq_qconfig(observer_type: str = "histogram") -> QConfig:
-    """Construct eager-mode PTQ ``QConfig`` for INT8 MCU deployment (QNNPACK)."""
+    """Construct eager-mode PTQ ``QConfig`` for INT8 deployment."""
     act_obs_cls = _activation_observer_cls(observer_type)
     return QConfig(
         activation=act_obs_cls.with_args(
@@ -175,7 +175,7 @@ def build_qat_qconfig(observer_type: str = "histogram") -> QConfig:
 
 
 def calibrate_ptq(
-    fp32_model: IMUNet,
+    fp32_model: nn.Module,
     calibration_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
     observer_type: str = "histogram",
     calibration_batches: int = 4,
@@ -201,14 +201,16 @@ def calibrate_ptq(
 
 
 def extract_quant_params(int8_model: nn.Module) -> dict[str, Any]:
-    """Extract per-layer quantization scales, zero-points, and INT8 tensors."""
+    """Extract per-layer quantization scales, zero-points, and metadata (1D & 2D)."""
     blocks_meta: list[dict[str, Any]] = []
     for block in int8_model.blocks:
         conv = block.conv
         w_q = conv.weight()
         bias = conv.bias()
+        is_2d = w_q.ndim == 4
         blocks_meta.append(
             {
+                "conv_dim": 2 if is_2d else 1,
                 "in_channels": int(conv.in_channels),
                 "out_channels": int(conv.out_channels),
                 "kernel_size": int(conv.kernel_size[0]),
@@ -264,10 +266,10 @@ def extract_folded_fp32_state_dict(int8_model: nn.Module) -> dict[str, torch.Ten
     return folded
 
 
-def load_quantized_imunet_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Module:
-    """Reconstruct a converted INT8 ``IMUNet`` from ``quantized_qat.pth``.
+def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Module:
+    """Reconstruct a converted INT8 model (1D or 2D) from ``quantized_qat.pth``.
 
-    Applies the exact pruned ``arch_config``, fuses ``Conv1d + BatchNorm1d``,
+    Applies the exact pruned ``arch_config``, fuses ``Conv + BatchNorm``,
     prepares/converts the eager quantized graph for the saved backend, and loads
     the quantized ``state_dict()``.
     """
@@ -278,8 +280,10 @@ def load_quantized_imunet_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modu
     backend = str(extra.get("backend", "qnnpack"))
     observer = str(extra.get("observer", "histogram"))
 
+    if backend not in torch.backends.quantized.supported_engines:
+        backend = "qnnpack"
     torch.backends.quantized.engine = backend
-    model = build_imu_net(arch_config).cpu().eval()
+    model = build_model(arch_config).cpu().eval()
     model.fuse_model()
     model.qconfig = build_ptq_qconfig(observer)
     with warnings.catch_warnings():
@@ -290,10 +294,14 @@ def load_quantized_imunet_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modu
     return int8_model.eval()
 
 
+# Backwards-compatible alias for earlier Milestone 2 callers
+load_quantized_imunet_from_checkpoint = load_quantized_model_from_checkpoint
+
+
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
-    data_bundle: IMUDataBundle | None = None,
+    data_bundle: Any | None = None,
 ) -> dict[str, Any]:
     """Execute Stage 3 Conv+BN folding, PTQ comparison, and INT8 QAT."""
     exp_cfg = cfg["experiment"]
@@ -315,11 +323,11 @@ def run(
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_imu_dataloaders(cfg)
-            int8_model = load_quantized_imunet_from_checkpoint(ckpt)
+            bundle = data_bundle or build_dataloaders(cfg)
+            int8_model = load_quantized_model_from_checkpoint(ckpt)
             test_eval = evaluate_classifier(int8_model, bundle.test_loader, device="cpu")
             arch_cfg = ckpt.get("arch_config") or ckpt["model_config"]
-            profile = profile_model(build_imu_net(arch_cfg), input_shape=bundle.input_shape)
+            profile = profile_model(build_model(arch_cfg), input_shape=bundle.input_shape)
             metrics = {
                 "stage": "quantize_qat",
                 "arch_config": arch_cfg,
@@ -338,7 +346,7 @@ def run(
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    bundle = data_bundle or build_imu_dataloaders(cfg)
+    bundle = data_bundle or build_dataloaders(cfg)
 
     backend = str(stage_cfg.get("backend", "qnnpack"))
     if backend not in torch.backends.quantized.supported_engines:
@@ -356,9 +364,9 @@ def run(
             f"No upstream checkpoint found prior to 'quantize_qat' in {artifact_mgr.experiment_dir}"
         )
     upstream_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location="cpu")
-    fp32_model = load_imunet_from_checkpoint(upstream_ckpt, device="cpu")
+    fp32_model = load_model_from_checkpoint(upstream_ckpt, device="cpu")
     arch_config = fp32_model.export_architecture_config()
-    profile = profile_model(build_imu_net(arch_config), input_shape=bundle.input_shape)
+    profile = profile_model(build_model(arch_config), input_shape=bundle.input_shape)
 
     # Diagnostic PTQ comparison: MinMax (spike-sensitive) vs configured observer
     ptq_minmax = calibrate_ptq(

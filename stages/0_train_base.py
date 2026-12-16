@@ -27,13 +27,13 @@ import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
-from models.imu_net import build_imu_net, profile_model
+from data import build_dataloaders
+from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
-    load_imunet_from_checkpoint,
+    load_model_from_checkpoint,
     resolve_device,
 )
 
@@ -43,14 +43,14 @@ logger = logging.getLogger("edge_compress.stage0_train_base")
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
-    data_bundle: IMUDataBundle | None = None,
+    data_bundle: Any | None = None,
 ) -> dict[str, Any]:
     """Execute Stage 0 deterministic FP32 baseline training.
 
     Args:
         cfg: Validated pipeline configuration dictionary.
         artifact_mgr: Artifact manager bound to ``artifacts/<experiment_name>/``.
-        data_bundle: Optional prebuilt ``IMUDataBundle`` (reused across stages to
+        data_bundle: Optional prebuilt data bundle (reused across stages to
             avoid regenerating identical synthetic splits).
 
     Returns:
@@ -76,8 +76,8 @@ def run(
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_imu_dataloaders(cfg)
-            model = load_imunet_from_checkpoint(ckpt, device=device)
+            bundle = data_bundle or build_dataloaders(cfg)
+            model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
             profile = profile_model(model, input_shape=bundle.input_shape)
             metrics = {
@@ -98,8 +98,8 @@ def run(
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    bundle = data_bundle or build_imu_dataloaders(cfg)
-    model = build_imu_net(cfg).to(device)
+    bundle = data_bundle or build_dataloaders(cfg)
+    model = build_model(cfg).to(device)
 
     epochs = int(stage_cfg.get("epochs", 30))
     lr = float(stage_cfg.get("lr", 1.5e-3))
