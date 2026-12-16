@@ -391,6 +391,11 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
 
     sp_norm = exp_norm["sensor_params"]
     ts_norm = exp_norm["test_sample"]
+    assert ts_norm["sample_index"] == 0
+    assert ts_norm["ground_truth_class"] == int(bundle_norm.datasets["test"][0][1])
+    assert {"sensor_params.h", "test_sample.h", "model_data.cc", "model_data.h"} <= set(
+        exp_norm["artifact_sha256"]
+    )
     std_dict = bundle_norm.standardizer.to_dict()
     assert sp_norm["has_channel_standardizer"] is True
     assert np.allclose(sp_norm["mean"], std_dict["mean"], atol=1e-5)
@@ -441,6 +446,12 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
     assert "kHasChannelStandardizer = false;" in sensor_raw_txt
     assert "0.0f" in sensor_raw_txt
     assert "1.0f" in sensor_raw_txt
+
+    disabled = copy.deepcopy(cfg_norm)
+    disabled["stages"]["export_edge"]["enabled"] = False
+    (mgr_norm.experiment_dir / "sensor_params.h").write_text("stale", encoding="utf-8")
+    with pytest.raises(ValueError, match="Export provenance mismatch for sensor_params.h"):
+        stage4.run(disabled, mgr_norm, data_bundle=bundle_norm)
 
     # Explicit fallback test: remove 'standardizer' from quantized_qat.pth and remove base_fp32.pth
     isolated_root = tmp_path / "isolated_no_std"

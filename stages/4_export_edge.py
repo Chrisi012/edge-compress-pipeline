@@ -1558,72 +1558,6 @@ def _resolve_fp32_folded_state(
     }
 
 
-def _resolve_esp32_standardizer(
-    cfg: dict[str, Any],
-    artifact_mgr: StageArtifactManager,
-    extra: dict[str, Any],
-    exp_dir: Path,
-) -> dict[str, Any] | None:
-    """Resolve train-split z-score standardizer without pulling stale stats when disabled."""
-    if "standardizer" in extra:
-        return extra["standardizer"]
-    base_ckpt_name = str(
-        cfg.get("stages", {}).get("train_base", {}).get("checkpoint_name", "base_fp32.pth")
-    )
-    base_ckpt_path = exp_dir / base_ckpt_name
-    if base_ckpt_path.is_file():
-        base_ckpt = artifact_mgr.load_checkpoint(base_ckpt_name, map_location="cpu")
-        return base_ckpt.get("extra", {}).get("standardizer")
-    return None
-
-
-def _resolve_esp32_golden_sample(
-    cfg: dict[str, Any],
-    extra: dict[str, Any],
-    arch_config: dict[str, Any],
-    data_bundle: Any | None,
-) -> tuple[np.ndarray, int, int, Sequence[str] | None]:
-    """Resolve golden normalized ``(C, T)`` test window, label, index, and class names."""
-    class_names = (
-        list(data_bundle.class_names)
-        if data_bundle is not None and hasattr(data_bundle, "class_names")
-        else cfg.get("dataset", {}).get("class_names")
-    )
-    golden_meta = extra.get("golden_test_sample")
-    if isinstance(golden_meta, dict) and "window" in golden_meta:
-        return (
-            np.asarray(golden_meta["window"], dtype=np.float32),
-            int(golden_meta.get("label", 0)),
-            int(golden_meta.get("index", 0)),
-            class_names,
-        )
-
-    bundle = data_bundle
-    if bundle is None:
-        try:
-            bundle = build_dataloaders(cfg)
-        except (FileNotFoundError, ValueError, OSError):
-            bundle = None
-
-    if bundle is not None:
-        class_names = getattr(bundle, "class_names", class_names)
-        test_ds = bundle.datasets.get("test") if hasattr(bundle, "datasets") else None
-        if test_ds is not None and len(test_ds) > 0:
-            x0, y0 = test_ds[0]
-            return (
-                x0.detach().cpu().numpy().astype(np.float32),
-                int(y0),
-                0,
-                class_names,
-            )
-
-    seed = int(cfg.get("experiment", {}).get("seed", 42))
-    rng = np.random.default_rng(seed)
-    c_in = int(arch_config["in_channels"])
-    t_len = int(arch_config["window_length"])
-    return rng.normal(0.0, 1.0, size=(c_in, t_len)).astype(np.float32), 0, 0, class_names
-
-
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
@@ -1795,34 +1729,26 @@ def run(
             )
             export_metrics["c_array"] = c_info
 
-            standardizer_meta = _resolve_esp32_standardizer(
-                cfg=cfg,
-                artifact_mgr=artifact_mgr,
-                extra=extra,
-                exp_dir=exp_dir,
-            )
-            golden_window, golden_label, golden_index, class_names = (
-                _resolve_esp32_golden_sample(
-                    cfg=cfg,
-                    extra=extra,
-                    arch_config=arch_config,
-                    data_bundle=data_bundle,
-                )
-            )
+            # Use only the verified split. A fabricated or cherry-picked window
+            # would invalidate the firmware reference.
+            test_ds = data_bundle.datasets["test"]
+            if not len(test_ds):
+                raise ValueError("Firmware export requires a non-empty test split")
+            golden_window, golden_label = test_ds[0]
             sensor_params_info = generate_sensor_params_header(
                 header_path=exp_dir / "sensor_params.h",
                 arch_config=arch_config,
-                standardizer=standardizer_meta,
+                standardizer=extra.get("standardizer"),
                 dataset_type=cfg["dataset"]["type"],
                 sample_rate_hz=float(cfg["dataset"].get("sample_rate_hz", 100.0)),
                 sensor_axes=cfg["dataset"].get("sensor_axes", [1, 2, 3]),
-                class_names=class_names,
+                class_names=data_bundle.class_names,
             )
             test_sample_info = generate_test_sample_header(
                 header_path=exp_dir / "test_sample.h",
-                window_normalized=golden_window,
-                ground_truth_class=golden_label,
-                sample_index=golden_index,
+                window_normalized=golden_window.detach().cpu().numpy(),
+                ground_truth_class=int(golden_label),
+                sample_index=0,
                 tflite_bytes=tflite_bytes,
                 int8_model=int8_model,
                 quant_params=quant_params,
@@ -1840,7 +1766,10 @@ def run(
     export_metrics["artifact_sha256"] = {
         Path(item[key]).name: file_sha256(Path(item[key]))
         for item in export_metrics.values() if isinstance(item, dict)
-        for key in ("onnx_path", "tflite_path") if key in item
+        for key in (
+            "onnx_path", "tflite_path", "c_header_path", "c_source_path",
+            "sensor_params_header_path", "test_sample_header_path",
+        ) if key in item
     }
     artifact_mgr.save_metrics(metrics_name, export_metrics)
     return export_metrics

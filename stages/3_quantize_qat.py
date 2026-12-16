@@ -576,19 +576,6 @@ def run(
         else (bundle_std.to_dict() if bundle_std is not None else None)
     )
 
-    golden_test_sample: dict[str, Any] | None = None
-    test_ds = bundle.datasets.get("test") if hasattr(bundle, "datasets") else None
-    if test_ds is not None and len(test_ds) > 0:
-        first_x, _ = test_ds[0]
-        if isinstance(first_x, torch.Tensor) and first_x.ndim == 2:
-            chosen_idx = 0
-            chosen_x, chosen_y = test_ds[0]
-            golden_test_sample = {
-                "index": int(chosen_idx),
-                "label": int(chosen_y),
-                "window": chosen_x.detach().cpu().to(torch.float32).tolist(),
-            }
-
     extra_payload: dict[str, Any] = {
         "source_checkpoint": str(upstream_path),
         "backend": backend,
@@ -604,8 +591,6 @@ def run(
         "history": qat_history,
         "standardizer": standardizer_meta,
     }
-    if golden_test_sample is not None:
-        extra_payload["golden_test_sample"] = golden_test_sample
 
     ckpt_path = artifact_mgr.save_checkpoint(
         filename=ckpt_name,
