@@ -17,17 +17,19 @@ edge-compress-pipeline/
 ├── configs/
 │   ├── imu_esp32.yaml          # Active ESP32 / TFLM 1D IMU profile (synthetic stress-test)
 │   ├── imu_esp32_uci_har.yaml  # Active ESP32 / TFLM 1D IMU profile (real UCI-HAR)
-│   └── gpu_sbc.yaml            # Active Edge GPU / SBC 2D vision profile
+│   ├── gpu_sbc.yaml            # Active Edge GPU / SBC 2D vision profile (synthetic)
+│   └── gpu_sbc_eurosat.yaml    # Active Edge GPU / SBC 2D vision profile (real EuroSAT RGB)
 ├── data/
 │   ├── __init__.py             # Target-aware build_dataloaders(cfg) factory
 │   ├── imu_dataset.py          # Synthetic and subject-wise real 6-axis IMU loaders
-│   └── vision_dataset.py       # Synthetic 2D RGB generator + NumPy/NPZ loaders
+│   └── vision_dataset.py       # Synthetic 2D RGB generator + stratified EuroSAT/NPZ loaders
 ├── models/
 │   ├── __init__.py             # Target-aware build_model(cfg) factory
 │   ├── imu_net.py              # TFLM-compatible 1D-CNN (IMUNet)
 │   ├── profiler.py             # Target-agnostic MAC, params & peak SRAM profiler
 │   └── vision_net.py           # TensorRT/ONNX-friendly EdgeVisionNet 2D-CNN
 ├── scripts/
+│   ├── download_eurosat.py     # Checksum-verified downloader & NPZ packer for EuroSAT RGB
 │   └── download_uci_har.py     # SHA-256 verified downloader for the UCI HAR Dataset
 ├── stages/
 │   ├── __init__.py
@@ -53,6 +55,7 @@ edge-compress-pipeline/
 │   ├── test_ablation.py
 │   ├── test_benchmark_metrics.py
 │   ├── test_config.py
+│   ├── test_eurosat_config.py
 │   ├── test_gpu_sbc_pipeline.py
 │   ├── test_imu_dataset.py
 │   ├── test_imu_net.py
@@ -133,11 +136,12 @@ Automated **synthetic** 6-axis IMU (`5` classes with injected transient MEMS spi
 | :--- | :--- | :--- | :--- |
 | `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (Synthetic IMU) | Active |
 | `configs/imu_esp32_uci_har.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL (UCI-HAR Subject-Wise) | Active |
-| `configs/gpu_sbc.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`) | Active |
+| `configs/gpu_sbc.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`, Synthetic RGB) | Active |
+| `configs/gpu_sbc_eurosat.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`, EuroSAT RGB) | Active |
 
 ## Edge GPU / SBC Benchmark (`gpu_sbc_v1`)
 
-End-to-end 2D `(3, 32, 32)` RGB classification (10 classes with hot-pixel outlier spikes) using `configs/gpu_sbc.yaml` (`target_ratio=0.50`, `round_to=4`, `min_channels=8`, `fbgemm` + `percentile` observer, static `(1, 3, 32, 32)` ONNX exports):
+End-to-end 2D `(3, 32, 32)` RGB classification (10 synthetic classes with hot-pixel outlier spikes) using `configs/gpu_sbc.yaml` (`target_ratio=0.50`, `round_to=4`, `min_channels=8`, `fbgemm` + `percentile` observer, static `(1, 3, 32, 32)` ONNX exports):
 
 | Stage               | Channels      |   Params | Disk Size (KB / MB)                        |      MACs |   Peak Mem (KB) |   Test Acc (%) | Latency (ms)            |
 |---------------------|---------------|----------|--------------------------------------------|-----------|-----------------|----------------|-------------------------|
@@ -152,6 +156,32 @@ End-to-end 2D `(3, 32, 32)` RGB classification (10 classes with hot-pixel outlie
 **Key Takeaways:**
 - **Physical 2D compression with zero accuracy loss**: DepGraph structured pruning + Knowledge Distillation shrinks `EdgeVisionNet` from `94,762` to `24,346` params (`-74.3%`) and `2,581,760` to `701,056` MACs (`-72.8%`) while holding `99.50%` test accuracy across FP32, FP16, and INT8 QDQ ONNX graphs (`+0.17%` vs. `99.33%` base).
 - **Outlier-resilient calibration & compact ORT runtime**: Percentile activation calibration avoids a `5.72×` scale inflation from hot-pixel outliers (`minmax` `S=0.1094` vs. `percentile` `S=0.0191`), `model_fp16.onnx` compresses disk size to `49.88 KB` (`0.049 MB`), and `ONNX INT8 QDQ` lowers peak activation memory to `7.00 KB` with zero folded `BatchNormalization` nodes (`ort_max_abs_diff = 0.0`).
+
+## Real-World Vision Benchmark (EuroSAT RGB, 64×64 Stratified Split)
+
+Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 satellite dataset (`27,000` `(3, 64, 64)` images across `10` land-use classes, packed from Zenodo `EuroSAT_RGB.zip` with verified `MD5` / `SHA-256` checksums) using `configs/gpu_sbc_eurosat.yaml` (`seed = 42`, `target_ratio = 0.50`, `round_to = 4`, `min_channels = 8`, `fbgemm` + `percentile` observer, static `(1, 3, 64, 64)` ONNX exports):
+
+- **Strict Stratified Split & Zero Leakage**: `18,900` images for training, `2,700` for validation, `1,350` for PTQ calibration, and `4,050` unseen images for test evaluation, with per-channel RGB standardization fit strictly on the training split.
+- **Reproducibility**:
+
+```bash
+.venv/bin/python scripts/download_eurosat.py
+.venv/bin/python run_pipeline.py --config configs/gpu_sbc_eurosat.yaml
+```
+
+| Stage               | Channels           |   Params | Disk Size (KB / MB)                        |       MACs |   Peak Mem (KB) |   Test Acc (%) |   Macro-F1 (%) | Latency (ms)            |
+|---------------------|--------------------|----------|--------------------------------------------|------------|-----------------|----------------|----------------|-------------------------|
+| FP32 Base           | [32, 64, 128, 256] |  391,466 | 1542.96 KB / 1.507 MB (base_fp32.pth)      | 15,043,072 |             192 |          94.12 |          93.89 | 1.290 (pytorch_cpu)     |
+| Pruned              | [16, 32, 64, 128]  |   98,970 | 397.80 KB / 0.389 MB (pruned_model.pth)    |  3,982,592 |             112 |          18.79 |          10.08 | 0.804 (pytorch_cpu)     |
+| Retrained           | [16, 32, 64, 128]  |   98,970 | 399.02 KB / 0.390 MB (retrained_model.pth) |  3,982,592 |             112 |          93.26 |          93.04 | 0.812 (pytorch_cpu)     |
+| INT8 Quantized      | [16, 32, 64, 128]  |   98,970 | 496.41 KB / 0.485 MB (quantized_qat.pth)   |  3,982,592 |              28 |          92.69 |          92.47 | 0.688 (pytorch_cpu)     |
+| ONNX FP32 (ORT)     | [16, 32, 64, 128]  |   98,970 | 388.92 KB / 0.380 MB (model_fp32.onnx)     |  3,982,592 |             112 |          93.26 |          93.04 | 0.090 (onnxruntime_cpu) |
+| ONNX FP16 (ORT)     | [16, 32, 64, 128]  |   98,970 | 196.07 KB / 0.192 MB (model_fp16.onnx)     |  3,982,592 |              56 |          93.23 |          93.02 | 0.158 (onnxruntime_cpu) |
+| ONNX INT8 QDQ (ORT) | [16, 32, 64, 128]  |   98,970 | 393.47 KB / 0.384 MB (model_int8_qdq.onnx) |  3,982,592 |              28 |          93.53 |          93.29 | 0.288 (onnxruntime_cpu) |
+
+**Key Takeaways:**
+- **Real-world 2D compression with `< 0.6%` accuracy loss**: DepGraph 50% channel pruning (`[32, 64, 128, 256] -> [16, 32, 64, 128]`) + KD recovery + INT8 QAT reduces parameters by **74.7%** (`391,466 -> 98,970`), MACs by **73.5%** (`15,043,072 -> 3,982,592`), and peak activation memory by **85.4%** (`192.00 KB -> 28.00 KB`) while reaching **93.53% Test Accuracy** (**93.29% Macro-F1**) on `ONNX INT8 QDQ (ORT)` across `4,050` unseen stratified test images (`-0.59%` vs. `94.12%` FP32 Base).
+- **Percentile calibration & ONNX Runtime parity**: Percentile PTQ outperforms MinMax PTQ before QAT (**92.30%** vs. **91.53%**, avoiding a `1.19×` input scale inflation from outlier bright pixels: `minmax` `S=0.0313` vs. `percentile` `S=0.0263`). All static `(1, 3, 64, 64)` ONNX exports pass `onnx.checker` with zero `BatchNormalization` nodes (`ort_max_abs_diff = 0.0` INT8 QDQ, `2.86e-6` FP32, `6.33e-3` FP16), with `model_fp16.onnx` cutting artifact disk size by **87.3%** (`196.07 KB` vs. `1542.96 KB` `base_fp32.pth`).
 
 ## Quickstart
 
@@ -180,8 +210,12 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 # 6. Run automated Pareto pruning & quantization stress-test sweep (ESP32)
 .venv/bin/python -m eval.pareto_sweep --config configs/imu_esp32.yaml
 
-# 7. Run full Edge GPU / SBC 2D vision compression & FP32/FP16/QDQ ONNX pipeline
+# 7. Run full Edge GPU / SBC 2D vision compression & FP32/FP16/QDQ ONNX pipeline (synthetic)
 .venv/bin/python run_pipeline.py --config configs/gpu_sbc.yaml
+
+# 8. Download EuroSAT RGB (checksum-verified) and run real 2D vision benchmark
+.venv/bin/python scripts/download_eurosat.py
+.venv/bin/python run_pipeline.py --config configs/gpu_sbc_eurosat.yaml
 ```
 
 For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for repository invariants, artifact paths, and verification commands.
@@ -201,12 +235,12 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 ## Measurement Methodology
 
 - **Analytical Compute & Peak Activation SRAM (`models/profiler.py`)**: Parameter counts, exact Multiply-Accumulate operations (`MACs`), and peak activation memory are evaluated deterministically via forward hooks on a structural FP32 instance built from the saved `arch_config` (since converted `torch.ao.nn.quantized` modules pack weights out of standard `nn.Parameters`). Peak SRAM follows a conservative ping-pong adjacent-buffer model: $\max_l (\text{numel}(x_l) + \text{numel}(y_l)) \times \text{dtype\_bytes}$, isolating tensor arena scaling without TFLM allocator fragmentation or runtime descriptor overhead.
-- **Artifact Disk / Flash Footprint**: Stage 0–2 entries measure serialized `.pth` checkpoints; ESP32 Stage 4 measures the exported INT8 `model_int8.tflite` FlatBuffer (`TFL3`) and its aligned C byte-array length; GPU/SBC Stage 4 reports both `.pth` checkpoints and static `(1, 3, 32, 32)` `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` file sizes in KB/MB.
+- **Artifact Disk / Flash Footprint**: Stage 0–2 entries measure serialized `.pth` checkpoints; ESP32 Stage 4 measures the exported INT8 `model_int8.tflite` FlatBuffer (`TFL3`) and its aligned C byte-array length; GPU/SBC Stage 4 reports both `.pth` checkpoints and static `(1, 3, H, W)` (`(1, 3, 32, 32)` or `(1, 3, 64, 64)`) `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` file sizes in KB/MB.
 - **Latency Benchmarking**: Reported latencies measure single-sample (`batch_size=1`) host CPU execution in PyTorch (`eval.benchmark`) or ONNX Runtime `CPUExecutionProvider` after warmup. They provide reproducible relative speedups on this host rather than physical ESP32 microcontroller cycles or Jetson TensorRT GPU inference timings.
 
 ## Limitations
 
-- **Synthetic Vision & Single-Seed Real IMU Validation**: Subject-wise validation on the real 30-subject UCI-HAR IMU dataset is documented above (`89.15%` LiteRT INT8 accuracy across `2,047` unseen-subject test windows). Built-in synthetic generators remain used for the ESP32 Pareto stress-test (`5` IMU classes with injected spikes) and Edge GPU/SBC 2D vision (`10` RGB classes with hot-pixel outliers), while external real vision datasets (e.g., CIFAR-10) remain future work.
+- **Real Benchmark Scope & Remaining Synthetic Stress-Tests**: Real-data validation now covers both hardware targets — 30-subject UCI-HAR IMU (`89.15%` LiteRT INT8 single-seed and `89.12 ± 1.36%` 3-seed PyTorch INT8 across `2,047` unseen-subject test windows) and 10-class EuroSAT RGB satellite imagery (`93.53%` ONNX INT8 QDQ across `4,050` unseen stratified test images). Built-in synthetic generators remain used for fast CI checks and extreme ESP32 Pareto sweeps (`5` IMU classes and `10` `(3, 32, 32)` RGB classes), while multi-resolution datasets (e.g., CIFAR-10 / ImageNet) remain future work.
 - **Host-Only Latency & No On-Device Power/Cycle Telemetry**: Physical ESP32-S3 / TFLM runtime latency, peak C++ `arena_used_bytes()`, power draw, and Jetson Orin Nano `trtexec` FP16/INT8 timings are outside this VM's hardware scope and must be profiled on target boards.
 - **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
