@@ -82,6 +82,7 @@ class StageArtifactManager:
         payload: dict[str, Any] = {
             "stage": stage,
             "model_state_dict": model_state_dict,
+            "arch_config": model_config,
             "model_config": model_config,
             "metrics": metrics or {},
             "seed": seed,
