@@ -1,0 +1,20 @@
+# Core deep learning and scientific computing
+# For CPU-only environments, install torch first from:
+#   https://download.pytorch.org/whl/cpu
+torch>=2.2.0
+numpy>=1.26.0
+PyYAML>=6.0.1
+scipy>=1.12.0
+
+# Structured physical channel pruning (Stage 1)
+torch-pruning>=1.4.0
+
+# Edge export & runtime verification (Stage 4 / Benchmarking)
+# Note: INT8 TFLite conversion in Stage 4 may use additional conversion extras
+# (e.g., onnx2tf / ai-edge-litert / tensorflow-cpu) added in Stage 4.
+onnx>=1.16.0
+onnxruntime>=1.18.0
+
+# Reporting & testing
+tabulate>=0.9.0
+pytest>=8.0.0
