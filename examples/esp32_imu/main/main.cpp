@@ -21,6 +21,7 @@
 #define USE_LIVE_MPU6050 0
 
 #if USE_LIVE_MPU6050
+#include "imu_preprocessing.h"
 #include "mpu6050_i2c.h"
 #endif
 
@@ -74,6 +75,16 @@ bool ValidateTensorShapes(const TfLiteTensor* input,
 bool RunGoldenParityCheck(tflite::MicroInterpreter& interpreter,
                           TfLiteTensor* input,
                           const TfLiteTensor* output) {
+  if (input->params.scale != kTestSampleInputScale ||
+      output->params.scale != kTestSampleOutputScale ||
+      input->params.zero_point != kTestSampleInputZeroPoint ||
+      output->params.zero_point != kTestSampleOutputZeroPoint) {
+    ESP_LOGE(kTag, "Model quantization differs from golden sample");
+    return false;
+  }
+  if (!kGoldenFromLiteRT) {
+    ESP_LOGW(kTag, "Golden logits use PyTorch fallback, regenerate with LiteRT for deployment");
+  }
   std::memcpy(input->data.int8, kTestSampleInputInt8,
               sizeof(kTestSampleInputInt8));
 
@@ -101,6 +112,10 @@ bool RunGoldenParityCheck(tflite::MicroInterpreter& interpreter,
            kClassNames[kTestSampleExpectedClass], predicted_class,
            kClassNames[predicted_class], max_abs_diff);
 
+  if (kGoldenFromLiteRT && max_abs_diff > 1) {
+    ESP_LOGE(kTag, "Golden logits exceed one quantization step");
+    return false;
+  }
   if (predicted_class != kTestSampleExpectedClass) {
     ESP_LOGE(kTag, "Golden class mismatch: expected %d, got %d",
              kTestSampleExpectedClass, predicted_class);
@@ -207,25 +222,29 @@ extern "C" void app_main(void) {
 
   const float input_scale = input->params.scale;
   const int32_t input_zp = input->params.zero_point;
+  constexpr TickType_t period = static_cast<TickType_t>(configTICK_RATE_HZ / kSampleRateHz);
+  static_assert(period > 0 && period * kSampleRateHz == configTICK_RATE_HZ,
+                "FreeRTOS tick rate must support the model sample rate exactly");
+  TickType_t wake_time = xTaskGetTickCount();
+  esp32_imu::ImuPreprocessor preprocess;
 
   while (true) {
     for (int t = 0; t < kWindowLength;) {
+      vTaskDelayUntil(&wake_time, period);
       esp32_imu::ImuSample sample{};
       if (imu.ReadSample(sample) != ESP_OK) {
         ESP_LOGW(kTag, "MPU-6050 read error at t=%d", t);
-        vTaskDelay(pdMS_TO_TICKS(10));
+        t = 0;
+        wake_time = xTaskGetTickCount();
+        preprocess = esp32_imu::ImuPreprocessor{};
         continue;
       }
       const float raw_channels[kInputChannels] = {
           sample.ax, sample.ay, sample.az, sample.gx, sample.gy, sample.gz,
       };
-      for (int c = 0; c < kInputChannels; ++c) {
-        const float norm = NormalizeSensorChannel(raw_channels[c], c);
-        input->data.int8[t * kInputChannels + c] =
-            QuantizeNormalizedToInt8(norm, input_scale, input_zp);
-      }
+      preprocess.Convert(raw_channels, input->data.int8 + t * kInputChannels,
+                         input_scale, input_zp);
       ++t;
-      vTaskDelay(pdMS_TO_TICKS(20));  // ~50 Hz sampling
     }
 
     const int64_t t0 = esp_timer_get_time();

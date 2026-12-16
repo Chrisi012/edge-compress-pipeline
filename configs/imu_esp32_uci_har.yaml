@@ -27,6 +27,7 @@ dataset:
   num_channels: 6            # [body_acc_x, body_acc_y, body_acc_z, body_gyro_x, body_gyro_y, body_gyro_z]
   window_length: 128         # T = 128 samples (2.56 s at 50 Hz)
   sample_rate_hz: 50.0
+  sensor_axes: [1, 2, 3]   # Signed MPU axes mapped to training X/Y/Z (right-handed)
   num_classes: 6
   class_names:
     - walking

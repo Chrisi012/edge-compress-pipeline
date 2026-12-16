@@ -558,17 +558,6 @@ def run(
         if isinstance(first_x, torch.Tensor) and first_x.ndim == 2:
             chosen_idx = 0
             chosen_x, chosen_y = test_ds[0]
-            scan_limit = min(len(test_ds), 32)
-            final_int8_model.eval()
-            with torch.no_grad():
-                for cand_idx in range(scan_limit):
-                    cand_x, cand_y = test_ds[cand_idx]
-                    cand_logits = final_int8_model(cand_x.unsqueeze(0).cpu())
-                    if int(cand_logits.argmax(dim=1).item()) == int(cand_y):
-                        chosen_idx = cand_idx
-                        chosen_x = cand_x
-                        chosen_y = cand_y
-                        break
             golden_test_sample = {
                 "index": int(chosen_idx),
                 "label": int(chosen_y),
