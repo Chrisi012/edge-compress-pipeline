@@ -4,6 +4,27 @@ version = "0.8.0"
 description = "Modular, reproducible PyTorch pipeline for Edge AI model compression and deployment"
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = [
+    "torch==2.15.0",
+    "numpy==2.5.5",
+    "PyYAML==6.0.5",
+    "scipy==1.18.1",
+    "Pillow==13.0.0",
+    "torch-pruning==1.6.1",
+    "onnx==1.23.2",
+    "onnxruntime==1.32.0",
+    "tflite==2.18.0",
+    "flatbuffers==26.12.11",
+    "ai-edge-litert==2.4.1; sys_platform == 'linux'",
+    "tabulate==0.10.0",
+    "matplotlib==3.11.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.5",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
