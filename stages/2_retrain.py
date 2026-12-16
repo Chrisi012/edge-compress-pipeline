@@ -258,6 +258,14 @@ def run(
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
     }
 
+    student_extra = student_ckpt.get("extra", {})
+    bundle_std = getattr(bundle, "standardizer", None)
+    standardizer_meta = (
+        student_extra["standardizer"]
+        if "standardizer" in student_extra
+        else (bundle_std.to_dict() if bundle_std is not None else None)
+    )
+
     ckpt_path = artifact_mgr.save_checkpoint(
         filename=ckpt_name,
         model_state_dict={k: v.cpu() for k, v in student.state_dict().items()},
@@ -267,6 +275,7 @@ def run(
         seed=seed,
         extra={
             "source_checkpoint": str(upstream_path),
+            "standardizer": standardizer_meta,
             "distillation": {
                 "enabled": kd_enabled and alpha > 0.0,
                 "alpha": alpha,

@@ -541,6 +541,54 @@ def run(
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
     }
 
+    upstream_extra = upstream_ckpt.get("extra", {})
+    bundle_std = getattr(bundle, "standardizer", None)
+    standardizer_meta = (
+        upstream_extra["standardizer"]
+        if "standardizer" in upstream_extra
+        else (bundle_std.to_dict() if bundle_std is not None else None)
+    )
+
+    golden_test_sample: dict[str, Any] | None = None
+    test_ds = bundle.datasets.get("test") if hasattr(bundle, "datasets") else None
+    if test_ds is not None and len(test_ds) > 0:
+        first_x, _ = test_ds[0]
+        if isinstance(first_x, torch.Tensor) and first_x.ndim == 2:
+            chosen_idx = 0
+            chosen_x, chosen_y = test_ds[0]
+            scan_limit = min(len(test_ds), 32)
+            final_int8_model.eval()
+            with torch.no_grad():
+                for cand_idx in range(scan_limit):
+                    cand_x, cand_y = test_ds[cand_idx]
+                    cand_logits = final_int8_model(cand_x.unsqueeze(0).cpu())
+                    if int(cand_logits.argmax(dim=1).item()) == int(cand_y):
+                        chosen_idx = cand_idx
+                        chosen_x = cand_x
+                        chosen_y = cand_y
+                        break
+            golden_test_sample = {
+                "index": int(chosen_idx),
+                "label": int(chosen_y),
+                "window": chosen_x.detach().cpu().to(torch.float32).tolist(),
+            }
+
+    extra_payload: dict[str, Any] = {
+        "source_checkpoint": str(upstream_path),
+        "backend": backend,
+        "requested_backend": requested_backend,
+        "observer": observer_type,
+        "qat_enabled": qat_enabled,
+        "best_epoch": best_epoch,
+        "ptq_comparison": ptq_comparison,
+        "quant_params": quant_params,
+        "folded_fp32_state_dict": folded_fp32_sd,
+        "history": qat_history,
+        "standardizer": standardizer_meta,
+    }
+    if golden_test_sample is not None:
+        extra_payload["golden_test_sample"] = golden_test_sample
+
     ckpt_path = artifact_mgr.save_checkpoint(
         filename=ckpt_name,
         model_state_dict=final_int8_model.state_dict(),
@@ -548,18 +596,7 @@ def run(
         stage="quantize_qat",
         metrics=ckpt_metrics,
         seed=seed,
-        extra={
-            "source_checkpoint": str(upstream_path),
-            "backend": backend,
-            "requested_backend": requested_backend,
-            "observer": observer_type,
-            "qat_enabled": qat_enabled,
-            "best_epoch": best_epoch,
-            "ptq_comparison": ptq_comparison,
-            "quant_params": quant_params,
-            "folded_fp32_state_dict": folded_fp32_sd,
-            "history": qat_history,
-        },
+        extra=extra_payload,
     )
     disk_size_kb = ckpt_path.stat().st_size / 1024.0
 

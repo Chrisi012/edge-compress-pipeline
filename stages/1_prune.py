@@ -250,6 +250,14 @@ def run(
         "peak_sram_kb_int8": after_profile.peak_sram_kb_int8,
     }
 
+    upstream_extra = upstream_ckpt.get("extra", {})
+    bundle_std = getattr(bundle, "standardizer", None)
+    standardizer_meta = (
+        upstream_extra["standardizer"]
+        if "standardizer" in upstream_extra
+        else (bundle_std.to_dict() if bundle_std is not None else None)
+    )
+
     ckpt_path = artifact_mgr.save_checkpoint(
         filename=ckpt_name,
         model_state_dict={k: v.cpu() for k, v in pruned_model.state_dict().items()},
@@ -260,6 +268,7 @@ def run(
         extra={
             "source_checkpoint": str(upstream_path),
             "before_arch_config": before_arch,
+            "standardizer": standardizer_meta,
             "pruning_config": {
                 "method": method,
                 "target_ratio": target_ratio,
