@@ -73,12 +73,22 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"target.{budget_key} must be a positive number")
 
     dataset = cfg["dataset"]
-    for key in ("num_channels", "window_length", "num_classes"):
+    for key in ("num_channels", "num_classes"):
         val = dataset.get(key)
         if not isinstance(val, int) or val <= 0:
             raise ValueError(f"dataset.{key} must be a positive integer")
     if dataset["num_classes"] < 2:
         raise ValueError("dataset.num_classes must be at least 2")
+
+    ds_type = str(dataset.get("type", "synthetic_imu")).lower()
+    if ds_type == "synthetic_vision":
+        img_sz = dataset.get("image_size")
+        if not isinstance(img_sz, int) or img_sz <= 0:
+            raise ValueError("dataset.image_size must be a positive integer")
+    else:
+        win_len = dataset.get("window_length")
+        if not isinstance(win_len, int) or win_len <= 0:
+            raise ValueError("dataset.window_length must be a positive integer")
 
     splits = dataset.get("splits")
     if not isinstance(splits, dict):
@@ -103,7 +113,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
             f"dataset.num_classes ({dataset['num_classes']})"
         )
 
-    if arch == "imu_1d_cnn":
+    if arch in ("imu_1d_cnn", "edge_vision_2d_cnn"):
         conv_channels = model.get("conv_channels")
         kernel_sizes = model.get("kernel_sizes")
         strides = model.get("strides")
@@ -115,7 +125,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
             and len(conv_channels) == len(kernel_sizes) == len(strides)
         ):
             raise ValueError(
-                "imu_1d_cnn requires non-empty conv_channels, kernel_sizes, and strides "
+                f"{arch} requires non-empty conv_channels, kernel_sizes, and strides "
                 "lists of equal length"
             )
         for name, seq in (

@@ -22,46 +22,46 @@ import torch
 import torch.nn as nn
 import torch_pruning as tp
 
-from data.imu_dataset import IMUDataBundle, build_imu_dataloaders
-from models.imu_net import IMUNet, profile_model
+from data import build_dataloaders
+from models import profile_model
 from utils.artifacts import StageArtifactManager
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
-    load_imunet_from_checkpoint,
+    load_model_from_checkpoint,
     resolve_device,
 )
 
 logger = logging.getLogger("edge_compress.stage1_prune")
 
 
-def prune_imunet(
-    model: IMUNet,
+def prune_model(
+    model: nn.Module,
     target_ratio: float,
     method: str = "structured_l1",
     iterative_steps: int = 2,
     round_to: int = 4,
     min_channels: int = 4,
-    input_shape: tuple[int, int, int] = (1, 6, 128),
+    input_shape: tuple[int, ...] = (1, 6, 128),
     protect_input_channels: bool = True,
     protect_output_logits: bool = True,
-) -> IMUNet:
-    """Physically prune structured channels from ``IMUNet`` using ``DepGraph``.
+) -> nn.Module:
+    """Physically prune structured channels from 1D or 2D CNNs using ``DepGraph``.
 
     Args:
-        model: Pretrained ``IMUNet`` instance modified in-place and returned.
+        model: Pretrained ``IMUNet`` or ``EdgeVisionNet`` modified in-place.
         target_ratio: Fraction of prunable channels to remove in ``(0.0, 0.95)``.
         method: Channel ranking norm (``"structured_l1"`` or ``"structured_l2"``).
         iterative_steps: Number of incremental pruning steps to reach ``target_ratio``.
-        round_to: Hardware channel alignment multiple (e.g., 4 for ESP-DL SIMD).
-        min_channels: Minimum surviving output channels per ``Conv1d`` block so
+        round_to: Hardware channel alignment multiple (e.g., 4 for ESP-DL/Tensor Cores).
+        min_channels: Minimum surviving output channels per Conv block so
             extreme ratios never collapse a layer to zero channels.
-        input_shape: Static dummy input tensor shape ``(1, C_in, T)``.
+        input_shape: Static dummy input tensor shape ``(1, C_in, T)`` or ``(1, C_in, H, W)``.
         protect_input_channels: Verify input channel count remains untouched.
         protect_output_logits: Exclude ``model.classifier`` output logits from pruning.
 
     Returns:
-        Physically narrowed ``IMUNet`` with reduced channel widths.
+        Physically narrowed model with reduced channel widths.
     """
     if not (0.0 < float(target_ratio) < 0.95):
         raise ValueError(f"target_ratio must be in (0.0, 0.95), got {target_ratio}")
@@ -138,21 +138,16 @@ def prune_imunet(
     return model
 
 
+# Backwards-compatible alias for earlier Milestone 2 callers
+prune_imunet = prune_model
+
+
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
-    data_bundle: IMUDataBundle | None = None,
+    data_bundle: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute Stage 1 physical structured channel pruning.
-
-    Args:
-        cfg: Validated pipeline configuration dictionary.
-        artifact_mgr: Artifact manager bound to ``artifacts/<experiment_name>/``.
-        data_bundle: Optional prebuilt ``IMUDataBundle``.
-
-    Returns:
-        Dictionary recording before/after architecture widths, MACs, SRAM, and accuracy.
-    """
+    """Execute Stage 1 physical structured channel pruning."""
     exp_cfg = cfg["experiment"]
     seed = int(exp_cfg["seed"])
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -173,8 +168,8 @@ def run(
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
         else:
-            bundle = data_bundle or build_imu_dataloaders(cfg)
-            model = load_imunet_from_checkpoint(ckpt, device=device)
+            bundle = data_bundle or build_dataloaders(cfg)
+            model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
             profile = profile_model(model, input_shape=bundle.input_shape)
             metrics = {
@@ -195,7 +190,7 @@ def run(
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    bundle = data_bundle or build_imu_dataloaders(cfg)
+    bundle = data_bundle or build_dataloaders(cfg)
 
     upstream_path = artifact_mgr.resolve_previous_checkpoint("prune", cfg)
     if upstream_path is None:
@@ -203,7 +198,7 @@ def run(
             f"No upstream checkpoint found prior to 'prune' in {artifact_mgr.experiment_dir}"
         )
     upstream_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location=device)
-    model = load_imunet_from_checkpoint(upstream_ckpt, device=device)
+    model = load_model_from_checkpoint(upstream_ckpt, device=device)
 
     before_arch = model.export_architecture_config()
     before_profile = profile_model(model, input_shape=bundle.input_shape)
@@ -216,7 +211,7 @@ def run(
     protect_in = bool(stage_cfg.get("protect_input_channels", True))
     protect_out = bool(stage_cfg.get("protect_output_logits", True))
 
-    pruned_model = prune_imunet(
+    pruned_model = prune_model(
         model=model,
         target_ratio=target_ratio,
         method=method,

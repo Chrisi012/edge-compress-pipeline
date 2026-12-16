@@ -1,20 +1,17 @@
-"""Stage 4: Edge export to QDQ ONNX, INT8 TFLite FlatBuffer, and ESP32 C arrays.
+"""Stage 4: Edge export to QDQ/FP32/FP16 ONNX, INT8 TFLite FlatBuffer, and C arrays.
 
-Export Pipeline:
-    1. **Static QDQ ONNX (`model.onnx`)**:
-       Reconstructs a BatchNorm-folded graph with frozen ``FakeQuantize`` nodes
-       carrying the Stage 3 INT8 scales and zero-points, exports static-shape
-       ``(1, C_in, T)`` ONNX, checks graph validity via ``onnx.checker``, and
-       verifies numerical parity with ``onnxruntime``.
-    2. **INT8 TFLite FlatBuffer (`model_int8.tflite`)**:
-       Uses external ``ai_edge_torch`` / ``onnx2tf`` when available, or emits a
-       deterministic TFLite v3 (``TFL3``) INT8 FlatBuffer via ``flatbuffers``
-       storing OHWI ``int8`` weights, ``int32`` quantized biases
-       ``b_q = round(b / (S_in * S_w))``, NHWC shapes ``[1, 1, T, C]``, and
-       signed INT8 activation zero-points ``Z_tflm = Z_quint8 - 128``.
-    3. **ESP32 / TFLM C Source & Header (`model_data.cc`, `model_data.h`)**:
-       Emits ``alignas(16) const unsigned char <name>[]`` and
-       ``const unsigned int <name>_len`` ready for ``tflite::GetModel()``.
+Export Targets:
+    1. **MCU / ESP32 (`imu_1d_cnn`)**:
+       - Static ``(1, C_in, T)`` QDQ ONNX (`model.onnx`), checked via ``onnx.checker``
+         and verified with ``onnxruntime``.
+       - INT8 TFLite FlatBuffer (`model_int8.tflite`) via external tools or our
+         deterministic TFLite v3 (`TFL3`) FlatBuffer builder.
+       - ESP32 / TFLM C byte-array (`model_data.cc`, `model_data.h`).
+    2. **Edge GPU / SBC (`edge_vision_2d_cnn`)**:
+       - Static ``(1, C_in, H, W)`` BN-folded FP32 ONNX (`model_fp32.onnx`)
+         and FP16 ONNX (`model_fp16.onnx`) for TensorRT / ONNX Runtime FP16.
+       - Static ``(1, C_in, H, W)`` BN-folded QDQ INT8 ONNX (`model_int8_qdq.onnx`)
+         with zero ``BatchNormalization`` nodes, verified with ``onnx.checker`` and ORT.
 """
 
 from __future__ import annotations
@@ -37,11 +34,13 @@ from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
 from models.imu_net import compute_conv1d_output_length
 from utils.artifacts import StageArtifactManager
+from utils.training import load_model_from_checkpoint
 
 _stage3 = importlib.import_module("stages.3_quantize_qat")
 extract_folded_fp32_state_dict = _stage3.extract_folded_fp32_state_dict
 extract_quant_params = _stage3.extract_quant_params
-load_quantized_imunet_from_checkpoint = _stage3.load_quantized_imunet_from_checkpoint
+load_quantized_model_from_checkpoint = _stage3.load_quantized_model_from_checkpoint
+load_quantized_imunet_from_checkpoint = load_quantized_model_from_checkpoint
 
 logger = logging.getLogger("edge_compress.stage4_export_edge")
 
@@ -260,6 +259,313 @@ def export_onnx_qdq(
         "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
         "opset_version": int(opset_version),
         "op_types": op_types,
+        "ort_output_shape": [int(d) for d in ort_out.shape],
+        "ort_max_abs_diff": max_abs_diff,
+        "checker_passed": True,
+    }
+
+
+class _FoldedQDQBlock2d(nn.Module):
+    """BN-folded Conv2d + activation block with frozen QDQ FakeQuantize nodes."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        stride: int,
+        use_relu6: bool,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        weight_scale: float,
+        weight_zero_point: int,
+        output_scale: float,
+        output_zero_point: int,
+    ) -> None:
+        super().__init__()
+        self.weight_fq = _make_frozen_fake_quant(
+            scale=weight_scale,
+            zero_point=weight_zero_point,
+            quant_min=-128,
+            quant_max=127,
+            dtype=torch.qint8,
+            qscheme=torch.per_tensor_symmetric,
+        )
+        self.conv = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=kernel_size // 2,
+            bias=True,
+        )
+        with torch.no_grad():
+            self.conv.weight.copy_(weight)
+            self.conv.bias.copy_(bias)
+        self.act: nn.Module = nn.ReLU6() if use_relu6 else nn.ReLU()
+        self.act_fq = _make_frozen_fake_quant(
+            scale=output_scale,
+            zero_point=output_zero_point,
+            quant_min=0,
+            quant_max=255,
+            dtype=torch.quint8,
+            qscheme=torch.per_tensor_affine,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Transform ``(B, C_in, H, W)`` through fake-quantized Conv2d and activation."""
+        w_q = self.weight_fq(self.conv.weight)
+        out = nn.functional.conv2d(
+            x,
+            w_q,
+            self.conv.bias,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+        )
+        out = self.act(out)
+        return self.act_fq(out)
+
+
+class FoldedQDQVisionNet(nn.Module):
+    """Export-friendly BN-folded QDQ graph matching converted INT8 ``EdgeVisionNet``."""
+
+    def __init__(
+        self,
+        arch_config: dict[str, Any],
+        folded_state: dict[str, torch.Tensor],
+        quant_params: dict[str, Any],
+    ) -> None:
+        super().__init__()
+        self.in_fq = _make_frozen_fake_quant(
+            scale=quant_params["input_scale"],
+            zero_point=quant_params["input_zero_point"],
+            quant_min=0,
+            quant_max=255,
+            dtype=torch.quint8,
+            qscheme=torch.per_tensor_affine,
+        )
+
+        blocks: list[_FoldedQDQBlock2d] = []
+        use_relu6 = bool(arch_config.get("use_relu6", True))
+        for idx, b_meta in enumerate(quant_params["blocks"]):
+            blocks.append(
+                _FoldedQDQBlock2d(
+                    in_channels=int(b_meta["in_channels"]),
+                    out_channels=int(b_meta["out_channels"]),
+                    kernel_size=int(b_meta["kernel_size"]),
+                    stride=int(b_meta["stride"]),
+                    use_relu6=use_relu6,
+                    weight=folded_state[f"blocks.{idx}.conv.weight"],
+                    bias=folded_state[f"blocks.{idx}.conv.bias"],
+                    weight_scale=float(b_meta["weight_scale"]),
+                    weight_zero_point=int(b_meta["weight_zero_point"]),
+                    output_scale=float(b_meta["output_scale"]),
+                    output_zero_point=int(b_meta["output_zero_point"]),
+                )
+            )
+        self.blocks = nn.ModuleList(blocks)
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten(start_dim=1)
+
+        cls_meta = quant_params["classifier"]
+        self.cls_weight_fq = _make_frozen_fake_quant(
+            scale=float(cls_meta["weight_scale"]),
+            zero_point=int(cls_meta["weight_zero_point"]),
+            quant_min=-128,
+            quant_max=127,
+            dtype=torch.qint8,
+            qscheme=torch.per_tensor_symmetric,
+        )
+        self.classifier = nn.Linear(
+            int(cls_meta["in_features"]),
+            int(cls_meta["out_features"]),
+            bias=True,
+        )
+        with torch.no_grad():
+            self.classifier.weight.copy_(folded_state["classifier.weight"])
+            self.classifier.bias.copy_(folded_state["classifier.bias"])
+        self.cls_out_fq = _make_frozen_fake_quant(
+            scale=float(cls_meta["output_scale"]),
+            zero_point=int(cls_meta["output_zero_point"]),
+            quant_min=0,
+            quant_max=255,
+            dtype=torch.quint8,
+            qscheme=torch.per_tensor_affine,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute QDQ logits ``(B, K)`` from ``(B, C_in, H, W)`` input."""
+        x = self.in_fq(x)
+        for block in self.blocks:
+            x = block(x)
+        x = self.global_pool(x)
+        x = self.flatten(x)
+        w_q = self.cls_weight_fq(self.classifier.weight)
+        logits = nn.functional.linear(x, w_q, self.classifier.bias)
+        return self.cls_out_fq(logits)
+
+
+class FoldedFP32VisionNet(nn.Module):
+    """BN-folded floating-point ``EdgeVisionNet`` for clean FP32/FP16 ONNX export."""
+
+    def __init__(
+        self,
+        arch_config: dict[str, Any],
+        folded_state: dict[str, torch.Tensor],
+    ) -> None:
+        super().__init__()
+        in_ch = int(arch_config["in_channels"])
+        conv_channels = [int(c) for c in arch_config["conv_channels"]]
+        kernel_sizes = [int(k) for k in arch_config["kernel_sizes"]]
+        strides = [int(s) for s in arch_config["strides"]]
+        use_relu6 = bool(arch_config.get("use_relu6", True))
+
+        blocks: list[nn.Module] = []
+        cur_ch = in_ch
+        for idx, (c_out, k_size, stride) in enumerate(
+            zip(conv_channels, kernel_sizes, strides)
+        ):
+            conv = nn.Conv2d(
+                in_channels=cur_ch,
+                out_channels=c_out,
+                kernel_size=k_size,
+                stride=stride,
+                padding=k_size // 2,
+                bias=True,
+            )
+            with torch.no_grad():
+                conv.weight.copy_(folded_state[f"blocks.{idx}.conv.weight"])
+                conv.bias.copy_(folded_state[f"blocks.{idx}.conv.bias"])
+            act: nn.Module = nn.ReLU6() if use_relu6 else nn.ReLU()
+            blocks.append(nn.Sequential(conv, act))
+            cur_ch = c_out
+
+        self.blocks = nn.ModuleList(blocks)
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten(start_dim=1)
+        self.classifier = nn.Linear(cur_ch, int(arch_config["num_classes"]), bias=True)
+        with torch.no_grad():
+            self.classifier.weight.copy_(folded_state["classifier.weight"])
+            self.classifier.bias.copy_(folded_state["classifier.bias"])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute floating-point logits ``(B, K)`` from ``(B, C_in, H, W)``."""
+        for block in self.blocks:
+            x = block(x)
+        x = self.global_pool(x)
+        x = self.flatten(x)
+        return self.classifier(x)
+
+
+def export_vision_fp_onnx(
+    arch_config: dict[str, Any],
+    folded_state: dict[str, torch.Tensor],
+    onnx_path: Path,
+    fp16: bool = False,
+    opset_version: int = 17,
+) -> dict[str, Any]:
+    """Export static ``(1, C_in, H, W)`` BN-folded FP32 or FP16 ONNX graph."""
+    ref_model = FoldedFP32VisionNet(arch_config, folded_state).cpu().eval()
+    in_ch = int(arch_config["in_channels"])
+    img_sz = int(arch_config["image_size"])
+    dummy_fp32 = torch.randn(1, in_ch, img_sz, img_sz, dtype=torch.float32)
+
+    if fp16:
+        export_model = FoldedFP32VisionNet(arch_config, folded_state).cpu().eval().half()
+        dummy_export = dummy_fp32.half()
+        input_feed = dummy_export.numpy()
+    else:
+        export_model = ref_model
+        dummy_export = dummy_fp32
+        input_feed = dummy_fp32.numpy()
+
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        torch.onnx.export(
+            export_model,
+            dummy_export,
+            str(onnx_path),
+            opset_version=int(opset_version),
+            dynamo=False,
+            do_constant_folding=True,
+            input_names=["image"],
+            output_names=["logits"],
+        )
+
+    onnx_model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(onnx_model)
+    op_types = sorted({node.op_type for node in onnx_model.graph.node})
+    if "BatchNormalization" in op_types:
+        raise RuntimeError(f"Unfolded BatchNormalization found in {onnx_path}")
+
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    ort_out = session.run(None, {"image": input_feed})[0]
+    with torch.no_grad():
+        ref_out = ref_model(dummy_fp32).numpy()
+    max_abs_diff = float(np.max(np.abs(ort_out.astype(np.float32) - ref_out)))
+
+    return {
+        "onnx_path": str(onnx_path),
+        "precision": "fp16" if fp16 else "fp32",
+        "onnx_size_bytes": int(onnx_path.stat().st_size),
+        "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
+        "opset_version": int(opset_version),
+        "op_types": op_types,
+        "ort_output_dtype": str(ort_out.dtype),
+        "ort_output_shape": [int(d) for d in ort_out.shape],
+        "ort_max_abs_diff": max_abs_diff,
+        "checker_passed": True,
+    }
+
+
+def export_vision_qdq_onnx(
+    arch_config: dict[str, Any],
+    folded_state: dict[str, torch.Tensor],
+    quant_params: dict[str, Any],
+    onnx_path: Path,
+    opset_version: int = 17,
+) -> dict[str, Any]:
+    """Export static ``(1, C_in, H, W)`` QDQ INT8 ONNX graph for TensorRT / ORT."""
+    qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu().eval()
+    in_ch = int(arch_config["in_channels"])
+    img_sz = int(arch_config["image_size"])
+    dummy_input = torch.randn(1, in_ch, img_sz, img_sz, dtype=torch.float32)
+
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        torch.onnx.export(
+            qdq_model,
+            dummy_input,
+            str(onnx_path),
+            opset_version=int(opset_version),
+            dynamo=False,
+            do_constant_folding=True,
+            input_names=["image"],
+            output_names=["logits"],
+        )
+
+    onnx_model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(onnx_model)
+    op_types = sorted({node.op_type for node in onnx_model.graph.node})
+    if "BatchNormalization" in op_types:
+        raise RuntimeError(f"Unfolded BatchNormalization found in {onnx_path}")
+
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    ort_out = session.run(None, {"image": dummy_input.numpy()})[0]
+    with torch.no_grad():
+        pt_out = qdq_model(dummy_input).numpy()
+    max_abs_diff = float(np.max(np.abs(ort_out - pt_out)))
+
+    return {
+        "onnx_path": str(onnx_path),
+        "precision": "int8_qdq",
+        "onnx_size_bytes": int(onnx_path.stat().st_size),
+        "onnx_size_kb": onnx_path.stat().st_size / 1024.0,
+        "opset_version": int(opset_version),
+        "op_types": op_types,
+        "ort_output_dtype": str(ort_out.dtype),
         "ort_output_shape": [int(d) for d in ort_out.shape],
         "ort_max_abs_diff": max_abs_diff,
         "checker_passed": True,
@@ -748,11 +1054,37 @@ def generate_c_byte_array(
     }
 
 
+def _resolve_fp32_folded_state(
+    cfg: dict[str, Any],
+    artifact_mgr: StageArtifactManager,
+    extra: dict[str, Any],
+    fallback_state: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Load and fuse the pre-quantization FP32 model when available for FP32/FP16 ONNX."""
+    src_str = extra.get("source_checkpoint")
+    src_path = Path(src_str) if isinstance(src_str, str) else None
+    if src_path is None or not src_path.is_file():
+        src_path = artifact_mgr.resolve_previous_checkpoint("quantize_qat", cfg)
+    if src_path is not None and src_path.is_file():
+        src_ckpt = torch.load(src_path, map_location="cpu", weights_only=False)
+        fp32_model = load_model_from_checkpoint(src_ckpt, device="cpu").eval()
+        fp32_model.fuse_model()
+        sd = fp32_model.state_dict()
+        return {
+            k: v.detach().cpu().clone()
+            for k, v in sd.items()
+            if k.endswith(
+                (".conv.weight", ".conv.bias", "classifier.weight", "classifier.bias")
+            )
+        }
+    return fallback_state
+
+
 def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
 ) -> dict[str, Any]:
-    """Execute Stage 4 ONNX QDQ, INT8 TFLite FlatBuffer, and ESP32 C array export."""
+    """Execute Stage 4 target-aware edge export (TFLM for ESP32 or ONNX for GPU SBC)."""
     stage_cfg = cfg["stages"]["export_edge"]
     metrics_name = str(stage_cfg["metrics_name"])
     enabled = bool(stage_cfg.get("enabled", True))
@@ -779,9 +1111,11 @@ def run(
 
     ckpt = artifact_mgr.load_checkpoint(ckpt_path.name, map_location="cpu")
     arch_config = ckpt.get("arch_config") or ckpt["model_config"]
+    arch = str(arch_config.get("architecture", "imu_1d_cnn"))
+    target_name = str(cfg.get("target", {}).get("name", "esp32"))
     extra = ckpt.get("extra", {})
 
-    int8_model = load_quantized_imunet_from_checkpoint(ckpt)
+    int8_model = load_quantized_model_from_checkpoint(ckpt)
     quant_params = extra.get("quant_params") or extract_quant_params(int8_model)
     folded_state = extra.get("folded_fp32_state_dict") or extract_folded_fp32_state_dict(
         int8_model
@@ -790,73 +1124,115 @@ def run(
     exp_dir = artifact_mgr.experiment_dir
     export_metrics: dict[str, Any] = {
         "stage": "export_edge",
+        "target": target_name,
         "source_checkpoint": str(ckpt_path),
         "arch_config": arch_config,
     }
 
-    if bool(stage_cfg.get("export_onnx", True)):
-        onnx_path = exp_dir / "model.onnx"
-        onnx_info = export_onnx_qdq(
-            arch_config=arch_config,
-            folded_state=folded_state,
-            quant_params=quant_params,
-            onnx_path=onnx_path,
-            opset_version=int(stage_cfg.get("onnx_opset", 17)),
-        )
-        export_metrics["onnx"] = onnx_info
-
-    tflite_bytes: bytes | None = None
-    if bool(stage_cfg.get("export_tflite_int8", True)):
-        tflite_path = exp_dir / "model_int8.tflite"
-        has_external = any(
-            importlib.util.find_spec(pkg) is not None
-            for pkg in ("ai_edge_torch", "onnx2tf")
-        )
-        if not has_external:
-            logger.info(
-                "[Stage 4] ai_edge_torch/onnx2tf not installed; using deterministic "
-                "INT8 TFLite v3 (TFL3) FlatBuffer builder."
+    if arch == "edge_vision_2d_cnn" or target_name == "gpu_sbc":
+        if bool(stage_cfg.get("export_onnx", True)):
+            opset = int(stage_cfg.get("onnx_opset", 17))
+            fp32_folded_state = _resolve_fp32_folded_state(
+                cfg=cfg,
+                artifact_mgr=artifact_mgr,
+                extra=extra,
+                fallback_state=folded_state,
             )
-        tflite_bytes = build_tflite_v3_int8_flatbuffer(
-            int8_model=int8_model,
-            arch_config=arch_config,
-            quant_params=quant_params,
-        )
-        tflite_path.write_bytes(tflite_bytes)
-        magic = tflite_bytes[4:8].decode("ascii", errors="replace")
-        if magic != "TFL3":
-            raise RuntimeError(f"Generated .tflite invalid magic header: {magic!r}")
-        export_metrics["tflite"] = {
-            "tflite_path": str(tflite_path),
-            "tflite_backend": "flatbuffers_tfl3_int8",
-            "tflite_magic": magic,
-            "tflite_size_bytes": len(tflite_bytes),
-            "tflite_size_kb": len(tflite_bytes) / 1024.0,
-        }
+            export_metrics["onnx_fp32"] = export_vision_fp_onnx(
+                arch_config=arch_config,
+                folded_state=fp32_folded_state,
+                onnx_path=exp_dir / "model_fp32.onnx",
+                fp16=False,
+                opset_version=opset,
+            )
+            if bool(stage_cfg.get("export_onnx_fp16", True)):
+                export_metrics["onnx_fp16"] = export_vision_fp_onnx(
+                    arch_config=arch_config,
+                    folded_state=fp32_folded_state,
+                    onnx_path=exp_dir / "model_fp16.onnx",
+                    fp16=True,
+                    opset_version=opset,
+                )
+            qdq_info = export_vision_qdq_onnx(
+                arch_config=arch_config,
+                folded_state=folded_state,
+                quant_params=quant_params,
+                onnx_path=exp_dir / "model_int8_qdq.onnx",
+                opset_version=opset,
+            )
+            export_metrics["onnx_int8_qdq"] = qdq_info
+            export_metrics["onnx"] = qdq_info
 
-    if bool(stage_cfg.get("generate_c_array", True)):
-        if tflite_bytes is None:
+        logger.info(
+            "[Stage 4] GPU/SBC export complete | FP32 ONNX=%.2f KB | FP16 ONNX=%.2f KB | INT8 QDQ ONNX=%.2f KB (TFLite/C-array skipped)",
+            export_metrics.get("onnx_fp32", {}).get("onnx_size_kb", 0.0),
+            export_metrics.get("onnx_fp16", {}).get("onnx_size_kb", 0.0),
+            export_metrics.get("onnx_int8_qdq", {}).get("onnx_size_kb", 0.0),
+        )
+    else:
+        if bool(stage_cfg.get("export_onnx", True)):
+            onnx_path = exp_dir / "model.onnx"
+            onnx_info = export_onnx_qdq(
+                arch_config=arch_config,
+                folded_state=folded_state,
+                quant_params=quant_params,
+                onnx_path=onnx_path,
+                opset_version=int(stage_cfg.get("onnx_opset", 17)),
+            )
+            export_metrics["onnx"] = onnx_info
+
+        tflite_bytes: bytes | None = None
+        if bool(stage_cfg.get("export_tflite_int8", True)):
+            tflite_path = exp_dir / "model_int8.tflite"
+            has_external = any(
+                importlib.util.find_spec(pkg) is not None
+                for pkg in ("ai_edge_torch", "onnx2tf")
+            )
+            if not has_external:
+                logger.info(
+                    "[Stage 4] ai_edge_torch/onnx2tf not installed; using deterministic "
+                    "INT8 TFLite v3 (TFL3) FlatBuffer builder."
+                )
             tflite_bytes = build_tflite_v3_int8_flatbuffer(
                 int8_model=int8_model,
                 arch_config=arch_config,
                 quant_params=quant_params,
             )
-        header_path = exp_dir / str(stage_cfg.get("c_header_name", "model_data.h"))
-        source_path = exp_dir / str(stage_cfg.get("c_source_name", "model_data.cc"))
-        c_info = generate_c_byte_array(
-            tflite_bytes=tflite_bytes,
-            header_path=header_path,
-            source_path=source_path,
-            array_name=str(stage_cfg.get("c_array_name", "model_data")),
+            tflite_path.write_bytes(tflite_bytes)
+            magic = tflite_bytes[4:8].decode("ascii", errors="replace")
+            if magic != "TFL3":
+                raise RuntimeError(f"Generated .tflite invalid magic header: {magic!r}")
+            export_metrics["tflite"] = {
+                "tflite_path": str(tflite_path),
+                "tflite_backend": "flatbuffers_tfl3_int8",
+                "tflite_magic": magic,
+                "tflite_size_bytes": len(tflite_bytes),
+                "tflite_size_kb": len(tflite_bytes) / 1024.0,
+            }
+
+        if bool(stage_cfg.get("generate_c_array", True)):
+            if tflite_bytes is None:
+                tflite_bytes = build_tflite_v3_int8_flatbuffer(
+                    int8_model=int8_model,
+                    arch_config=arch_config,
+                    quant_params=quant_params,
+                )
+            header_path = exp_dir / str(stage_cfg.get("c_header_name", "model_data.h"))
+            source_path = exp_dir / str(stage_cfg.get("c_source_name", "model_data.cc"))
+            c_info = generate_c_byte_array(
+                tflite_bytes=tflite_bytes,
+                header_path=header_path,
+                source_path=source_path,
+                array_name=str(stage_cfg.get("c_array_name", "model_data")),
+            )
+            export_metrics["c_array"] = c_info
+
+        logger.info(
+            "[Stage 4] Edge export complete | ONNX=%.2f KB | INT8 TFLite=%.2f KB | C array=%d bytes",
+            export_metrics.get("onnx", {}).get("onnx_size_kb", 0.0),
+            export_metrics.get("tflite", {}).get("tflite_size_kb", 0.0),
+            export_metrics.get("c_array", {}).get("c_array_bytes", 0),
         )
-        export_metrics["c_array"] = c_info
 
     artifact_mgr.save_metrics(metrics_name, export_metrics)
-
-    logger.info(
-        "[Stage 4] Edge export complete | ONNX=%.2f KB | INT8 TFLite=%.2f KB | C array=%d bytes",
-        export_metrics.get("onnx", {}).get("onnx_size_kb", 0.0),
-        export_metrics.get("tflite", {}).get("tflite_size_kb", 0.0),
-        export_metrics.get("c_array", {}).get("c_array_bytes", 0),
-    )
     return export_metrics

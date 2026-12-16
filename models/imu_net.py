@@ -31,8 +31,17 @@ import torch
 import torch.nn as nn
 from torch.ao.quantization import DeQuantStub, QuantStub, fuse_modules
 
-# Structural operators that materialize distinct input/output tensor buffers in TFLM.
-_BUFFER_ALLOCATING_OPS = (nn.Conv1d, nn.AvgPool1d, nn.MaxPool1d, nn.Linear)
+# Structural operators that materialize distinct input/output tensor buffers in edge runtimes.
+_BUFFER_ALLOCATING_OPS = (
+    nn.Conv1d,
+    nn.Conv2d,
+    nn.AvgPool1d,
+    nn.AvgPool2d,
+    nn.AdaptiveAvgPool2d,
+    nn.MaxPool1d,
+    nn.MaxPool2d,
+    nn.Linear,
+)
 
 
 def compute_conv1d_output_length(
@@ -280,26 +289,26 @@ def count_parameters(model: nn.Module) -> tuple[int, int]:
 
 
 def _estimate_folded_int8_weight_bytes(model: nn.Module) -> int:
-    """Estimate INT8 Flash weight + INT32 folded bias bytes for Conv1d and Linear."""
+    """Estimate INT8 Flash weight + INT32 folded bias bytes for Conv1d, Conv2d, Linear."""
     total_bytes = 0
     for mod in model.modules():
-        if isinstance(mod, nn.Conv1d):
+        if isinstance(mod, (nn.Conv1d, nn.Conv2d)):
             total_bytes += int(mod.weight.numel())  # 1 byte per INT8 weight
-            total_bytes += int(mod.out_channels) * 4  # TFLM int32 folded bias
+            total_bytes += int(mod.out_channels) * 4  # INT32 folded bias
         elif isinstance(mod, nn.Linear):
             total_bytes += int(mod.weight.numel())  # 1 byte per INT8 weight
-            total_bytes += int(mod.out_features) * 4  # TFLM int32 bias
+            total_bytes += int(mod.out_features) * 4  # INT32 bias
     return total_bytes
 
 
 def profile_model(
     model: nn.Module,
-    input_shape: tuple[int, int, int] = (1, 6, 128),
+    input_shape: tuple[int, ...] = (1, 6, 128),
 ) -> ModelProfile:
-    """Measure exact MACs, parameters, Flash sizes, and peak adjacent activation SRAM.
+    """Measure exact MACs, parameters, Flash sizes, and peak adjacent activation memory.
 
-    Preserves the caller's ``model.training`` mode after running a dummy
-    ``eval()`` forward pass with ``torch.no_grad()``.
+    Supports both 1D ``(B, C, T)`` and 2D ``(B, C, H, W)`` models while
+    preserving the caller's ``model.training`` mode.
     """
     was_training = model.training
     total_params, trainable_params = count_parameters(model)
@@ -329,6 +338,14 @@ def profile_model(
                 c_in_per_group = int(module.in_channels // module.groups)
                 k = int(module.kernel_size[0])
                 macs = c_out * l_out * c_in_per_group * k * int(output.shape[0])
+            elif isinstance(module, nn.Conv2d):
+                # MACs = C_out * H_out * W_out * (C_in / groups) * K_h * K_w
+                c_out = int(output.shape[1])
+                h_out = int(output.shape[2])
+                w_out = int(output.shape[3])
+                c_in_per_group = int(module.in_channels // module.groups)
+                kh, kw = int(module.kernel_size[0]), int(module.kernel_size[1])
+                macs = c_out * h_out * w_out * c_in_per_group * kh * kw * int(output.shape[0])
             elif isinstance(module, nn.Linear):
                 macs = int(module.in_features * module.out_features * output.shape[0])
 
@@ -392,7 +409,7 @@ def profile_model(
 
 def compute_macs(
     model: nn.Module,
-    input_shape: tuple[int, int, int] = (1, 6, 128),
+    input_shape: tuple[int, ...] = (1, 6, 128),
 ) -> int:
     """Compute exact total Multiply-Accumulate operations for ``input_shape``."""
     return profile_model(model, input_shape=input_shape).total_macs
@@ -400,10 +417,10 @@ def compute_macs(
 
 def estimate_peak_sram_bytes(
     model: nn.Module,
-    input_shape: tuple[int, int, int] = (1, 6, 128),
+    input_shape: tuple[int, ...] = (1, 6, 128),
     dtype_bytes: int = 4,
 ) -> tuple[int, str]:
-    """Estimate peak activation SRAM in bytes under TFLM ping-pong buffering.
+    """Estimate peak activation SRAM in bytes under ping-pong buffering.
 
     Returns:
         Tuple ``(peak_bytes, bottleneck_layer_name)``.

@@ -10,6 +10,7 @@ from utils.reproducibility import (
 from utils.training import (
     evaluate_classifier,
     load_imunet_from_checkpoint,
+    load_model_from_checkpoint,
     resolve_device,
 )
 
@@ -18,6 +19,7 @@ __all__ = [
     "evaluate_classifier",
     "load_config",
     "load_imunet_from_checkpoint",
+    "load_model_from_checkpoint",
     "make_torch_generator",
     "make_worker_init_fn",
     "resolve_device",

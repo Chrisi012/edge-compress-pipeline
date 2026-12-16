@@ -1,84 +1,90 @@
-# Future Target Stub: Edge GPU Single-Board Computer (e.g., Jetson Orin Nano)
-# Intended for Phase 2+ CNN / Vision Transformer compression and TensorRT deployment.
-# All stages are disabled in this stub profile until Phase 2 workloads are added.
+# Active Edge GPU / SBC Compression Profile: 2D Vision Classification
+# Target Hardware: Jetson Orin Nano / Edge GPU SBC (TensorRT + ONNX Runtime)
 
 experiment:
-  name: gpu_sbc_stub
+  name: gpu_sbc_v1
   seed: 42
   deterministic: true
-  device: cpu                # Switch to "cuda" on target GPU workstation/SBC
+  device: cpu                # Automatically uses CPU when CUDA is absent; "cuda" on SBC/workstation
   artifacts_dir: artifacts
 
 target:
-  name: jetson_orin_nano
+  name: gpu_sbc
   runtime: tensorrt
-  sram_budget_kb: 4194304.0  # 4 GB shared memory ceiling for edge SBC stub
+  sram_budget_kb: 4194304.0  # 4 GB shared memory ceiling for Jetson-class SBC
   arena_budget_kb: 524288.0  # 512 MB TensorRT workspace budget
   flash_budget_kb: 1048576.0 # 1 GB storage budget
   dtype_bytes_fp32: 4
   dtype_bytes_int8: 1
 
 dataset:
-  type: stub_vision_or_multimodal
-  num_channels: 3
-  window_length: 224
-  sample_rate_hz: 30.0
+  type: synthetic_vision
+  num_channels: 3            # RGB (C, H, W) = (3, 32, 32)
+  image_size: 32
   num_classes: 10
   class_names:
-    - class_0
-    - class_1
-    - class_2
-    - class_3
-    - class_4
-    - class_5
-    - class_6
-    - class_7
-    - class_8
-    - class_9
+    - h_stripes
+    - v_stripes
+    - diag_pos
+    - diag_neg
+    - checkerboard
+    - rings
+    - circle
+    - square
+    - cross
+    - gradient
   splits:
-    train: 5000
-    val: 1000
-    calibration: 512
-    test: 1000
-  normalize: true
+    train: 2000
+    val: 400
+    calibration: 256         # Dedicated split for PTQ observer calibration
+    test: 600
+  noise:
+    pixel_noise_std: 0.12
+    spike_prob: 0.15         # Hot-pixel / sensor glitch probability per image
+    spike_magnitude: 4.5
+    max_spikes_per_image: 6
+  normalize: true            # Per-channel z-score fit on train split only
   dataloader:
-    batch_size: 32
-    num_workers: 2
+    batch_size: 64
+    num_workers: 0
 
 model:
-  architecture: cnn_transformer_stub
+  architecture: edge_vision_2d_cnn
   in_channels: 3
   num_classes: 10
-  window_length: 224
-  embed_dim: 192
-  depth: 6
-  num_heads: 3
+  image_size: 32
+  conv_channels: [32, 64, 128]
+  kernel_sizes: [3, 3, 3]
+  strides: [2, 2, 2]
+  dropout: 0.10
+  use_relu6: true
 
 stages:
   train_base:
-    enabled: false
-    epochs: 50
-    lr: 0.0005
-    weight_decay: 0.01
+    enabled: true
+    epochs: 20
+    lr: 0.002
+    weight_decay: 0.0001
     checkpoint_name: base_fp32.pth
     metrics_name: base_metrics.json
 
   prune:
-    enabled: false
+    enabled: true
     method: structured_l1
-    target_ratio: 0.35
+    target_ratio: 0.50
     iterative_steps: 2
-    round_to: 8              # Tensor Core / cuBLAS channel alignment
+    round_to: 4              # Tensor Core / cuBLAS channel alignment
+    min_channels: 8
     protect_input_channels: true
     protect_output_logits: true
     checkpoint_name: pruned_model.pth
     metrics_name: prune_metrics.json
 
   retrain:
-    enabled: false
-    epochs: 30
-    lr: 0.0003
-    weight_decay: 0.01
+    enabled: true
+    epochs: 15
+    lr: 0.001
+    weight_decay: 0.0001
     distillation:
       enabled: true
       alpha: 0.5
@@ -87,35 +93,35 @@ stages:
     metrics_name: retrain_metrics.json
 
   quantize_qat:
-    enabled: false
+    enabled: true
     backend: fbgemm
     fold_bn: true
     ptq:
-      observer: percentile
-      calibration_batches: 8
+      observer: percentile   # Clip hot-pixel outliers before computing INT8 scale
+      calibration_batches: 4
     qat:
       enabled: true
       epochs: 10
-      lr: 0.0001
+      lr: 0.0002
       freeze_bn_after_epoch: 5
       freeze_observer_after_epoch: 7
     checkpoint_name: quantized_qat.pth
     metrics_name: quant_metrics.json
 
   export_edge:
-    enabled: false
+    enabled: true
     export_onnx: true
+    export_onnx_fp16: true
     onnx_opset: 17
     export_tflite_int8: false
-    export_tensorrt_engine: true
     generate_c_array: false
     checkpoint_name: quantized_qat.pth
     metrics_name: export_metrics.json
 
 benchmark:
-  enabled: false
-  warmup_runs: 50
-  timed_runs: 500
+  enabled: true
+  warmup_runs: 20
+  timed_runs: 200
   batch_size: 1
   report_json: benchmark_report.json
   report_markdown: benchmark_table.md

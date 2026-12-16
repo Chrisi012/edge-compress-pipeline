@@ -1,6 +1,8 @@
 # edge-compress-pipeline
 
-A modular, reproducible PyTorch repository implementing an end-to-end Edge AI model compression and deployment workflow for resource-constrained microcontrollers (ESP32 / TFLM / ESP-DL) and future edge GPU SBCs.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A modular, reproducible PyTorch repository implementing an end-to-end Edge AI model compression and deployment workflow across both resource-constrained microcontrollers (ESP32 / TFLM / ESP-DL) and Edge GPU / SBC targets (TensorRT / ONNX Runtime FP16 & INT8 QDQ).
 
 ## Workflow Overview
 
@@ -13,24 +15,26 @@ Each pipeline stage (`train_base`, `prune`, `retrain`, `quantize_qat`, `export_e
 ```text
 edge-compress-pipeline/
 ├── configs/
-│   ├── imu_esp32.yaml          # Active ESP32 / TFLM IMU classification profile
-│   └── gpu_sbc.yaml            # Stub profile for future edge GPU SBC targets
+│   ├── imu_esp32.yaml          # Active ESP32 / TFLM 1D IMU classification profile
+│   └── gpu_sbc.yaml            # Active Edge GPU / SBC 2D vision profile
 ├── data/
-│   ├── __init__.py
-│   └── imu_dataset.py          # Synthetic 6-axis IMU generator + CSV/NumPy loaders
+│   ├── __init__.py             # Target-aware build_dataloaders(cfg) factory
+│   ├── imu_dataset.py          # Synthetic 6-axis IMU generator + CSV/NumPy loaders
+│   └── vision_dataset.py       # Synthetic 2D RGB generator + NumPy/NPZ loaders
 ├── models/
-│   ├── __init__.py
-│   └── imu_net.py              # TFLM-compatible 1D-CNN + MAC & peak SRAM estimator
+│   ├── __init__.py             # Target-aware build_model(cfg) factory
+│   ├── imu_net.py              # TFLM-compatible 1D-CNN + MAC & peak memory estimator
+│   └── vision_net.py           # TensorRT/ONNX-friendly EdgeVisionNet 2D-CNN
 ├── stages/
 │   ├── __init__.py
-│   ├── 0_train_base.py         # Baseline FP32 training
+│   ├── 0_train_base.py         # Baseline FP32 training (1D IMU & 2D Vision)
 │   ├── 1_prune.py              # Physical structured channel pruning (DepGraph)
 │   ├── 2_retrain.py            # Recovery fine-tuning + Knowledge Distillation
-│   ├── 3_quantize_qat.py       # BN folding, MinMax/Histogram PTQ, INT8 QAT
-│   └── 4_export_edge.py        # ONNX, INT8 TFLite, and ESP32 C array export
+│   ├── 3_quantize_qat.py       # BN folding, MinMax/Histogram/Percentile PTQ, INT8 QAT
+│   └── 4_export_edge.py        # FP32/FP16/QDQ ONNX, INT8 TFLite, and ESP32 C array export
 ├── eval/
 │   ├── __init__.py
-│   ├── benchmark.py            # Cross-stage accuracy, footprint, and latency report
+│   ├── benchmark.py            # Cross-stage accuracy, footprint, and PyTorch/ORT latency report
 │   └── pareto_sweep.py         # Automated pruning & quantization Pareto stress-test
 ├── utils/
 │   ├── __init__.py
@@ -40,6 +44,7 @@ edge-compress-pipeline/
 │   └── training.py             # Shared device, evaluation, and checkpoint loaders
 ├── tests/
 │   ├── test_config.py
+│   ├── test_gpu_sbc_pipeline.py
 │   ├── test_imu_dataset.py
 │   ├── test_imu_net.py
 │   ├── test_pareto_sweep.py
@@ -71,10 +76,28 @@ Automated sweep across structured pruning ratios `0.50 -> 0.85` (`round_to=2`, `
 
 ## Hardware Target Profiles
 
-| Profile | Target Hardware | Runtime | Status |
+| Profile | Target Hardware | Model / Runtime | Status |
 | :--- | :--- | :--- | :--- |
-| `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | TFLM / ESP-DL | Active |
-| `configs/gpu_sbc.yaml` | Jetson Orin Nano (Edge GPU SBC) | TensorRT FP16/INT8 | Stub (Future Phase) |
+| `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash budget) | `IMUNet` 1D-CNN / TFLM & ESP-DL | Active |
+| `configs/gpu_sbc.yaml` | Jetson Orin Nano / Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / TensorRT & ONNX Runtime (`FP16` & `INT8 QDQ`) | Active |
+
+## Edge GPU / SBC Benchmark (`gpu_sbc_v1`)
+
+End-to-end 2D `(3, 32, 32)` RGB classification (10 classes with hot-pixel outlier spikes) using `configs/gpu_sbc.yaml` (`target_ratio=0.50`, `round_to=4`, `min_channels=8`, `fbgemm` + `percentile` observer, static `(1, 3, 32, 32)` ONNX exports):
+
+| Stage               | Channels      |   Params | Disk Size (KB / MB)                        |      MACs |   Peak Mem (KB) |   Test Acc (%) | Latency (ms)            |
+|---------------------|---------------|----------|--------------------------------------------|-----------|-----------------|----------------|-------------------------|
+| FP32 Base           | [32, 64, 128] |   94,762 | 380.59 KB / 0.372 MB (base_fp32.pth)       | 2,581,760 |              48 |          99.33 | 0.535 (pytorch_cpu)     |
+| Pruned              | [16, 32, 64]  |   24,346 | 103.54 KB / 0.101 MB (pruned_model.pth)    |   701,056 |              28 |          29.33 | 0.500 (pytorch_cpu)     |
+| Retrained           | [16, 32, 64]  |   24,346 | 104.93 KB / 0.102 MB (retrained_model.pth) |   701,056 |              28 |          99.5  | 0.565 (pytorch_cpu)     |
+| INT8 Quantized      | [16, 32, 64]  |   24,346 | 130.46 KB / 0.127 MB (quantized_qat.pth)   |   701,056 |               7 |          99    | 0.491 (pytorch_cpu)     |
+| ONNX FP32 (ORT)     | [16, 32, 64]  |   24,346 | 97.23 KB / 0.095 MB (model_fp32.onnx)      |   701,056 |              28 |          99.5  | 0.049 (onnxruntime_cpu) |
+| ONNX FP16 (ORT)     | [16, 32, 64]  |   24,346 | 49.88 KB / 0.049 MB (model_fp16.onnx)      |   701,056 |              14 |          99.5  | 0.075 (onnxruntime_cpu) |
+| ONNX INT8 QDQ (ORT) | [16, 32, 64]  |   24,346 | 100.91 KB / 0.099 MB (model_int8_qdq.onnx) |   701,056 |               7 |          99.5  | 0.107 (onnxruntime_cpu) |
+
+**Key Takeaways:**
+- **Physical 2D compression with zero accuracy loss**: DepGraph structured pruning + Knowledge Distillation shrinks `EdgeVisionNet` from `94,762` to `24,346` params (`-74.3%`) and `2,581,760` to `701,056` MACs (`-72.8%`) while holding `99.50%` test accuracy across FP32, FP16, and INT8 QDQ ONNX graphs (`+0.17%` vs. `99.33%` base).
+- **Outlier-resilient calibration & compact ORT runtime**: Percentile activation calibration avoids a `5.72×` scale inflation from hot-pixel outliers (`minmax` `S=0.1094` vs. `percentile` `S=0.0191`), `model_fp16.onnx` compresses disk size to `49.88 KB` (`0.049 MB`), and `ONNX INT8 QDQ` lowers peak activation memory to `7.00 KB` with zero folded `BatchNormalization` nodes (`ort_max_abs_diff = 0.0`).
 
 ## Quickstart
 
@@ -86,17 +109,21 @@ uv pip install --python .venv/bin/python -r requirements.txt \
   --extra-index-url https://download.pytorch.org/whl/cpu \
   --index-strategy unsafe-best-match
 
-# 2. Run unit & integration tests
+# 2. Run unit & integration tests (ESP32 1D IMU + Edge GPU SBC 2D Vision)
 .venv/bin/pytest -v
 
-# 3. Inspect baseline IMUNet footprint (params, MACs, peak SRAM)
+# 3. Inspect baseline IMUNet (1D) and EdgeVisionNet (2D) footprints
 .venv/bin/python -m models.imu_net
+.venv/bin/python -m models.vision_net
 
-# 4. Run full ESP32 compression & export pipeline
+# 4. Run full ESP32 compression & TFLM export pipeline
 .venv/bin/python run_pipeline.py --config configs/imu_esp32.yaml
 
-# 5. Run automated Pareto pruning & quantization stress-test sweep
+# 5. Run automated Pareto pruning & quantization stress-test sweep (ESP32)
 .venv/bin/python -m eval.pareto_sweep --config configs/imu_esp32.yaml
+
+# 6. Run full Edge GPU / SBC 2D vision compression & FP32/FP16/QDQ ONNX pipeline
+.venv/bin/python run_pipeline.py --config configs/gpu_sbc.yaml
 ```
 
 ## Milestone Roadmap
@@ -104,3 +131,8 @@ uv pip install --python .venv/bin/python -r requirements.txt \
 - **`v0.1.0-foundations`**: Repository scaffolding, deterministic utilities, multi-target YAML configs, synthetic 6-axis IMU dataset (`T=128`, 5 classes + transient spikes), and TFLM-compatible `IMUNet` with MAC & peak SRAM estimator.
 - **`v0.2.0-esp32-pipeline`**: End-to-end compression workflow (Stage 0 FP32 baseline, Stage 1 DepGraph structured pruning, Stage 2 KD recovery, Stage 3 BN-folded PTQ + INT8 QAT, Stage 4 ONNX/TFLite/C-array export, and automated cross-stage benchmarking).
 - **`v0.3.0-pareto-sweep`**: Automated pruning/quantization Pareto stress-test sweep (`0.50`–`0.85`), `min_channels` safety guard, and 2-panel Pareto frontier visualization.
+- **`v0.4.0-gpu-sbc`**: MIT license, target-aware model/dataloader factory dispatch, active `configs/gpu_sbc.yaml` profile (`EdgeVisionNet` 2D-CNN + synthetic RGB dataset), 2D structured pruning/`fbgemm` QAT, static FP32/FP16/INT8-QDQ ONNX exports, and ORT benchmarking.
+
+## License
+
+This project is released under the MIT License — see [LICENSE](LICENSE) for full details.
