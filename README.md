@@ -4,32 +4,7 @@ A modular, reproducible PyTorch repository implementing an end-to-end Edge AI mo
 
 ## Workflow Overview
 
-```text
-+--------------------+
-|   YAML Config      |  configs/imu_esp32.yaml  (active)
-|  (seed, budgets,   |  configs/gpu_sbc.yaml    (stub)
-|   stage gating)    |
-+---------+----------+
-          |
-          v
-+--------------------+     +--------------------------+
-| 0. Base Training   | --> |                          |
-+--------------------+     |  artifacts/<exp_name>/   |
-| 1. Struct. Pruning | <-> |  - *.pth checkpoints     |
-+--------------------+     |  - *_metrics.json        |
-| 2. Retrain + KD    | <-> |  - model_data.{cc,h}     |
-+--------------------+     |  - benchmark_report.json |
-| 3. PTQ + INT8 QAT  | <-> |                          |
-+--------------------+     +--------------------------+
-| 4. Edge Export     | -->  .onnx  /  INT8 .tflite  /  C byte array
-+---------+----------+
-          |
-          v
-+--------------------+
-| Automated          |  Params, Flash KB, MACs, Peak SRAM Arena KB,
-| Benchmarking       |  Test Accuracy (%), CPU Latency (ms)
-+--------------------+
-```
+![Workflow Overview](docs/assets/workflow_overview.jpeg)
 
 Each pipeline stage (`train_base`, `prune`, `retrain`, `quantize_qat`, `export_edge`) supports an `enabled: true/false` flag. When a stage is disabled or resumed, the orchestrator resolves and loads the latest upstream checkpoint from `artifacts/<experiment_name>/` so earlier stages are never needlessly recomputed.
 

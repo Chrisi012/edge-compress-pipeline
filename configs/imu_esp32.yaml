@@ -1,0 +1,127 @@
+# Active Edge AI Compression Profile: 6-Axis IMU Gesture & Motion Classification on ESP32
+# Target Runtime: TensorFlow Lite for Microcontrollers (TFLM) / ESP-DL
+
+experiment:
+  name: imu_esp32_v1
+  seed: 42
+  deterministic: true
+  device: cpu
+  artifacts_dir: artifacts
+
+target:
+  name: esp32
+  runtime: tflm
+  sram_budget_kb: 256.0      # Total usable MCU SRAM budget
+  arena_budget_kb: 64.0      # TFLM tensor arena cap for activations + scratch
+  flash_budget_kb: 256.0     # Flash budget for model weights + flatbuffer
+  dtype_bytes_fp32: 4
+  dtype_bytes_int8: 1
+
+dataset:
+  type: synthetic_imu
+  num_channels: 6            # [ax, ay, az, gx, gy, gz]
+  window_length: 128         # T = 128 samples (~1.28s at 100 Hz)
+  sample_rate_hz: 100.0
+  num_classes: 5
+  class_names:
+    - idle
+    - walk
+    - run
+    - tap_shake
+    - circular_gesture
+  splits:
+    train: 2000
+    val: 400
+    calibration: 256         # Dedicated split for PTQ observer calibration
+    test: 600
+  noise:
+    accel_noise_std: 0.08    # Additive Gaussian accel noise (g)
+    gyro_noise_std: 4.0      # Additive Gaussian gyro noise (deg/s)
+    bias_drift_std: 0.05     # Per-window MEMS bias offset scale
+    spike_prob: 0.15         # Probability a window contains transient sensor spikes
+    spike_amplitude_accel: 6.5
+    spike_amplitude_gyro: 220.0
+    max_spikes_per_window: 3
+  normalize: true            # Fit per-channel z-score stats on train split only
+  dataloader:
+    batch_size: 64
+    num_workers: 0
+
+model:
+  architecture: imu_1d_cnn
+  in_channels: 6
+  num_classes: 5
+  window_length: 128
+  conv_channels: [32, 64, 96]
+  kernel_sizes: [7, 5, 3]
+  strides: [2, 2, 2]
+  dropout: 0.15
+  use_relu6: true            # ReLU6 bounds activations in [0, 6] for tighter INT8 ranges
+
+stages:
+  train_base:
+    enabled: true
+    epochs: 30
+    lr: 0.0015
+    weight_decay: 0.0001
+    checkpoint_name: base_model.pth
+    metrics_name: base_metrics.json
+
+  prune:
+    enabled: true
+    method: structured_l1
+    target_ratio: 0.50       # Channel pruning fraction (testable up to 0.80)
+    iterative_steps: 2
+    round_to: 4              # Align channel counts to multiples of 4 for SIMD/ESP-DL
+    protect_input_channels: true
+    protect_output_logits: true
+    checkpoint_name: pruned_model.pth
+    metrics_name: pruned_metrics.json
+
+  retrain:
+    enabled: true
+    epochs: 20
+    lr: 0.0008
+    weight_decay: 0.0001
+    distillation:
+      enabled: true
+      alpha: 0.5
+      temperature: 4.0
+    checkpoint_name: retrained_model.pth
+    metrics_name: retrained_metrics.json
+
+  quantize_qat:
+    enabled: true
+    backend: qnnpack
+    fold_bn: true
+    ptq:
+      observer: histogram    # Options: minmax | histogram | percentile
+      calibration_batches: 4
+    qat:
+      enabled: true
+      epochs: 12
+      lr: 0.0002
+      freeze_bn_after_epoch: 6
+      freeze_observer_after_epoch: 8
+    checkpoint_name: quantized_int8_model.pth
+    metrics_name: quantize_metrics.json
+
+  export_edge:
+    enabled: true
+    export_onnx: true
+    onnx_opset: 17
+    export_tflite_int8: true
+    generate_c_array: true
+    c_array_name: g_imu_model_data
+    c_header_name: model_data.h
+    c_source_name: model_data.cc
+    checkpoint_name: quantized_int8_model.pth
+    metrics_name: export_metrics.json
+
+benchmark:
+  enabled: true
+  warmup_runs: 20
+  timed_runs: 200
+  batch_size: 1
+  report_json: benchmark_report.json
+  report_markdown: benchmark_table.md
