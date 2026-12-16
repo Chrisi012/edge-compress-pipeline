@@ -203,6 +203,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
                 )
 
     prune_cfg = stages["prune"]
+    for guard in ("protect_input_channels", "protect_output_logits"):
+        if prune_cfg.get(guard, True) is not True:
+            raise ValueError(f"stages.prune.{guard} must be true")
     ratio = prune_cfg.get("target_ratio")
     if not isinstance(ratio, (int, float)) or not (0.0 < float(ratio) < 0.95):
         raise ValueError("stages.prune.target_ratio must be in (0.0, 0.95)")

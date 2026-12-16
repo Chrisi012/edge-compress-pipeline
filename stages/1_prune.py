@@ -63,6 +63,8 @@ def prune_model(
     Returns:
         Physically narrowed model with reduced channel widths.
     """
+    if protect_input_channels is not True or protect_output_logits is not True:
+        raise ValueError("Pruning must preserve input channels and classifier logits")
     if not (0.0 < float(target_ratio) < 0.95):
         raise ValueError(f"target_ratio must be in (0.0, 0.95), got {target_ratio}")
     if iterative_steps < 1:
@@ -84,7 +86,7 @@ def prune_model(
     norm_p = 2 if "l2" in method_lower else 1
     importance = tp.importance.MagnitudeImportance(p=norm_p)
 
-    ignored_layers: list[nn.Module] = [model.classifier] if protect_output_logits else []
+    ignored_layers: list[nn.Module] = [model.classifier]
     ratio_dict: dict[nn.Module, float] = {}
     round_unit = int(round_to) if round_to and int(round_to) > 1 else 1
 
@@ -116,12 +118,12 @@ def prune_model(
         for _ in range(int(iterative_steps)):
             pruner.step()
 
-    if protect_input_channels and int(model.blocks[0].conv.in_channels) != orig_in_channels:
+    if int(model.blocks[0].conv.in_channels) != orig_in_channels:
         raise RuntimeError(
             f"Input channels were modified during pruning: "
             f"{orig_in_channels} -> {model.blocks[0].conv.in_channels}"
         )
-    if protect_output_logits and int(model.classifier.out_features) != orig_num_classes:
+    if int(model.classifier.out_features) != orig_num_classes:
         raise RuntimeError(
             f"Output logits were modified during pruning: "
             f"{orig_num_classes} -> {model.classifier.out_features}"
