@@ -84,6 +84,29 @@ def test_ptq_observers_prevent_spike_scale_inflation() -> None:
     assert s_pct < s_minmax
 
 
+def test_quantization_backend_fallback_warns_on_unsupported_host(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unsupported requested backend (e.g., fbgemm on ARM64) must warn and fall back."""
+    with caplog.at_level("WARNING", logger="edge_compress.stage3_quantize_qat"):
+        chosen_arm = stage3.resolve_quantization_backend(
+            "fbgemm", supported_engines=["qnnpack", "none"]
+        )
+    assert chosen_arm == "qnnpack"
+    assert any("fbgemm" in rec.message and "qnnpack" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="edge_compress.stage3_quantize_qat"):
+        chosen_x86 = stage3.resolve_quantization_backend(
+            "fbgemm", supported_engines=["x86", "none"]
+        )
+    assert chosen_x86 == "x86"
+    assert any("x86" in rec.message for rec in caplog.records)
+
+    with pytest.raises(RuntimeError, match="No usable PyTorch quantized backend"):
+        stage3.resolve_quantization_backend("fbgemm", supported_engines=["none"])
+
+
 def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None:
     """Verify Stage 3 QAT/reload parity and Stage 4 ONNX/TFLite/C-array exports."""
     cfg = _fast_e2e_cfg(tmp_path, exp_name="stage3_4_unit")
