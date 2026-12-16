@@ -91,7 +91,10 @@ def load_model_from_checkpoint(
     arch_config = validate_checkpoint_contract(checkpoint)
     target_device = torch.device(device) if isinstance(device, str) else device
     model = build_model(arch_config)
-    model.load_state_dict(checkpoint["model_state_dict"])
+    try:
+        model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    except RuntimeError as exc:
+        raise ValueError(f"Incompatible checkpoint model_state_dict: {exc}") from exc
     return model.to(target_device)
 
 
