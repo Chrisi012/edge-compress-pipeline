@@ -18,9 +18,10 @@ Quantization Design Note:
 from __future__ import annotations
 
 import csv
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -61,7 +62,7 @@ class ChannelStandardizer:
     std: np.ndarray
 
     @classmethod
-    def fit(cls, x: np.ndarray, eps: float = 1e-6) -> "ChannelStandardizer":
+    def fit(cls, x: np.ndarray, eps: float = 1e-6) -> ChannelStandardizer:
         """Compute per-channel mean and clamped standard deviation from ``(N, C, T)``."""
         if x.ndim != 3:
             raise ValueError(f"Expected (N, C, T) array for fit(), got shape {x.shape}")
@@ -83,7 +84,7 @@ class ChannelStandardizer:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "ChannelStandardizer":
+    def from_dict(cls, payload: dict[str, Any]) -> ChannelStandardizer:
         """Reconstruct a ``ChannelStandardizer`` from serialized dictionary stats."""
         mean = np.asarray(payload["mean"], dtype=np.float32).reshape(-1, 1)
         std = np.asarray(payload["std"], dtype=np.float32).reshape(-1, 1)
@@ -147,7 +148,7 @@ class IMUWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         x: np.ndarray,
         y: np.ndarray,
         standardizer: ChannelStandardizer | None = None,
-    ) -> "IMUWindowDataset":
+    ) -> IMUWindowDataset:
         """Create an ``IMUWindowDataset`` directly from ``(N, C, T)`` NumPy arrays."""
         return cls(features=x, labels=y, standardizer=standardizer)
 
@@ -161,7 +162,7 @@ class IMUWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         label_col: str = "label",
         label_map: dict[str, int] | None = None,
         standardizer: ChannelStandardizer | None = None,
-    ) -> "IMUWindowDataset":
+    ) -> IMUWindowDataset:
         """Slice a continuous CSV sensor recording into ``(N, C, T)`` windows.
 
         Args:

@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+import torch
 from torch import nn
 from torch.ao.quantization import DeQuantStub, QuantStub, fuse_modules
 
@@ -185,7 +186,7 @@ class IMUNet(nn.Module):
         x = self.dequant(x)
         return x
 
-    def fuse_model(self) -> "IMUNet":
+    def fuse_model(self) -> IMUNet:
         """Fold ``Conv1d + BatchNorm1d`` in every block in-place for PTQ/QAT.
 
         Note:

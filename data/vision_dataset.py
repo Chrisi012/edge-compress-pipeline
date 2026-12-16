@@ -15,9 +15,10 @@ Design Note:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -60,7 +61,7 @@ class ImageChannelStandardizer:
     std: np.ndarray
 
     @classmethod
-    def fit(cls, x: np.ndarray, eps: float = 1e-6) -> "ImageChannelStandardizer":
+    def fit(cls, x: np.ndarray, eps: float = 1e-6) -> ImageChannelStandardizer:
         """Compute per-channel mean and clamped std from ``(N, C, H, W)`` tensor."""
         if x.ndim != 4:
             raise ValueError(f"Expected (N, C, H, W) array for fit(), got {x.shape}")
@@ -82,7 +83,7 @@ class ImageChannelStandardizer:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "ImageChannelStandardizer":
+    def from_dict(cls, payload: dict[str, Any]) -> ImageChannelStandardizer:
         """Reconstruct standardizer from serialized channel statistics."""
         mean = np.asarray(payload["mean"], dtype=np.float32).reshape(-1, 1, 1)
         std = np.asarray(payload["std"], dtype=np.float32).reshape(-1, 1, 1)
@@ -134,7 +135,7 @@ class VisionTensorDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         x: np.ndarray,
         y: np.ndarray,
         standardizer: ImageChannelStandardizer | None = None,
-    ) -> "VisionTensorDataset":
+    ) -> VisionTensorDataset:
         """Create dataset directly from ``(N, C, H, W)`` arrays (e.g., CIFAR-10)."""
         return cls(images=x, labels=y, standardizer=standardizer)
 
@@ -145,7 +146,7 @@ class VisionTensorDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         images_key: str = "images",
         labels_key: str = "labels",
         standardizer: ImageChannelStandardizer | None = None,
-    ) -> "VisionTensorDataset":
+    ) -> VisionTensorDataset:
         """Load pre-saved ``(N, C, H, W)`` vision dataset from a ``.npz`` archive."""
         path = Path(npz_path)
         if not path.is_file():
