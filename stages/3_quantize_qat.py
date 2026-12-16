@@ -50,7 +50,7 @@ from torch.utils.data import DataLoader
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager, validate_checkpoint_contract
+from utils.artifacts import StageArtifactManager, file_sha256, validate_checkpoint_contract
 from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
@@ -132,9 +132,52 @@ def _activation_observer_cls(observer_type: str) -> Any:
 
 
 def _weight_bounds(backend: str) -> tuple[int, int]:
-    # Pairwise unsigned x signed products can saturate INT16 on older x86
-    # kernels. Protect the entire activation range, including clipped outliers.
-    return (-64, 63) if backend in {"fbgemm", "x86"} else (-127, 127)
+    # Pairwise unsigned x signed products saturate INT16 accumulators on x86/fbgemm/onednn.
+    return (-64, 63) if backend in {"fbgemm", "x86", "onednn"} else (-127, 127)
+
+
+def _reset_loader_generator(loader: DataLoader[Any]) -> None:
+    """Reset DataLoader generator when present so calibration passes replay identically."""
+    generator = getattr(loader, "generator", None)
+    if generator is not None:
+        generator.manual_seed(generator.initial_seed())
+
+
+def build_quantization_provenance(
+    *,
+    requested_backend: str,
+    resolved_backend: str,
+    fold_bn: bool,
+    observer_type: str,
+    calibration_batches: int,
+    qat_enabled: bool,
+    qat_weight_decay: float,
+) -> dict[str, Any]:
+    """Capture complete backend, QConfig, code-range, and environment quantization provenance."""
+    supported = [
+        str(eng)
+        for eng in getattr(torch.backends.quantized, "supported_engines", ())
+        if str(eng).lower() != "none"
+    ]
+    w_min, w_max = _weight_bounds(resolved_backend)
+    return {
+        "requested_backend": str(requested_backend),
+        "resolved_backend": str(resolved_backend),
+        "fallback_occurred": str(requested_backend) != str(resolved_backend),
+        "supported_engines": supported,
+        "torch_version": str(torch.__version__),
+        "fold_bn": bool(fold_bn),
+        "observer": str(observer_type),
+        "calibration_batches": int(calibration_batches),
+        "activation_dtype": "quint8",
+        "activation_qscheme": "per_tensor_affine",
+        "activation_code_range": [0, 255],
+        "weight_dtype": "qint8",
+        "weight_qscheme": "per_tensor_symmetric",
+        "weight_code_range": [int(w_min), int(w_max)],
+        "qat_enabled": bool(qat_enabled),
+        "qat_weight_decay": float(qat_weight_decay),
+    }
 
 
 def build_ptq_qconfig(observer_type: str = "histogram", backend: str = "qnnpack") -> QConfig:
@@ -189,6 +232,8 @@ def build_qat_qconfig(observer_type: str = "histogram", backend: str = "qnnpack"
 def resolve_quantization_backend(
     requested_backend: str,
     supported_engines: Sequence[str] | None = None,
+    *,
+    warn: bool = True,
 ) -> str:
     """Resolve an available PyTorch quantized backend with explicit fallback warning."""
     engines = (
@@ -206,13 +251,14 @@ def resolve_quantization_backend(
         return requested
     fallback_order = ("qnnpack", "x86", "fbgemm", "onednn")
     chosen = next((eng for eng in fallback_order if eng in available), available[0])
-    logger.warning(
-        "[Stage 3] Requested quantized backend '%s' unavailable on this host "
-        "(supported=%s); falling back cleanly to '%s'.",
-        requested,
-        available,
-        chosen,
-    )
+    if warn:
+        logger.warning(
+            "[Stage 3] Requested quantized backend '%s' unavailable on this host "
+            "(supported=%s); falling back cleanly to '%s'.",
+            requested,
+            available,
+            chosen,
+        )
     return chosen
 
 
@@ -226,13 +272,15 @@ def calibrate_ptq(
     coverage: dict[str, Any] | None = None,
 ) -> nn.Module:
     """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
+    if fold_bn is not True:
+        raise ValueError("PTQ requires Conv+BN folding (fold_bn=True).")
     resolved_backend = resolve_quantization_backend(backend)
     torch.backends.quantized.engine = resolved_backend
     ptq_model = copy.deepcopy(fp32_model).cpu().eval()
-    if fold_bn:
-        ptq_model.fuse_model()
+    ptq_model.fuse_model()
     ptq_model.qconfig = build_ptq_qconfig(observer_type, resolved_backend)
 
+    _reset_loader_generator(calibration_loader)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(ptq_model, inplace=True)
@@ -243,7 +291,7 @@ def calibrate_ptq(
                 _ = ptq_model(x_batch.cpu())
                 samples += len(x_batch)
                 batches += 1
-                if coverage is not None:
+                if coverage is not None and labels is not None:
                     for label in labels.tolist():
                         counts[label] = counts.get(label, 0) + 1
             if not samples:
@@ -253,13 +301,25 @@ def calibrate_ptq(
                 dataset = calibration_loader.dataset
                 coverage["available"] = len(dataset)
                 ids = getattr(dataset, "subject_ids", None)
-                if ids is not None and isinstance(calibration_loader.sampler, torch.utils.data.SequentialSampler):
+                if ids is not None and isinstance(
+                    calibration_loader.sampler, torch.utils.data.SequentialSampler
+                ):
                     coverage["subjects"] = sorted(set(ids[:samples].tolist()))
         return convert(ptq_model.eval(), inplace=False)
 
 
+def _assert_folded_blocks(model: nn.Module) -> None:
+    """Verify Conv+BN blocks have no active unfolded BatchNorm layers remaining."""
+    for idx, block in enumerate(getattr(model, "blocks", [])):
+        if isinstance(getattr(block, "bn", None), (nn.BatchNorm1d, nn.BatchNorm2d)):
+            raise ValueError(
+                f"Block {idx} still contains an unfolded BatchNorm module; Conv+BN folding is required."
+            )
+
+
 def extract_quant_params(int8_model: nn.Module) -> dict[str, Any]:
     """Extract per-layer quantization scales, zero-points, and metadata (1D & 2D)."""
+    _assert_folded_blocks(int8_model)
     blocks_meta: list[dict[str, Any]] = []
     for block in int8_model.blocks:
         conv = block.conv
@@ -301,6 +361,7 @@ def extract_quant_params(int8_model: nn.Module) -> dict[str, Any]:
 
 def extract_folded_fp32_state_dict(int8_model: nn.Module) -> dict[str, torch.Tensor]:
     """Extract dequantized BN-folded weights and FP32 biases from converted INT8 model."""
+    _assert_folded_blocks(int8_model)
     folded: dict[str, torch.Tensor] = {}
     for idx, block in enumerate(int8_model.blocks):
         conv = block.conv
@@ -327,24 +388,72 @@ def extract_folded_fp32_state_dict(int8_model: nn.Module) -> dict[str, torch.Ten
 def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Module:
     """Reconstruct a converted INT8 model (1D or 2D) from ``quantized_qat.pth``.
 
-    Applies the exact pruned ``arch_config`` after schema and channel-geometry
-    validation, fuses ``Conv + BatchNorm``, prepares/converts the eager
-    quantized graph for the saved backend, and loads the quantized weights.
+    Applies the exact pruned ``arch_config`` after schema, BN-folding, and
+    packed backend provenance verification, converts the eager quantized graph
+    under that exact backend, and loads quantized weights with ``strict=True``.
     """
     arch_config = validate_checkpoint_contract(checkpoint)
-    extra = checkpoint.get("extra", {})
-    backend = resolve_quantization_backend(str(extra.get("backend", "qnnpack")))
-    observer = str(extra.get("observer", "histogram"))
+    extra = checkpoint.get("extra", {}) or {}
+    if extra.get("fold_bn", True) is not True:
+        raise ValueError(
+            "Cannot load quantized checkpoint with fold_bn=False; Conv+BN folding is required."
+        )
 
-    torch.backends.quantized.engine = backend
+    q_prov = extra.get("quantization_provenance")
+    saved_backend = str(
+        (q_prov.get("resolved_backend") if isinstance(q_prov, dict) else None)
+        or extra.get("backend")
+        or "qnnpack"
+    ).strip()
+    available = [
+        str(eng)
+        for eng in getattr(torch.backends.quantized, "supported_engines", ())
+        if str(eng).lower() != "none"
+    ]
+    if saved_backend not in available:
+        raise RuntimeError(
+            f"Cannot load INT8 checkpoint packed for quantization backend '{saved_backend}'; "
+            f"supported backends on this host are {available}."
+        )
+
+    observer = str(
+        (q_prov.get("observer") if isinstance(q_prov, dict) else None)
+        or extra.get("observer")
+        or "histogram"
+    )
+
+    torch.backends.quantized.engine = saved_backend
     model = build_model(arch_config).cpu().eval()
     model.fuse_model()
-    model.qconfig = build_ptq_qconfig(observer, backend)
+    model.qconfig = build_ptq_qconfig(observer, saved_backend)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(model, inplace=True)
         int8_model = convert(model, inplace=False)
-        int8_model.load_state_dict(checkpoint["model_state_dict"])
+        try:
+            int8_model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        except RuntimeError as exc:
+            raise ValueError(f"Incompatible quantized checkpoint state_dict: {exc}") from exc
+
+    expected_range = extra.get("weight_code_range") or (
+        q_prov.get("weight_code_range") if isinstance(q_prov, dict) else None
+    )
+    if isinstance(expected_range, (list, tuple)) and len(expected_range) == 2:
+        lo, hi = int(expected_range[0]), int(expected_range[1])
+        for idx, block in enumerate(int8_model.blocks):
+            w_int = block.conv.weight().int_repr()
+            if int(w_int.min()) < lo or int(w_int.max()) > hi:
+                raise ValueError(
+                    f"Quantized block {idx} weights [{int(w_int.min())}, {int(w_int.max())}] "
+                    f"exceed recorded weight_code_range [{lo}, {hi}]."
+                )
+        cls_w_int = int8_model.classifier.weight().int_repr()
+        if int(cls_w_int.min()) < lo or int(cls_w_int.max()) > hi:
+            raise ValueError(
+                f"Quantized classifier weights [{int(cls_w_int.min())}, {int(cls_w_int.max())}] "
+                f"exceed recorded weight_code_range [{lo}, {hi}]."
+            )
+
     return int8_model.eval()
 
 
@@ -377,7 +486,12 @@ def run(
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
         if artifact_mgr.metrics_exists(metrics_name):
-            metrics = artifact_mgr.load_metrics(metrics_name)
+            metrics = artifact_mgr.load_verified_stage_metrics(
+                metrics_name,
+                stage="quantize_qat",
+                checkpoint_filename=ckpt_name,
+                checkpoint_payload=ckpt,
+            )
         else:
             int8_model = load_quantized_model_from_checkpoint(ckpt)
             test_eval = evaluate_classifier(int8_model, bundle.test_loader, device="cpu")
@@ -391,6 +505,8 @@ def run(
                 "total_params": profile.total_params,
                 "total_macs": profile.total_macs,
                 "peak_sram_kb_int8": profile.peak_sram_kb_int8,
+                "checkpoint_sha256": file_sha256(artifact_mgr.checkpoint_path(ckpt_name)),
+                "provenance": ckpt.get("provenance"),
                 "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
             }
         logger.info(
@@ -408,7 +524,9 @@ def run(
     backend = resolve_quantization_backend(requested_backend)
     torch.backends.quantized.engine = backend
 
-    fold_bn = bool(stage_cfg.get("fold_bn", True))
+    fold_bn = stage_cfg.get("fold_bn", True)
+    if fold_bn is not True:
+        raise ValueError("stages.quantize_qat.fold_bn must be true.")
     ptq_cfg = stage_cfg.get("ptq", {})
     observer_type = str(ptq_cfg.get("observer", "histogram"))
     calibration_batches = int(ptq_cfg.get("calibration_batches", 4))
@@ -463,20 +581,21 @@ def run(
 
     qat_cfg = stage_cfg.get("qat", {})
     qat_enabled = bool(qat_cfg.get("enabled", True))
+    qat_weight_decay = float(qat_cfg.get("weight_decay", 1e-4))
     qat_history: list[dict[str, float | int]] = []
     best_epoch = 0
 
     if qat_enabled:
         qat_model = copy.deepcopy(fp32_model).cpu().train()
-        if fold_bn:
-            for block in qat_model.blocks:
-                fuse_modules_qat(block, ["conv", "bn"], inplace=True)
+        for block in qat_model.blocks:
+            fuse_modules_qat(block, ["conv", "bn"], inplace=True)
         qat_model.qconfig = build_qat_qconfig(observer_type, backend)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             prepare_qat(qat_model, inplace=True)
 
         # Warm up activation/weight observers on calibration split before STE training
+        _reset_loader_generator(bundle.calibration_loader)
         qat_model.eval()
         with torch.no_grad():
             for x_batch, _ in islice(bundle.calibration_loader, calibration_batches or None):
@@ -487,7 +606,7 @@ def run(
         freeze_bn_after = int(qat_cfg.get("freeze_bn_after_epoch", 6))
         freeze_obs_after = int(qat_cfg.get("freeze_observer_after_epoch", 8))
 
-        optimizer = AdamW(qat_model.parameters(), lr=qat_lr, weight_decay=1e-4)
+        optimizer = AdamW(qat_model.parameters(), lr=qat_lr, weight_decay=qat_weight_decay)
         scheduler = CosineAnnealingLR(optimizer, T_max=max(qat_epochs, 1))
 
         best_val_acc = -1.0
@@ -576,10 +695,22 @@ def run(
         else (bundle_std.to_dict() if bundle_std is not None else None)
     )
 
+    q_provenance = build_quantization_provenance(
+        requested_backend=requested_backend,
+        resolved_backend=backend,
+        fold_bn=fold_bn,
+        observer_type=observer_type,
+        calibration_batches=calibration_batches,
+        qat_enabled=qat_enabled,
+        qat_weight_decay=qat_weight_decay,
+    )
+
     extra_payload: dict[str, Any] = {
         "source_checkpoint": str(upstream_path),
         "backend": backend,
         "requested_backend": requested_backend,
+        "fold_bn": fold_bn,
+        "quantization_provenance": q_provenance,
         "weight_code_range": list(_weight_bounds(backend)),
         "observer": observer_type,
         "qat_enabled": qat_enabled,
@@ -608,6 +739,8 @@ def run(
         "arch_config": arch_config,
         "backend": backend,
         "requested_backend": requested_backend,
+        "fold_bn": fold_bn,
+        "quantization_provenance": q_provenance,
         "weight_code_range": list(_weight_bounds(backend)),
         "observer": observer_type,
         "qat_enabled": qat_enabled,
@@ -624,6 +757,8 @@ def run(
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
         "disk_size_kb": disk_size_kb,
         "quant_params": quant_params,
+        "checkpoint_sha256": file_sha256(ckpt_path),
+        "provenance": artifact_mgr.last_saved_provenance,
         "checkpoint_path": str(ckpt_path),
     }
     artifact_mgr.save_metrics(metrics_name, full_metrics)
