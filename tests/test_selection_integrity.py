@@ -5,6 +5,8 @@ import shutil
 
 import numpy as np
 import pytest
+import torch
+from torch.ao.quantization import FakeQuantize
 
 from data import build_dataloaders
 from eval import run_ablation as ablation
@@ -85,7 +87,24 @@ def test_pipeline_export_never_reads_test_without_final_benchmark(tmp_path, monk
     bundle = build_dataloaders(cfg)
     guard = guard_test_data(bundle, monkeypatch)
     monkeypatch.setattr("run_pipeline.build_dataloaders", lambda _: bundle)
+    observed = []
+    forward = FakeQuantize.forward
+    calibrate = ablation.STAGE3_MOD.calibrate_ptq
+
+    def track_fake_quant(self, x):
+        if not torch.jit.is_tracing() and self.observer_enabled.item():
+            assert not self.training, "QAT updated an observer on a training batch"
+            observed.append(x.shape)
+        return forward(self, x)
+
+    def track_ptq(fp32_model, calibration_loader, *args, **kwargs):
+        assert calibration_loader.dataset is bundle.datasets["calibration"]
+        return calibrate(fp32_model, calibration_loader, *args, **kwargs)
+
+    monkeypatch.setattr(ablation.STAGE3_MOD, "calibrate_ptq", track_ptq)
+    monkeypatch.setattr(FakeQuantize, "forward", track_fake_quant)
     result = run_pipeline(cfg)
+    assert observed
     assert result["stages"]["export_edge"]["result"]["test_sample"]["split"] == "val"
     assert not guard["reads"]
 

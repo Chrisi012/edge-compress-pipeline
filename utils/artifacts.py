@@ -502,6 +502,7 @@ def _normalized_stage_cfg(stage: str, settings: dict[str, Any], cfg: dict[str, A
         except Exception:
             resolved_backend = requested_backend
         base["resolved_backend"] = resolved_backend
+        base["observer_input_split"] = "calibration"
     elif stage == "export_edge":
         base.setdefault("onnx_opset", 17)
         base.setdefault("export_onnx", True)
