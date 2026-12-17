@@ -64,10 +64,69 @@ Evaluated across all 5 seeds on raw unstandardized held-out windows (`2,947` win
 
 *(Dominant failure modes are DC `bias_drift` and additive `gaussian_noise`; `sample_dropout` up to 30% and `axis_scale` up to 35% retain >86.7% INT8 Macro-F1, and LiteRT INT8 matches PyTorch INT8 within 0.01% retention across all 18 perturbation levels.)*
 
-### Pending Local GPU & Physical Hardware Validations
+### EuroSAT RGB five-seed results
 
-- **5-Seed EuroSAT RGB Research Study (`configs/research/gpu_sbc_eurosat_research.yaml`)**: Code, duplicate/geographic split guards, validation-only selection, and lightweight CI smoke tests are implemented and verified, while the full 5-seed EuroSAT ablation and radiometric robustness runs are **pending local CUDA GPU execution** (see [Benchmark Protocol](docs/BENCHMARK_PROTOCOL.md) or run with `--resume`). Single-seed (`seed=42`) verified host results from `v0.8.0` remain shown below.
-- **Physical Edge Silicon**: On-board ESP32 / ESP32-C3 (`arena_used_bytes()`, `esp_timer_get_time()`) and NVIDIA Jetson TensorRT (`trtexec` FP16/INT8-QDQ) measurements remain **pending physical hardware validation** (see checklists in [Deployment Guide](docs/DEPLOYMENT_GUIDE.md)).
+**Validation-selected models achieved 92.74 ± 0.49% held-out accuracy** (95% CI [92.13, 93.35]) and **92.42 ± 0.55% Macro-F1** (95% CI [91.74, 93.10]). Among candidates within the Flash and arena budgets, validation Macro-F1 selected CE-only retraining for seeds 42, 123 and 456, and INT8 QAT for 789 and 999. The 4,050 test images played no role in selection.
+
+The [EuroSAT research configuration](configs/research/gpu_sbc_eurosat_research.yaml) ran locally on an RTX 3050. All five seeds shared one split (seed 42) of 18,900 training, 2,700 validation, 1,350 calibration and 4,050 test images. The standard JPEG patches lack coordinates and coordinate reference system (CRS) metadata. The loader used `deduplicated_stratified_fallback`, kept two near-duplicate pairs together and recorded **zero cross-split group overlaps**. Geographic independence remains unverified.
+
+#### Held-out performance after 50% channel pruning
+
+The baseline has 391,466 parameters and 15,043,072 MACs. Every compact arm uses the same 98,970-parameter architecture with 3,982,592 MACs. Values are means ± sample SD across training seeds with 95% Student-*t* intervals.
+
+| Configuration | Test accuracy (%) | 95% CI | Test Macro-F1 (%) | 95% CI |
+|---|---:|---:|---:|---:|
+| Baseline FP32 | 93.02 ± 0.49 | [92.41, 93.62] | 92.71 ± 0.53 | [92.05, 93.37] |
+| Structured pruning before retraining | 16.91 ± 4.83 | [10.91, 22.90] | 9.74 ± 5.45 | [2.97, 16.51] |
+| Compact From Scratch (FP32) | 90.81 ± 0.84 | [89.77, 91.86] | 90.37 ± 0.89 | [89.26, 91.48] |
+| Retrain (CE only) | 92.77 ± 0.45 | [92.21, 93.33] | 92.45 ± 0.50 | [91.83, 93.07] |
+| Retrain (CE + KD) | 92.23 ± 0.33 | [91.82, 92.64] | 91.91 ± 0.38 | [91.44, 92.38] |
+| PTQ INT8 (MinMax) | 92.06 ± 0.64 | [91.27, 92.85] | 91.74 ± 0.67 | [90.92, 92.57] |
+| PTQ INT8 (Percentile) | 92.09 ± 0.46 | [91.51, 92.67] | 91.77 ± 0.49 | [91.16, 92.39] |
+| QAT INT8 | 92.56 ± 0.46 | [91.99, 93.13] | 92.24 ± 0.49 | [91.63, 92.85] |
+
+![EuroSAT test accuracy and Macro-F1 with confidence intervals, footprint and training time](docs/assets/ablation_eurosat.png)
+
+**Distillation reduced accuracy on all five seeds.** With `alpha=0.5`, `T=4.0` and eight recovery epochs, the paired accuracy difference (CE + KD minus CE only) was **−0.54 ± 0.25 pp** (*p* = 0.0080). Relative to Compact From Scratch, pruning with CE-only retraining gained **+1.96 pp** (*p* = 0.0089) and QAT INT8 gained **+1.74 pp** (*p* = 0.0192). Both gains were significant under the paired *t* rule. Training budgets differed across those arms. The QAT–baseline comparison was inconclusive.
+
+<details>
+<summary>All seven paired accuracy comparisons</summary>
+
+Differences are candidate minus reference in percentage points (pp). The paired *t* tests are two-sided and unadjusted. No Wilcoxon signed-rank test reached *p* < 0.05. These comparisons describe variation across five training seeds on one split.
+
+| Candidate − reference | Mean ± SD (pp) | 95% paired CI (pp) | Paired *t* p | Wilcoxon p |
+|---|---:|---:|---:|---:|
+| CE + KD − CE only | −0.54 ± 0.25 | [−0.84, −0.23] | 0.0080 | 0.0625 |
+| CE + KD − Compact From Scratch | +1.42 ± 0.80 | [+0.42, +2.42] | 0.0170 | 0.0625 |
+| CE only − Compact From Scratch | +1.96 ± 0.92 | [+0.81, +3.10] | 0.0089 | 0.0625 |
+| QAT INT8 − Percentile PTQ | +0.47 ± 0.24 | [+0.17, +0.77] | 0.0120 | 0.0625 |
+| Percentile PTQ − MinMax PTQ | +0.03 ± 0.23 | [−0.26, +0.32] | 0.7899 | 1.0000 |
+| QAT INT8 − Baseline FP32 | −0.46 ± 0.52 | [−1.10, +0.18] | 0.1170 | 0.0625 |
+| QAT INT8 − Compact From Scratch | +1.74 ± 1.03 | [+0.47, +3.02] | 0.0192 | 0.0625 |
+
+</details>
+
+#### EuroSAT radiometric robustness
+
+The five-seed robustness study used the first 1,000 held-out images for both clean and perturbed scores. Each of six perturbations had three severity levels. Retention measures how much of each model’s clean Macro-F1 it retained, averaged across seeds and the 18 perturbed conditions.
+
+| Model | Clean Macro-F1 (%) | Mean perturbed Macro-F1 (%) | Mean retention (%) |
+|---|---:|---:|---:|
+| FP32 Base | 93.17 ± 0.49 | 47.99 | 51.50 |
+| Retrained (CE + KD) | 92.26 ± 0.27 | 48.75 | 52.84 |
+| INT8 QAT (PyTorch) | 92.55 ± 0.61 | 48.64 | 52.56 |
+| ONNX FP16 (ORT) | 92.30 ± 0.30 | 48.78 | 52.84 |
+| ONNX INT8 QDQ (ORT) | 92.57 ± 0.56 | 48.65 | 52.56 |
+
+![EuroSAT Macro-F1 across six radiometric perturbations and three severities per family](docs/assets/robustness_eurosat.png)
+
+**PyTorch INT8 QAT and ONNX INT8 QDQ tracked closely** in aggregate. Both retained 52.56% of clean Macro-F1 to two decimals. The largest gap in mean Macro-F1 was 0.1036 pp at 1% hot pixels. Individual predictions can still differ. Radiometric noise at σ = 0.10 caused the largest drop, leaving both INT8 models at 6.17% Macro-F1.
+
+The [benchmark protocol](docs/BENCHMARK_PROTOCOL.md#eurosat-validation-results) lists per-seed selections and training costs. The [FP16 export check](docs/DEPLOYMENT_GUIDE.md#eurosat-fp16-parity) explains the research tolerance change from `0.025` to `0.15`. A separate 128-image check found 100% top-1 agreement and a mean absolute logit difference of 0.0053.
+
+### Physical hardware validation
+
+On-board ESP32 and ESP32-C3 memory and latency measurements and Jetson TensorRT FP16/INT8 validation remain pending. See the [deployment checklists](docs/DEPLOYMENT_GUIDE.md).
 
 ## v0.8.0 Host Verification Reference (Seed 42)
 
@@ -158,7 +217,7 @@ edge-compress-pipeline/
 | `configs/research/imu_esp32_uci_har_research.yaml` | ESP32 (5-seed research) | `IMUNet` / TFLM (UCI-HAR `official_subject_holdout`) | Verified (5 seeds) |
 | `configs/gpu_sbc.yaml` | Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / ORT & TRT (Synthetic RGB) | Active |
 | `configs/gpu_sbc_eurosat.yaml` | Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / ORT & TRT (EuroSAT RGB) | Active |
-| `configs/research/gpu_sbc_eurosat_research.yaml` | Edge GPU SBC (5-seed research) | `EdgeVisionNet` / ORT & TRT (EuroSAT deduplicated/geo) | Ready (5-seed run pending local GPU) |
+| `configs/research/gpu_sbc_eurosat_research.yaml` | Edge GPU SBC (5-seed research) | `EdgeVisionNet` / ORT (EuroSAT deduplicated split) | [Verified (5 seeds)](#eurosat-rgb-five-seed-results) |
 
 <details>
 <summary>Historical benchmarks through v0.7.0 (earlier export and calibration settings)</summary>
@@ -327,7 +386,7 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 
 ## Limitations
 
-- **EuroSAT Spatial Metadata & Pending 5-Seed GPU Run**: The public Zenodo `EuroSAT_RGB.zip` JPEG archive strips GeoTIFF georeferencing metadata; `configs/research/gpu_sbc_eurosat_research.yaml` therefore applies exact SHA-256 + 64-bit `dHash` duplicate grouping and transparently logs `geo_metadata_available: false` (`deduplicated_stratified_fallback`) unless GeoTIFF/sidecar coordinates are supplied via `data.geo_metadata_path`. The full 5-seed EuroSAT ablation and radiometric robustness suite is pending local CUDA GPU execution (`--resume` ready).
+- **EuroSAT spatial coverage**. Duplicate grouping keeps visually similar pairs in one split. Nearby patches may still share landscape features. Evaluating transfer to unseen regions requires spatial metadata and a geographic holdout.
 - **Host-Only Latency & No On-Device Power/Cycle Telemetry**: Physical ESP32 / ESP32-C3 TFLM runtime latency, peak C++ `arena_used_bytes()`, power draw, and Jetson TensorRT `trtexec` FP16/INT8-QDQ timings have **not** yet been measured on physical silicon; see pending checklists in [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md).
 - **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
@@ -341,7 +400,7 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 - **`v0.6.0`**: Real-world UCI-HAR 3-seed controlled ablation study (`eval/run_ablation.py`), Stage 4 C++17 firmware header exports (`sensor_params.h` with train-split channel standardization and `test_sample.h` golden INT8 parity vector), and standalone ESP-IDF TFLM firmware example for ESP32 / ESP32-C3 in `examples/esp32_imu/`.
 - **`v0.7.0`**: Real-world EuroSAT RGB (`64×64`, 10-class) `gpu_sbc` benchmark (`configs/gpu_sbc_eurosat.yaml`), checksum-verified download and NPZ conversion helper (`scripts/download_eurosat.py`), stratified train-only vision loader, and verified static FP32/FP16/INT8-QDQ ONNX Runtime results (`93.53%` INT8 QDQ accuracy, `-74.7%` params, `-73.5%` MACs).
 - **`v0.8.0`**: Temporal padding checks, live IMU preprocessing, checkpoint provenance, paired runtime diagnostics, symmetric QDQ export and controlled calibration and ablations.
-- **`v1.0.0-rc1`**: Strict `official_subject_holdout` UCI-HAR leakage audit, SHA-256 + 64-bit `dHash` duplicate & geographic EuroSAT splitting, 5-seed controlled 8-arm ablations (`Compact From Scratch`, 95% Student-$t$ CIs, paired $t$/Wilcoxon tests, training cost, `--resume`), physical IMU & vision robustness suite, separated `configs/ci/` vs. `configs/research/`, verified 5-seed UCI-HAR study & figures, and complete methodology/protocol/deployment/audit documentation.
+- **`v1.0.0-rc1`**: Strict `official_subject_holdout` UCI-HAR leakage audit, SHA-256 + 64-bit `dHash` duplicate & geographic EuroSAT splitting, 5-seed controlled 8-arm ablations (`Compact From Scratch`, 95% Student-$t$ CIs, paired $t$/Wilcoxon tests, training cost, `--resume`), physical IMU & vision robustness suite, separated `configs/ci/` vs. `configs/research/`, verified five-seed UCI-HAR and EuroSAT RGB results and plots, and complete methodology/protocol/deployment/audit documentation.
 
 ## License
 

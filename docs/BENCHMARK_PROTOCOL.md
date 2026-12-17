@@ -54,7 +54,38 @@ For each of the 5 training seeds (`[42, 123, 456, 789, 999]`), data splits remai
 
 ### Validation-Only Model Selection Rule
 - Within every training stage (`0`, `2`, `3`, and `Compact From Scratch`), the checkpoint saved for downstream use is selected strictly by maximum **validation accuracy** (`val_loader`).
-- Across the compressed deployment candidates (`Compact From Scratch`, `Retrain CE`, `Retrain CE+KD`, `PTQ MinMax`, `PTQ Hist/Perc`, `QAT INT8`), `select_best_candidate_on_validation()` picks the winning configuration strictly on **mean validation Macro-F1** (tie-broken by validation accuracy) and reports the independent held-out **test** metrics separately.
+- For each seed, `select_best_candidate_on_validation()` ranks six compressed candidates by budget compliance, validation Macro-F1, validation accuracy and finally smaller Flash footprint. It excludes the baseline and unretrained pruned model. Only after selection do we summarize the winners’ held-out scores across seeds.
+
+### EuroSAT validation results
+
+The [five-seed study](../README.md#eurosat-rgb-five-seed-results) used a fixed split with 18,900 train, 2,700 validation, 1,350 calibration and 4,050 test images. The audit found zero exact duplicates and two near-duplicate pairs. Both pairs stayed intact, with zero groups shared across splits. All five selected models met the configured budgets.
+
+| Training seed | Validation winner | Val Macro-F1 (%) | Test accuracy (%) | Test Macro-F1 (%) | KD − CE accuracy (pp) |
+|---|---|---:|---:|---:|---:|
+| 42 | CE only | 90.8845 | 92.3704 | 91.9778 | −0.6173 |
+| 123 | CE only | 92.3708 | 93.5309 | 93.2803 | −0.8642 |
+| 456 | CE only | 91.4020 | 92.6667 | 92.3682 | −0.3457 |
+| 789 | QAT INT8 | 90.7135 | 92.8395 | 92.5445 | −0.2469 |
+| 999 | QAT INT8 | 91.5210 | 92.2963 | 91.9242 | −0.6173 |
+
+The last column compares the two recovery arms for every seed, independently of selection. The winners averaged **92.74 ± 0.49% accuracy** (95% CI [92.13, 93.35]) and **92.42 ± 0.55% Macro-F1** (95% CI [91.74, 93.10]) on the held-out test split.
+
+#### Training cost and validation scores
+
+The RTX 3050 run used 10 baseline epochs, eight recovery epochs and four QAT epochs. Compact From Scratch had the same channel widths as the pruned model and the baseline’s 10-epoch budget. The CE-only and QAT advantages over scratch therefore compare different amounts of training. Times below are cumulative means from this run. Training GFLOPs are estimates.
+
+| Configuration | Mean val Macro-F1 (%) | Cumulative epochs | Time (s) | Training GFLOPs |
+|---|---:|---:|---:|---:|
+| Baseline FP32 | 91.79 | 10 | 20.7 | 17,058.84 |
+| Structured pruning | 9.61 | 10 | 21.7 | 17,058.84 |
+| Compact From Scratch | 89.84 | 10 | 12.6 | 4,516.26 |
+| Retrain (CE only) | 91.30 | 18 | 32.5 | 20,671.85 |
+| Retrain (CE + KD) | 90.95 | 18 | 36.3 | 25,220.88 |
+| PTQ INT8 (MinMax) | 90.46 | 18 | 39.6 | 25,220.88 |
+| PTQ INT8 (Percentile) | 90.45 | 18 | 40.3 | 25,220.88 |
+| QAT INT8 | 91.27 | 22 | 76.9 | 27,027.38 |
+
+The [ablation plot](assets/ablation_eurosat.png) shows held-out metrics and footprint. The profile requested `fbgemm`. All five `06_qat_int8/quant_metrics.json` files record `onednn` as the resolved backend. See the [deployment guide](DEPLOYMENT_GUIDE.md#eurosat-fp16-parity) for the FP16 tolerance used in this profile.
 
 ---
 
@@ -67,7 +98,7 @@ For each of the 5 training seeds (`[42, 123, 456, 789, 999]`), data splits remai
   3. `+ Retrain (CE only)` vs. `Compact From Scratch (FP32)`
   4. `+ PTQ INT8 (Hist/Perc)` vs. `+ PTQ INT8 (MinMax)`
   5. `+ QAT INT8` vs. `+ PTQ INT8 (Hist/Perc)`
-  6. `+ QAT INT8` vs. `+ Retrain (CE + KD)`
+  6. `+ QAT INT8` vs. `Compact From Scratch (FP32)`
   7. `+ QAT INT8` vs. `Baseline FP32`
 - **No Unfounded Superiority Claims**: Superiority is stated only when $n \ge 5$, the paired 95% CI excludes $0$, and two-sided $p < 0.05$. Otherwise differences are reported explicitly as statistically inconclusive.
 
@@ -96,6 +127,24 @@ Perturbations are injected into raw unstandardized held-out test inputs prior to
 | `radiometric_noise` | Optical readout / shot Gaussian noise ($\sigma$) | `0.02`, `0.05`, `0.10` |
 | `channel_gain` | Spectral band white-balance gain mismatch ($\pm \epsilon$) | `0.08`, `0.18`, `0.30` |
 | `hot_pixels` | Defective / cosmic-ray impulse pixels (fraction) | `0.002`, `0.010`, `0.025` |
+
+### EuroSAT robustness results
+
+The completed run used `--max-samples 1000` and perturbation seed 42. Each of the 18 conditions used the same first 1,000 test images across all five seeds and all five models. Clean scores use that same subset. ONNX Runtime used the CPU execution provider. The [full curves](assets/robustness_eurosat.png) show how mean Macro-F1 changed with severity.
+
+| Condition | PyTorch INT8 QAT Macro-F1 (%) | ONNX INT8 QDQ Macro-F1 (%) |
+|---|---:|---:|
+| Clean | 92.55 ± 0.61 | 92.57 ± 0.56 |
+| Brightness shift 0.22 | 36.32 ± 2.26 | 36.36 ± 2.18 |
+| Contrast haze 0.55 | 18.69 ± 3.28 | 18.65 ± 3.36 |
+| Gamma 1.90 | 26.80 ± 2.06 | 26.80 ± 2.02 |
+| Radiometric noise 0.10 | 6.17 ± 1.63 | 6.17 ± 1.67 |
+| Channel gain 0.30 | 45.40 ± 1.55 | 45.42 ± 1.62 |
+| Hot pixels 0.025 | 16.94 ± 2.95 | 16.96 ± 2.85 |
+
+These rows show clean inputs and the highest listed severity in each family. Averaging all 18 perturbed conditions gave 48.64% Macro-F1 for PyTorch and 48.65% for QDQ. Both retained 52.56% of their clean score after rounding.
+
+The local evidence directory `artifacts/gpu_sbc_eurosat_research_v1/` contains `ablation_table.md`, `ablation_table.json`, `robustness_table.md` and `robustness_report.json`. Per-seed selections and split audits are also recorded under `ablation_runs/seed_<S>/seed_result.json`.
 
 ---
 

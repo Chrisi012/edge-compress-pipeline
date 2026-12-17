@@ -78,7 +78,7 @@ Real-valued tensors $r$ are mapped to signed/unsigned 8-bit integers $q \in [q_{
 
 $$q = \text{clip}\!\left(\left\lfloor \frac{r}{S} \right\rceil + Z,\; q_{\min},\; q_{\max}\right), \qquad \hat{r} = S\,(q - Z)$$
 
-- **Weights**: Per-channel (or per-tensor where required by backend) symmetric quantization ($Z = 0$, $q \in [-127, 127]$).
+- **Weights** use symmetric quantization with $Z = 0$, per channel or per tensor depending on the backend. QNNPACK uses `[-127, 127]`. FBGEMM, x86 and oneDNN use `[-64, 63]` in INT8 storage. The five EuroSAT QAT runs used oneDNN.
 - **Activations**: Per-tensor affine quantization calibrated strictly on the held-out `calibration` split (never on `test`).
 
 ### 4.3 Spike-Resilient PTQ Calibration (MinMax vs. Histogram / Percentile)
@@ -125,7 +125,7 @@ Satellite image tiles suffer from both near-duplicate patches and spatial autoco
 
 ### 6.1 Validation-Only Selection Invariant
 - Every training stage (`0_train_base.py`, `2_retrain.py`, `3_quantize_qat.py`) selects its best checkpoint strictly by maximizing **validation** accuracy (`val_loader`).
-- In `eval/run_ablation.py`, candidate comparison selects the best deployable compressed configuration strictly by mean **validation** Macro-F1 (tie-broken by validation accuracy) across seeds, then reports independent held-out **test** metrics separately.
+- In `eval/run_ablation.py`, selection runs independently for each training seed. Candidates meeting the Flash and arena budgets rank first, followed by higher validation Macro-F1, higher validation accuracy and smaller Flash footprint. The [EuroSAT results](BENCHMARK_PROTOCOL.md#eurosat-validation-results) aggregate the selected candidates’ held-out scores across seeds.
 
 ### 6.2 Multi-Seed Confidence Intervals & Paired Tests
 Across $n \ge 5$ training seeds on identical fixed data splits, metric summaries report sample mean $\bar{x}$, unbiased standard deviation $s$ ($\text{ddof} = 1$), and the two-sided 95% Student-$t$ confidence interval:
@@ -135,7 +135,9 @@ $$\text{CI}_{95\%} = \bar{x} \pm t_{0.975,\, n-1}\, \frac{s}{\sqrt{n}}$$
 For any two configurations $(A, B)$ evaluated on the same seed set $\{s_1, \dots, s_n\}$, let $d_i = x_{A,i} - x_{B,i}$ be the paired difference:
 1. **Paired Student-$t$ Test** (`scipy.stats.ttest_rel`) and 95% CI on $\bar{d}$.
 2. **Wilcoxon Signed-Rank Test** (`scipy.stats.wilcoxon`, exact/non-parametric) when $n \ge 5$ and $\exists i : d_i \neq 0$.
-3. **Conservative Claim Rule**: A result is labeled `statistically_supported` **only if** $n \ge 5$, the paired 95% CI excludes $0$, and two-sided $p < 0.05$. Otherwise it is explicitly reported as `inconclusive_no_significant_difference` or `insufficient_seeds`.
+3. **Decision rule**. The report uses `paired_difference_detected` when $n \ge 5$, the paired 95% CI excludes zero and the two-sided paired *t* test gives $p < 0.05$. The seven comparisons use unadjusted p-values. Wilcoxon results are reported separately.
+
+In the [EuroSAT ablation](../README.md#eurosat-rgb-five-seed-results), both recovery arms used the same pruned initialization and eight epochs. Adding KD (`alpha=0.5`, `T=4.0`) reduced accuracy on every seed. The paired difference was −0.54 ± 0.25 pp (95% CI [−0.84, −0.23], paired *t* p = 0.0080, Wilcoxon p = 0.0625). This result applies to that schedule and fixed split. The intervals quantify training-seed variation and cannot establish generalization to unseen geographic regions.
 
 ---
 
@@ -152,3 +154,7 @@ All robustness perturbations are applied strictly in the **raw physical input do
   - *Sample dropout*: Bernoulli zeroing of dropped telemetry packets at probability $p$.
 - **Vision Radiometric Perturbations (`gpu_sbc`)**:
   - *Brightness shift*, *contrast/atmospheric haze*, *gamma nonlinearity*, *additive radiometric Gaussian noise*, *RGB channel gain mismatch*, and *impulse hot/dead pixels*, all clipped to $[0, 1]$ before train-split standardization.
+
+### Interpreting EuroSAT retention
+
+For each model and seed, divide perturbed Macro-F1 by clean Macro-F1 on the same 1,000 images and multiply by 100. Average these percentages across the five seeds and then equally across 18 conditions. The [robustness results](BENCHMARK_PROTOCOL.md#eurosat-robustness-results) compare aggregate scores. Equal rounded retention does not imply identical predictions or logits.
