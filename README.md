@@ -10,6 +10,15 @@ A modular, reproducible PyTorch repository implementing an end-to-end Edge AI mo
 
 Set `enabled: false` to reuse a stage checkpoint. Keep the original data available for resume, export and evaluation. Use `--dry-run` to inspect the plan without loading data.
 
+## Hardware-aware optimization
+
+Run `python -m eval.pareto_sweep --config configs/imu_esp32.yaml` or use `configs/gpu_sbc.yaml` to search structured pruning ratios. Each candidate gets a separate directory, a validation score and an assessment against the target limits. The sweep ranks eligible models by non-dominated sorting and saves the selected artifact path, SHA-256, full fronts and reasons for rejection. The test set is excluded from selection.
+
+- [Configure limits, objectives and measured hardware results](docs/hardware_optimization.md)
+- [Review the UCI-HAR and EuroSAT optimization results and plots](docs/optimization_results.md)
+
+Stage 4 writes `hardware_report.json` with file size, theoretical weight storage, live activation memory, workspace assumptions and supplied device measurements. A required cost without evidence blocks selection. Use `--rescore` to apply new limits or import board results without retraining. The vision profiles default to compact signed QDQ for search and retain the original ONNX exports.
+
 ## v0.8.0 deployment and reproducibility
 
 **Migrating from earlier releases**
@@ -259,7 +268,7 @@ For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-com
 
 - **`model_data.h` / `model_data.cc`**: 16-byte aligned INT8 `TFL3` FlatBuffer C array (`model_data`, `model_data_len`, `MODEL_DATA_SIZE_BYTES`).
 - **`sensor_params.h`**: Input geometry (`[1, 1, T, C]`), class names, and train-split z-score `kChannelMean` / `kChannelStd` (with safe identity fallback `mean=0.0f, std=1.0f` when unstandardized) plus inline `NormalizeSensorChannel()` / `QuantizeNormalizedToInt8()` helpers.
-- **`test_sample.h`** contains the first normalized test window, its quantized NHWC input, reference logits and class. Generate it with LiteRT for firmware checks within one INT8 step. The PyTorch fallback supports a class check only.
+- **`test_sample.h`** contains the first normalized test window (validation window during a search), its quantized NHWC input, reference logits and class. Generate it with LiteRT for firmware checks within one INT8 step. The PyTorch fallback supports a class check only.
 
 The [ESP-IDF firmware](examples/esp32_imu/README.md) registers `Pad`, `Conv2D`, `AveragePool2D`, `FullyConnected` and `Reshape`. It checks I/O quantization, measures `arena_used_bytes()` and times 50 invocations. For live UCI-HAR input, set `dataset.sensor_axes` to the board mounting and start at rest. The 50 Hz MPU-6050 path converts angular velocity to rad/s and subtracts a continuous 0.3 Hz gravity estimate in g. This causal filter approximates offline preprocessing. Validate it on live recordings.
 
@@ -267,9 +276,11 @@ See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy comman
 
 ## Measurement Methodology
 
-- **Analytical Compute & Peak Activation SRAM (`models/profiler.py`)**: Parameter counts, exact Multiply-Accumulate operations (`MACs`), and peak activation memory are evaluated deterministically via forward hooks on a structural FP32 instance built from the saved `arch_config` (since converted `torch.ao.nn.quantized` modules pack weights out of standard `nn.Parameters`). Peak SRAM follows a conservative ping-pong adjacent-buffer model: $\max_l (\text{numel}(x_l) + \text{numel}(y_l)) \times \text{dtype\\_bytes}$, isolating tensor arena scaling without TFLM allocator fragmentation or runtime descriptor overhead.
+- **Analytical Compute & Peak Activation SRAM (`models/profiler.py`)**: Parameter counts, exact Multiply-Accumulate operations (`MACs`), and peak activation memory are evaluated deterministically via forward hooks on a structural FP32 instance built from the saved `arch_config` (since converted `torch.ao.nn.quantized` modules pack weights out of standard `nn.Parameters`). The legacy structural SRAM column uses an adjacent-buffer model: $\max_l (\text{numel}(x_l) + \text{numel}(y_l)) \times \text{dtype\\_bytes}$, isolating tensor arena scaling without TFLM allocator fragmentation or runtime descriptor overhead.
 - **Artifact Disk / Flash Footprint**: Stage 0–2 entries measure serialized `.pth` checkpoints; ESP32 Stage 4 measures the exported INT8 `model_int8.tflite` FlatBuffer (`TFL3`) and its aligned C byte-array length; GPU/SBC Stage 4 reports both `.pth` checkpoints and static `(1, 3, H, W)` (`(1, 3, 32, 32)` or `(1, 3, 64, 64)`) `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` file sizes in KB/MB.
 - **Latency Benchmarking**: Reported latencies measure single-sample (`batch_size=1`) host CPU execution in PyTorch (`eval.benchmark`) or ONNX Runtime `CPUExecutionProvider` after warmup. They provide reproducible relative speedups on this host rather than physical ESP32 microcontroller cycles or Jetson TensorRT GPU inference timings.
+
+The deployment profiler separately tracks live tensors in the selected export. Its graph estimates and the structural benchmark columns exclude unreported allocator and runtime overhead. See [resource evidence](docs/hardware_optimization.md#limits-and-resource-evidence).
 
 ## Limitations
 
