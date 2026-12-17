@@ -146,6 +146,10 @@ def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Pat
     smoke_cfg["stages"]["train_base"]["epochs"] = 1
     smoke_cfg["stages"]["retrain"]["epochs"] = 1
 
+    smoke_cfg.setdefault("research", {})["margins_pp"] = {
+        "equivalence": {"kd_vs_ce.accuracy_pp": 0.5},
+        "non_inferiority": {"qat_vs_ptq_configured.macro_f1_pp": 1.0},
+    }
     out_dir = tmp_path / "ablation_research"
     plot_file = tmp_path / "ablation_plot.png"
     report = run_ablation(
@@ -175,7 +179,15 @@ def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Pat
     assert scratch_row["accuracy_pct_ci95_low"] is not None
 
     # Paired comparisons and pooled confusion matrices must be populated
+    plan = json.loads((out_dir / "analysis_plan.json").read_text())
+    assert plan == loaded["analysis_plan"]
+    assert plan["families"]["primary"] == ["kd_vs_ce.accuracy_pp", "qat_vs_ptq_configured.accuracy_pp"]
+    assert len(plan["families"]["exploratory"]) == 12
     paired = loaded["paired_comparisons"]
+    assert paired["kd_vs_ce"]["accuracy_pp"]["family_size"] == 2
+    assert paired["kd_vs_ce"]["macro_f1_pp"]["family_size"] == 12
+    assert not paired["kd_vs_ce"]["accuracy_pp"]["equivalence"]["established"]
+    assert "t p raw / Holm" in md_text and "non_inferiority" in md_text
     assert {"kd_vs_ce", "prune_kd_vs_compact_scratch", "qat_vs_ptq_configured", "qat_vs_compact_scratch"} <= set(paired.keys())
     assert loaded["pooled_confusion_matrices"]["+ QAT INT8"]["total_samples"] == 120
     assert loaded["validation_selection_summary"]["selection_split"] == "val"
@@ -195,4 +207,8 @@ def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Pat
         resume=True,
     )
     assert resumed["summary"] == report["summary"]
+    smoke_cfg["research"]["margins_pp"]["equivalence"]["kd_vs_ce.accuracy_pp"] = 1.5
+    with pytest.raises(ValueError, match="analysis plan"):
+        run_ablation(smoke_cfg, pruning_ratio=0.50, seeds=[42, 123], output_dir=out_dir,
+                     include_compact_scratch=True, resume=True)
 

@@ -39,10 +39,10 @@ from torch.utils.data import DataLoader
 from data import build_dataloaders
 from eval.ablation_cache import cache_identity, load_seed, save_seed
 from eval.benchmark import compute_classification_metrics, verify_tflite_litert
+from eval.research import METRICS, analysis_plan, compare_arms
 from eval.runtime import score_export
 from eval.statistics import (
     aggregate_confusion_matrices,
-    paired_comparison,
     summarize_metric,
 )
 from models import build_model
@@ -51,6 +51,7 @@ from models.profiler import profile_model
 from stages.export.quality import ExportQualityError
 from utils.artifacts import (
     StageArtifactManager,
+    _digest,
     atomic_output_path,
     atomic_write_json,
     atomic_write_text,
@@ -754,7 +755,7 @@ def _run_single_seed_ablation(
             if row is rows[0]:
                 baseline_acc, baseline_f1 = acc, f1
             row.update(
-                accuracy_pct=round(acc, 4), macro_f1_pct=round(f1, 4),
+                accuracy_pct=acc, macro_f1_pct=f1,
                 delta_accuracy_pct=round(acc - baseline_acc, 4),
                 delta_macro_f1_pct=round(f1 - baseline_f1, 4),
                 per_class=diag["per_class"], confusion_matrix=diag["confusion_matrix"],
@@ -851,50 +852,6 @@ def _aggregate_ablation_rows(
         pooled_cms[config_name] = aggregate_confusion_matrices(cms, class_names)
 
     return summary, pooled_cms
-
-
-def _compute_paired_comparisons(
-    per_seed_results: Sequence[dict[str, Any]],
-    non_minmax_label: str,
-) -> dict[str, Any]:
-    """Compute paired statistical comparisons across seeds for key methodological pairs."""
-    pairs = [
-        ("kd_vs_ce", "+ Retrain (CE + KD)", "+ Retrain (CE only, KD disabled)"),
-        ("prune_kd_vs_compact_scratch", "+ Retrain (CE + KD)", "Compact From Scratch (FP32)"),
-        ("prune_ce_vs_compact_scratch", "+ Retrain (CE only, KD disabled)", "Compact From Scratch (FP32)"),
-        ("qat_vs_ptq_configured", "+ QAT INT8", non_minmax_label),
-        ("ptq_configured_vs_ptq_minmax", non_minmax_label, "+ PTQ INT8 (MinMax)"),
-        ("qat_vs_baseline_fp32", "+ QAT INT8", "Baseline FP32"),
-        ("qat_vs_compact_scratch", "+ QAT INT8", "Compact From Scratch (FP32)"),
-    ]
-    available = {r["configuration"] for r in per_seed_results[0]["rows"]}
-    out: dict[str, Any] = {}
-    for pair_key, cand_name, ref_name in pairs:
-        if cand_name not in available or ref_name not in available:
-            continue
-        cand_acc = [
-            next(r["accuracy_pct"] for r in s["rows"] if r["configuration"] == cand_name)
-            for s in per_seed_results
-        ]
-        ref_acc = [
-            next(r["accuracy_pct"] for r in s["rows"] if r["configuration"] == ref_name)
-            for s in per_seed_results
-        ]
-        cand_f1 = [
-            next(r["macro_f1_pct"] for r in s["rows"] if r["configuration"] == cand_name)
-            for s in per_seed_results
-        ]
-        ref_f1 = [
-            next(r["macro_f1_pct"] for r in s["rows"] if r["configuration"] == ref_name)
-            for s in per_seed_results
-        ]
-        out[pair_key] = {
-            "candidate": cand_name,
-            "reference": ref_name,
-            "accuracy_pp": paired_comparison(cand_acc, ref_acc),
-            "macro_f1_pp": paired_comparison(cand_f1, ref_f1),
-        }
-    return out
 
 
 def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
@@ -1142,24 +1099,42 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 "",
                 "## Paired Statistical Comparisons (Candidate − Reference)",
                 "",
-                "| Comparison | Δ Acc Mean ± SD (pp) | Δ Acc 95% CI (pp) | Paired t p-value | Δ Macro-F1 Mean (pp) | Evidence |",
-                "|---|---:|---:|---:|---:|---|",
+                "Fixed-split seed variation. Intervals are pointwise. Decisions use Holm-adjusted p-values.",
+                "Exploratory results generate hypotheses. Inconclusive results cannot establish equivalence.",
+                "",
+                "| Contrast | Metric | Family | Δ ± SD (pp) | 95% CI | Cohen dz [95% CI] | t p raw / Holm | Wilcoxon raw / Holm | Evidence |",
+                "|---|---|---|---:|---:|---:|---:|---:|---|",
             ]
         )
-        for comp in paired.values():
-            acc_p = comp["accuracy_pp"]
-            f1_p = comp["macro_f1_pp"]
-            label = f"{comp['candidate']} − {comp['reference']}"
-            ci_txt = (
-                f"[{acc_p['ci_low']:+.2f}, {acc_p['ci_high']:+.2f}]"
-                if acc_p["ci_low"] is not None
-                else "n/a"
-            )
-            pval_txt = f"{acc_p['t_pvalue']:.4f}" if acc_p["t_pvalue"] is not None else "n/a"
-            lines.append(
-                f"| {label} | {_mean_sd(acc_p['mean_delta'], acc_p['std_delta'])} | "
-                f"{ci_txt} | {pval_txt} | {f1_p['mean_delta']:+.2f} | `{acc_p['evidence']}` |"
-            )
+
+        def number(x):
+            return "n/a" if x is None else f"{x:.4g}"
+
+        margins = []
+        for key, comp in paired.items():
+            for metric in METRICS:
+                r = comp[metric]
+                lines.append(
+                    f"| {comp['candidate']} − {comp['reference']} | {metric} | {r['family']} | "
+                    f"{_mean_sd(r['mean_delta'], r['std_delta'])} | {_interval(r['ci_low'], r['ci_high'])} | "
+                    f"{number(r['cohen_dz'])} {_interval(r['cohen_dz_ci_low'], r['cohen_dz_ci_high'])} | "
+                    f"{number(r['t_pvalue'])} / {number(r['t_pvalue_adjusted'])} | "
+                    f"{number(r['wilcoxon_pvalue'])} / {number(r['wilcoxon_pvalue_adjusted'])} | "
+                    f"`{r['evidence']}` |"
+                )
+                for kind in ("equivalence", "non_inferiority"):
+                    if kind in r:
+                        test = r[kind]
+                        margins.append(
+                            f"| {key}.{metric} | {kind} | {test['margin_pp']} | "
+                            f"{number(test['lower_95'])} | {number(test['upper_95'])} | "
+                            f"{number(test['pvalue'])} / {number(test['pvalue_adjusted'])} | "
+                            f"{test['established']} |"
+                        )
+        if margins:
+            lines.extend(["", "### Prespecified practical margins", "",
+                          "| Endpoint | Test | Margin (pp) | Lower 95% | Upper 95% | p raw / Holm | Established |",
+                          "|---|---|---:|---:|---:|---:|---|", *margins])
 
     val_sel = report.get("validation_selection_summary")
     if isinstance(val_sel, dict):
@@ -1255,8 +1230,19 @@ def run_ablation(
     resolved_out = Path(output_dir) if output_dir is not None else Path("artifacts") / exp_name
     resolved_out.mkdir(parents=True, exist_ok=True)
 
+    _, observer = _resolve_non_minmax_observer(cfg)
+    plan = analysis_plan(observer, use_compact_scratch, effective_seeds,
+                         research_cfg.get("margins_pp", {}))
+    plan_path = resolved_out / "analysis_plan.json"
+    if resume and (resolved_out / "ablation_runs").exists():
+        if not plan_path.is_file() or json.loads(plan_path.read_text(encoding="utf-8")) != plan:
+            raise ValueError("Missing or changed analysis plan. Use a fresh output directory.")
+    else:
+        atomic_write_json(plan_path, plan)
+
     shared_bundle = build_dataloaders(cfg)
     identity = cache_identity(cfg, shared_bundle, effective_ratio, use_compact_scratch)
+    identity["analysis_plan_sha256"] = _digest(plan)
     per_seed_list = []
     per_seed_map = {}
     for seed in effective_seeds:
@@ -1280,14 +1266,13 @@ def run_ablation(
     class_names = list(shared_bundle.class_names)
     split_audit = getattr(shared_bundle, "split_audit", {})
     if any(s["validation_selection"]["selected_configuration"] is None for s in per_seed_list):
-        report = dict(outcome="no_feasible_solution", per_seed=per_seed_map, seeds=effective_seeds,
+        report = dict(outcome="no_feasible_solution", analysis_plan=plan, per_seed=per_seed_map, seeds=effective_seeds,
                       validation_selection_summary={"selection_split": "val", "selected_counts": {}})
         atomic_write_json(resolved_out / "ablation_table.json", report)
         atomic_write_text(resolved_out / "ablation_table.md", "# No feasible solution across all seeds\n")
         return report
-    _, non_minmax_label = _resolve_non_minmax_observer(cfg)
     summary, pooled_cms = _aggregate_ablation_rows(per_seed_list, class_names)
-    paired_comps = _compute_paired_comparisons(per_seed_list, non_minmax_label)
+    paired_comps = compare_arms(per_seed_list, plan)
     configurations = [row["configuration"] for row in summary]
 
     selected_counts: dict[str, int] = {}
@@ -1322,6 +1307,7 @@ def run_ablation(
         "configurations": configurations,
         "per_seed": per_seed_map,
         "summary": summary,
+        "analysis_plan": plan,
         "paired_comparisons": paired_comps,
         "pooled_confusion_matrices": pooled_cms,
         "validation_selection_summary": val_selection_summary,
