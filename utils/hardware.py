@@ -95,10 +95,15 @@ def read_measurements(cfg: dict) -> dict:
     if "measurements" not in opt:
         return {}
     doc = json.loads(Path(opt["measurements"]).read_text(encoding="utf-8"))
+    return validate_campaign(doc, cfg["target"], opt["device_id"])
+
+
+def validate_campaign(doc: dict, target: dict, device_id: str) -> dict:
+    """Validate both imported files and campaigns produced by deployment tools."""
     identity = dict(
-        target=cfg["target"]["name"],
-        runtime=cfg["target"]["runtime"],
-        device_id=opt["device_id"],
+        target=target["name"],
+        runtime=target["runtime"],
+        device_id=device_id,
         batch_size=1,
     )
     if (
@@ -135,7 +140,9 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
     measured = measurements.get(resource["sha256"], {})
     macs = resource["macs"]
     arena = resource["memory"]["peak_with_workspace_bytes"]
-    resident = resource["weight_bytes_int8_est"] if target["name"] == "gpu_sbc" else 0
+    resident = 0
+    if target["name"] == "gpu_sbc":
+        resident = resource.get("weight_bytes_fp32") or resource["weight_bytes_int8_est"]
     reserved = opt.get("reserved_sram_bytes", 0)
     estimates = dict(
         macs=macs,

@@ -201,6 +201,10 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, mo
     # INT8 rows (indices 4, 5, 6) should report quantized Peak SRAM (2.0 KB) and valid Flash KB.
     for row in seed_rows[4:]:
         assert np.isclose(row["peak_sram_kb"], 2.0, atol=1e-3)
+        hw = row["hardware"]
+        assert row["within_budgets"] == hw["compliance"]["feasible"]
+        assert hw["resources"]["filename"] == "model_int8.tflite"
+        assert hw["resources"]["artifact_bytes"] / 1024 == pytest.approx(row["flash_kb"], abs=0.0001)
         assert 0.5 <= row["flash_kb"] < base_row["flash_kb"]
 
     # Verify PTQ-only variants skipped QAT epochs while QAT ran with observer isolation.

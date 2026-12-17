@@ -110,6 +110,17 @@ def test_validation_only_selection_ignores_test_metrics_and_enforces_budgets() -
     assert sel["selection_split"] == "val"
     assert sel["selected_configuration"] == "+ QAT INT8"
     assert sel["selected_within_budgets"] is True
+    candidates[-1]["hardware"] = {
+        "compliance": {"feasible": False, "checks": {"flash_bytes": {"value": 14000}}}
+    }
+    selected = select_best_candidate_on_validation(
+        candidates, flash_budget_kb=256, arena_budget_kb=64
+    )
+    assert selected["selected_configuration"] == "Compact From Scratch (FP32)"
+    with pytest.raises(ValueError, match="No feasible"):
+        select_best_candidate_on_validation(
+            candidates[-1:], flash_budget_kb=256, arena_budget_kb=64
+        )
 
 
 def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Path) -> None:

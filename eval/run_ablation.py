@@ -45,12 +45,14 @@ from eval.statistics import (
     summarize_metric,
 )
 from models import build_model
+from models.deployment import evaluate_checkpoint
 from models.profiler import profile_model
 from utils.artifacts import (
     StageArtifactManager,
     atomic_output_path,
     atomic_write_json,
     atomic_write_text,
+    file_sha256,
 )
 from utils.config import load_config, validate_config
 from utils.reproducibility import (
@@ -207,22 +209,6 @@ def _assert_shared_pruned_geometry(
         )
 
 
-def _extract_flash_kb(target: str, export_metrics: dict[str, Any], exp_dir: Path) -> float:
-    """Extract deployed artifact Flash / disk footprint (KB) from Stage 4."""
-    if target == "esp32":
-        tflite_meta = export_metrics.get("tflite", {})
-        if "tflite_size_kb" in tflite_meta:
-            return float(tflite_meta["tflite_size_kb"])
-        tflite_path = Path(tflite_meta.get("tflite_path", exp_dir / "model_int8.tflite"))
-        return float(tflite_path.stat().st_size / 1024.0)
-
-    qdq_meta = export_metrics.get("onnx_int8_qdq", {})
-    if "onnx_size_kb" in qdq_meta:
-        return float(qdq_meta["onnx_size_kb"])
-    qdq_path = Path(qdq_meta.get("onnx_path", exp_dir / "model_int8_qdq.onnx"))
-    return float(qdq_path.stat().st_size / 1024.0)
-
-
 def _estimate_train_gflops(
     student_macs: int,
     train_samples: int,
@@ -257,10 +243,14 @@ def select_best_candidate_on_validation(
             "configuration": str(rec["configuration"]),
             "val_accuracy_pct": float(rec["val_accuracy_pct"]),
             "val_macro_f1_pct": float(rec["val_macro_f1_pct"]),
-            "flash_kb": float(rec["flash_kb"]),
+            "flash_kb": (
+                rec["hardware"]["compliance"]["checks"]["flash_bytes"]["value"] / 1024
+                if "hardware" in rec else float(rec["flash_kb"])
+            ),
             "peak_sram_kb": float(rec["peak_sram_kb"]),
             "within_budgets": (
-                float(rec["flash_kb"]) <= float(flash_budget_kb)
+                rec["hardware"]["compliance"]["feasible"]
+                if "hardware" in rec else float(rec["flash_kb"]) <= float(flash_budget_kb)
                 and float(rec["peak_sram_kb"]) <= float(arena_budget_kb)
             ),
         }
@@ -281,6 +271,8 @@ def select_best_candidate_on_validation(
         reverse=True,
     )
     winner = ranked[0]
+    if not winner["within_budgets"]:
+        raise ValueError("No feasible compressed candidate for validation selection")
     return {
         "selection_split": "val",
         "selection_criterion": "within_budgets, val_macro_f1_pct, val_accuracy_pct, -flash_kb",
@@ -318,7 +310,7 @@ def _make_row(
     configuration: str,
     params: int,
     macs: int,
-    flash_kb: float,
+    hardware: dict[str, Any],
     peak_sram_kb: float,
     val_diag: dict[str, Any],
     test_diag: dict[str, Any],
@@ -331,8 +323,6 @@ def _make_row(
     cumulative_train_epochs: int,
     estimated_train_gflops: float,
     cumulative_train_gflops: float,
-    flash_budget_kb: float,
-    arena_budget_kb: float,
 ) -> dict[str, Any]:
     """Construct one normalized ablation record dict with validation, test, and cost metrics."""
     acc = float(test_diag["accuracy"]) * 100.0
@@ -343,9 +333,10 @@ def _make_row(
         "configuration": configuration,
         "params": int(params),
         "macs": int(macs),
-        "flash_kb": round(float(flash_kb), 4),
+        "hardware": hardware,
+        "flash_kb": round(hardware["resources"]["artifact_bytes"] / 1024, 4),
         "peak_sram_kb": round(float(peak_sram_kb), 4),
-        "within_budgets": bool(flash_kb <= flash_budget_kb and peak_sram_kb <= arena_budget_kb),
+        "within_budgets": hardware["compliance"]["feasible"],
         "val_accuracy_pct": round(val_acc, 4),
         "val_macro_f1_pct": round(val_macro_f1, 4),
         "accuracy_pct": round(acc, 4),
@@ -413,7 +404,7 @@ def _run_single_seed_ablation(
     base_ckpt = base_mgr.load_checkpoint("base_fp32.pth", map_location="cpu")
     base_model = load_model_from_checkpoint(base_ckpt, device="cpu")
     base_profile = profile_model(base_model, input_shape=input_shape)
-    base_flash_kb = base_mgr.checkpoint_path("base_fp32.pth").stat().st_size / 1024.0
+    base_hardware = evaluate_checkpoint(seed_cfg, base_mgr.checkpoint_path("base_fp32.pth"), base_profile)
     base_epochs = int(stage0_cfg["stages"]["train_base"].get("epochs", 30))
     base_gflops = _estimate_train_gflops(base_profile.total_macs, train_samples, base_epochs)
 
@@ -430,7 +421,7 @@ def _run_single_seed_ablation(
             configuration="Baseline FP32",
             params=base_profile.total_params,
             macs=base_profile.total_macs,
-            flash_kb=base_flash_kb,
+            hardware=base_hardware,
             peak_sram_kb=base_profile.peak_sram_kb_fp32,
             val_diag=base_val_diag,
             test_diag=base_test_diag,
@@ -442,8 +433,6 @@ def _run_single_seed_ablation(
             cumulative_train_epochs=base_epochs,
             estimated_train_gflops=base_gflops,
             cumulative_train_gflops=base_gflops,
-            flash_budget_kb=flash_budget_kb,
-            arena_budget_kb=arena_budget_kb,
         )
     )
 
@@ -461,7 +450,7 @@ def _run_single_seed_ablation(
     pruned_ckpt = prune_mgr.load_checkpoint("pruned_model.pth", map_location="cpu")
     pruned_model = load_model_from_checkpoint(pruned_ckpt, device="cpu")
     pruned_profile = profile_model(pruned_model, input_shape=input_shape)
-    pruned_flash_kb = prune_mgr.checkpoint_path("pruned_model.pth").stat().st_size / 1024.0
+    pruned_hardware = evaluate_checkpoint(seed_cfg, prune_mgr.checkpoint_path("pruned_model.pth"), pruned_profile)
     pruned_val_diag, _, _ = _evaluate_model_with_preds(
         pruned_model, data_bundle.val_loader, num_classes, class_names
     )
@@ -473,7 +462,7 @@ def _run_single_seed_ablation(
             configuration="+ Structured Pruning",
             params=pruned_profile.total_params,
             macs=pruned_profile.total_macs,
-            flash_kb=pruned_flash_kb,
+            hardware=pruned_hardware,
             peak_sram_kb=pruned_profile.peak_sram_kb_fp32,
             val_diag=pruned_val_diag,
             test_diag=pruned_test_diag,
@@ -485,8 +474,6 @@ def _run_single_seed_ablation(
             cumulative_train_epochs=base_epochs,
             estimated_train_gflops=0.0,
             cumulative_train_gflops=base_gflops,
-            flash_budget_kb=flash_budget_kb,
-            arena_budget_kb=arena_budget_kb,
         )
     )
 
@@ -520,7 +507,7 @@ def _run_single_seed_ablation(
             expected_params,
             expected_macs,
         )
-        scratch_flash_kb = scratch_mgr.checkpoint_path("base_fp32.pth").stat().st_size / 1024.0
+        scratch_hardware = evaluate_checkpoint(seed_cfg, scratch_mgr.checkpoint_path("base_fp32.pth"), scratch_profile)
         scratch_gflops = _estimate_train_gflops(
             scratch_profile.total_macs, train_samples, scratch_epochs
         )
@@ -535,7 +522,7 @@ def _run_single_seed_ablation(
                 configuration="Compact From Scratch (FP32)",
                 params=scratch_profile.total_params,
                 macs=scratch_profile.total_macs,
-                flash_kb=scratch_flash_kb,
+                hardware=scratch_hardware,
                 peak_sram_kb=scratch_profile.peak_sram_kb_fp32,
                 val_diag=scratch_val_diag,
                 test_diag=scratch_test_diag,
@@ -547,8 +534,6 @@ def _run_single_seed_ablation(
                 cumulative_train_epochs=scratch_epochs,
                 estimated_train_gflops=scratch_gflops,
                 cumulative_train_gflops=scratch_gflops,
-                flash_budget_kb=flash_budget_kb,
-                arena_budget_kb=arena_budget_kb,
             )
         )
 
@@ -581,7 +566,7 @@ def _run_single_seed_ablation(
         expected_params,
         expected_macs,
     )
-    retrain_ce_flash_kb = retrain_ce_mgr.checkpoint_path("retrained_model.pth").stat().st_size / 1024.0
+    retrain_ce_hardware = evaluate_checkpoint(seed_cfg, retrain_ce_mgr.checkpoint_path("retrained_model.pth"), retrain_ce_profile)
     ce_gflops = _estimate_train_gflops(retrain_ce_profile.total_macs, train_samples, retrain_epochs)
     retrain_ce_val_diag, _, _ = _evaluate_model_with_preds(
         retrain_ce_model, data_bundle.val_loader, num_classes, class_names
@@ -594,7 +579,7 @@ def _run_single_seed_ablation(
             configuration="+ Retrain (CE only, KD disabled)",
             params=retrain_ce_profile.total_params,
             macs=retrain_ce_profile.total_macs,
-            flash_kb=retrain_ce_flash_kb,
+            hardware=retrain_ce_hardware,
             peak_sram_kb=retrain_ce_profile.peak_sram_kb_fp32,
             val_diag=retrain_ce_val_diag,
             test_diag=retrain_ce_test_diag,
@@ -606,8 +591,6 @@ def _run_single_seed_ablation(
             cumulative_train_epochs=base_epochs + retrain_epochs,
             estimated_train_gflops=ce_gflops,
             cumulative_train_gflops=base_gflops + ce_gflops,
-            flash_budget_kb=flash_budget_kb,
-            arena_budget_kb=arena_budget_kb,
         )
     )
 
@@ -639,7 +622,7 @@ def _run_single_seed_ablation(
         expected_params,
         expected_macs,
     )
-    retrain_kd_flash_kb = retrain_kd_mgr.checkpoint_path("retrained_model.pth").stat().st_size / 1024.0
+    retrain_kd_hardware = evaluate_checkpoint(seed_cfg, retrain_kd_mgr.checkpoint_path("retrained_model.pth"), retrain_kd_profile)
     kd_gflops = _estimate_train_gflops(
         retrain_kd_profile.total_macs,
         train_samples,
@@ -657,7 +640,7 @@ def _run_single_seed_ablation(
             configuration="+ Retrain (CE + KD)",
             params=retrain_kd_profile.total_params,
             macs=retrain_kd_profile.total_macs,
-            flash_kb=retrain_kd_flash_kb,
+            hardware=retrain_kd_hardware,
             peak_sram_kb=retrain_kd_profile.peak_sram_kb_fp32,
             val_diag=retrain_kd_val_diag,
             test_diag=retrain_kd_test_diag,
@@ -669,8 +652,6 @@ def _run_single_seed_ablation(
             cumulative_train_epochs=base_epochs + retrain_epochs,
             estimated_train_gflops=kd_gflops,
             cumulative_train_gflops=base_gflops + kd_gflops,
-            flash_budget_kb=flash_budget_kb,
-            arena_budget_kb=arena_budget_kb,
         )
     )
 
@@ -724,9 +705,8 @@ def _run_single_seed_ablation(
         export_cfg.setdefault("stages", {}).setdefault("export_edge", {})["enabled"] = True
         set_deterministic_seed(seed, deterministic=deterministic)
         t_exp0 = time.perf_counter()
-        export_metrics = STAGE4_MOD.run(export_cfg, q_mgr, data_bundle=data_bundle)
+        export_metrics = STAGE4_MOD.run(export_cfg, q_mgr, data_bundle=data_bundle, validation_only=True)
         t_exp = time.perf_counter() - t_exp0
-        flash_kb = _extract_flash_kb(target, export_metrics, q_mgr.experiment_dir)
         q_gflops = _estimate_train_gflops(q_profile.total_macs, train_samples, q_epochs)
 
         rows.append(
@@ -734,7 +714,7 @@ def _run_single_seed_ablation(
                 configuration=label,
                 params=q_profile.total_params,
                 macs=q_profile.total_macs,
-                flash_kb=flash_kb,
+                hardware=export_metrics["hardware"],
                 peak_sram_kb=q_profile.peak_sram_kb_int8,
                 val_diag=q_val_diag,
                 test_diag=q_test_diag,
@@ -746,8 +726,6 @@ def _run_single_seed_ablation(
                 cumulative_train_epochs=base_epochs + retrain_epochs + q_epochs,
                 estimated_train_gflops=q_gflops,
                 cumulative_train_gflops=base_gflops + kd_gflops + q_gflops,
-                flash_budget_kb=flash_budget_kb,
-                arena_budget_kb=arena_budget_kb,
             )
         )
 
@@ -780,6 +758,7 @@ def _run_single_seed_ablation(
             "val_macro_f1_pct": r["val_macro_f1_pct"],
             "flash_kb": r["flash_kb"],
             "peak_sram_kb": r["peak_sram_kb"],
+            "hardware": r["hardware"],
         }
         for r in rows
     ]
@@ -1222,7 +1201,7 @@ def run_ablation(
     resume: bool = False,
 ) -> dict[str, Any]:
     """Run controlled multi-seed compression ablation with paired stats and validation selection."""
-    validate_config(cfg)
+    validate_config(cfg, search=True)
     exp_cfg = cfg["experiment"]
     exp_name = str(exp_cfg["name"])
     target = str(cfg["target"]["name"])
@@ -1261,6 +1240,10 @@ def run_ablation(
     resolved_out.mkdir(parents=True, exist_ok=True)
 
     base_hash_cfg = copy.deepcopy(cfg)
+    base_hash_cfg["hardware_schema_version"] = 1
+    campaign = cfg.get("optimization", {}).get("measurements")
+    if campaign:
+        base_hash_cfg["measurements_sha256"] = file_sha256(Path(campaign))
     base_hash_cfg["experiment"]["seed"] = 0
     if isinstance(base_hash_cfg.get("data"), dict):
         base_hash_cfg["data"].pop("dataset_path", None)
