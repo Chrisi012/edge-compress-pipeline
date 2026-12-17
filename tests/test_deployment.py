@@ -264,6 +264,11 @@ def test_precision_fallback_and_parity_require_evidence():
     assert parity(a, a + 0.01, 0.02, 0.0)["passed"]
     assert not parity(a, a + 0.1, 0.02, 0.0)["passed"]
     assert not parity(a, a[:, ::-1], 2.0, 0.0)["passed"]
+    tied = parity(np.array([[1.0, 1.0]]), np.array([[0.99, 1.0]]), 0.02, 0.0)
+    assert not tied["passed"] and tied["out_of_tolerance"] == 0
+    assert tied["mismatches"] == [
+        dict(sample=0, reference_class=0, engine_class=1, reference_top_tied=True)
+    ]
     with pytest.raises(ValueError):
         parity(a, a * np.nan, 0.02, 0.0)
 

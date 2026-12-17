@@ -502,7 +502,7 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
 
 def test_litert_temporal_impulses_match_eager_padding() -> None:
     """A stride-two center tap must retain samples 0, 8, ... through all three layers."""
-    Interpreter = pytest.importorskip("ai_edge_litert.interpreter").Interpreter
+    litert = pytest.importorskip("ai_edge_litert.interpreter")
     model = IMUNet(conv_channels=(4, 4, 4)).eval()
     with torch.no_grad():
         for block in model.blocks:
@@ -518,7 +518,12 @@ def test_litert_temporal_impulses_match_eager_padding() -> None:
     fb = stage4.build_tflite_v3_int8_flatbuffer(
         eager, model.export_architecture_config(), stage3.extract_quant_params(eager)
     )
-    interpreter = Interpreter(model_content=fb, experimental_preserve_all_tensors=True)
+    # Inspect the original intermediate tensors without delegate substitutions.
+    interpreter = litert.Interpreter(
+        model_content=fb,
+        experimental_op_resolver_type=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES,
+        experimental_preserve_all_tensors=True,
+    )
     interpreter.allocate_tensors()
     inp = interpreter.get_input_details()[0]
     scale, zp = inp["quantization"]

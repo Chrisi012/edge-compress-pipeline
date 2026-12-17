@@ -92,6 +92,15 @@ def parity(reference, actual, atol, rtol):
         max_abs=float(error.max()),
         mean_abs=float(error.mean()),
         top1_matches=int(same.sum()),
+        mismatches=[
+            dict(
+                sample=int(i),
+                reference_class=int(reference[i].argmax()),
+                engine_class=int(actual[i].argmax()),
+                reference_top_tied=bool(np.count_nonzero(reference[i] == reference[i].max()) > 1),
+            )
+            for i in np.flatnonzero(~same)
+        ],
         out_of_tolerance=int((~ok).sum()),
         atol=atol,
         rtol=rtol,
@@ -222,7 +231,11 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib):
         plan_sha256=sha(plan),
         plan_bytes=plan.stat().st_size,
         workspace_limit_mib=workspace_mib,
-        context_bytes=int(engine.device_memory_size),
+        context_bytes=int(
+            engine.device_memory_size_v2
+            if hasattr(engine, "device_memory_size_v2")
+            else engine.device_memory_size
+        ),
         precision=formats,
         parity=parity(reference, actual, atol, rtol),
         latency=latency,
