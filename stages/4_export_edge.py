@@ -1575,7 +1575,8 @@ def run(
     if not enabled:
         if artifact_mgr.metrics_exists(metrics_name):
             metrics = artifact_mgr.load_metrics(metrics_name)
-            artifact_mgr.bind_run(cfg, data_bundle or build_dataloaders(cfg))
+            data_bundle = data_bundle or build_dataloaders(cfg)
+            artifact_mgr.bind_run(cfg, data_bundle)
             name = stage_cfg["checkpoint_name"]
             artifact_mgr.load_checkpoint(name)
             if metrics.get("source_sha256") != file_sha256(artifact_mgr.checkpoint_path(name)):
@@ -1583,6 +1584,12 @@ def run(
             for filename, digest in metrics["artifact_sha256"].items():
                 if file_sha256(artifact_mgr.experiment_dir / filename) != digest:
                     raise ValueError(f"Export provenance mismatch for {filename}")
+            if "hardware" in metrics:
+                # The binary can be reused after a change of board budget or measurements.
+                hardware = evaluate_deployment(cfg, artifact_mgr.experiment_dir, metrics,
+                                               data_bundle.input_shape)
+                metrics["hardware"] = hardware
+                artifact_mgr.save_metrics("hardware_report.json", hardware)
             logger.info("[Stage 4] Loaded existing export metrics '%s'", metrics_name)
             return metrics
         raise FileNotFoundError(

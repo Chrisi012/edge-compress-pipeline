@@ -1,5 +1,7 @@
 """Streaming validation diagnostics at quantized operator boundaries."""
 
+import copy
+
 import torch
 import torch.nn.functional as F
 
@@ -11,7 +13,6 @@ def layer_errors(reference, quantized, loader):
     Endpoint occupancy includes natural zeros. Saturation counts values whose
     rounded pre-requantization code would be outside the representable range.
     """
-    reference.cpu().eval()
     quantized.cpu().eval()
     stats = {}
     handles = []
@@ -20,6 +21,7 @@ def layer_errors(reference, quantized, loader):
     def record(name):
         def hook(module, inputs, output):
             baseline[name] = output.detach().clone()
+
         return hook
 
     def compare(name):
@@ -31,28 +33,37 @@ def layer_errors(reference, quantized, loader):
                 raw = F.linear(x.dequantize(), module.weight().dequantize(), module.bias())
             else:
                 conv = F.conv1d if x.ndim == 3 else F.conv2d
-                raw = conv(x.dequantize(), module.weight().dequantize(), module.bias(),
-                           module.stride, module.padding, module.dilation, module.groups)
+                raw = conv(
+                    x.dequantize(),
+                    module.weight().dequantize(),
+                    module.bias(),
+                    module.stride,
+                    module.padding,
+                    module.dilation,
+                    module.groups,
+                )
             codes = torch.round(raw / output.q_scale()) + output.q_zero_point()
             q = output.int_repr()
             limits = torch.iinfo(q.dtype)
             error = (output.dequantize() - baseline[name]).abs()
-            item = stats.setdefault(name, dict(elements=0, abs_sum=0., max_abs=0.,
-                                               endpoints=0, saturated=0))
+            item = stats.setdefault(
+                name, dict(elements=0, abs_sum=0.0, max_abs=0.0, endpoints=0, saturated=0)
+            )
             item["elements"] += q.numel()
             item["abs_sum"] += error.sum().item()
             item["max_abs"] = max(error.max().item(), item["max_abs"])
             item["endpoints"] += int(((q == limits.min) | (q == limits.max)).sum())
             item["saturated"] += int(((codes < limits.min) | (codes > limits.max)).sum())
+
         return hook
 
-    import copy
-
-    folded = copy.deepcopy(reference)
+    folded = copy.deepcopy(reference).cpu().eval()
     folded.fuse_model()
     pairs = [("input", folded.quant, quantized.quant)]
-    pairs.extend((f"conv_{i}", ref.conv, q.conv)
-                 for i, (ref, q) in enumerate(zip(folded.blocks, quantized.blocks)))
+    pairs.extend(
+        (f"conv_{i}", ref.conv, q.conv)
+        for i, (ref, q) in enumerate(zip(folded.blocks, quantized.blocks))
+    )
     pairs.append(("classifier", folded.classifier, quantized.classifier))
     try:
         for name, ref, q in pairs:

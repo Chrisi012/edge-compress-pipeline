@@ -34,8 +34,10 @@ def compact_qdq(source: Path, destination: Path) -> dict:
     onnx.checker.check_model(model)
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
-    sessions = [ort.InferenceSession(blob, options, providers=["CPUExecutionProvider"])
-                for blob in (str(source), model.SerializeToString())]
+    sessions = [
+        ort.InferenceSession(blob, options, providers=["CPUExecutionProvider"])
+        for blob in (str(source), model.SerializeToString())
+    ]
     meta = sessions[0].get_inputs()[0]
     rng = np.random.default_rng(42)
     for scale in (0, 1, 4):
@@ -44,6 +46,11 @@ def compact_qdq(source: Path, destination: Path) -> dict:
         if not np.isfinite(b).all() or not np.array_equal(a, b):
             raise ValueError("Compact ONNX changed reference logits")
     onnx.save(model, destination)
-    return dict(onnx_path=str(destination), onnx_size_bytes=destination.stat().st_size,
-                original_bytes=source.stat().st_size, folded_weights=folded,
-                verified_runtime="onnxruntime_cpu", parity_probes=3)
+    return dict(
+        onnx_path=str(destination),
+        onnx_size_bytes=destination.stat().st_size,
+        original_bytes=source.stat().st_size,
+        folded_weights=folded,
+        verified_runtime="onnxruntime_cpu",
+        parity_probes=3,
+    )

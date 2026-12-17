@@ -117,6 +117,10 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
                 "status": "skipped",
                 "resolved_checkpoint": str(resolved_ckpt) if resolved_ckpt else None,
             }
+            if (not dry_run and stage_name == "export_edge"
+                    and artifact_mgr.metrics_exists(stage_cfg["metrics_name"])):
+                module = importlib.import_module(STAGE_MODULES[stage_name])
+                summary["stages"][stage_name]["result"] = module.run(cfg, artifact_mgr, bundle)
             continue
 
         if dry_run:
