@@ -61,3 +61,6 @@ data/raw/
 .idea/
 *.swp
 *.swo
+*.plan
+*.engine
+/build-esp32*-*/

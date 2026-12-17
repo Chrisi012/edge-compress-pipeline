@@ -1,0 +1,32 @@
+# Deploy and verify a release
+
+Use the [packaging commands](../README.md#portable-deployment-packages) after a successful Stage 4 run with the matching data and config. Re-export older models to generate indexed golden vectors. Use Linux with LiteRT for ESP32. Follow the [firmware guide](../examples/esp32_imu/README.md) for cross-compilation, board measurements, IMU recording and replay.
+
+## Transfer and smoke test
+
+Copy the entire output directory to a trusted machine. Keep reports and engines outside the bundle. Use a compatible Python environment and install the bundled requirements for CPU replay. The scripts check SHA-256 digests before inference. Protect the manifest separately during distribution, since file checksums cannot authenticate a replaced package.
+
+```bash
+cd artifacts/gpu
+python -m pip install -r requirements.txt
+python inference.py --mode fp32
+python inference.py --mode fp16
+python inference.py --mode int8
+```
+
+The default samples are 16 evenly spaced normalized validation inputs. `--input file.npy` accepts a single raw CHW RGB tensor (uint8 or float in [0,1]) or a CT array of conditioned IMU features before standardization. Use the shape in `metadata.json`. The scripts apply the saved train statistics and print labels and logits. The ESP32 script uses LiteRT. The GPU bundle includes both the affine QDQ graph (`affine`) for ORT and the symmetric signed QDQ graph (`int8`) for TensorRT.
+
+## Jetson acceptance procedure
+
+1. Record Jetson SKU, JetPack, CUDA, TensorRT, power mode, clocks, ambient conditions and cooling. Stabilize the board and monitor throttling with `tegrastats`. Use TensorRT 10, matching CUDA Python bindings, NumPy and ONNX Runtime for the target Python ABI. Prefer the JetPack TensorRT installation. Use a compatible ARM64 ORT build if a wheel is unavailable.
+2. Run the CPU smoke test. Build both plans **on this GPU** from the packaged ONNX files. Never transfer an engine from a different host as validation evidence.
+
+   ```bash
+   python tensorrt_runner.py --output ../jetson-run-01 --runs 1000 --strict-precision
+   ```
+
+3. Keep the serialized plans, detailed inspector JSON, per-mode reports and device logs together. Compare model and plan hashes. Check all validation vectors against the matching ORT graph. Require identical top-1 and every logit within `atol=0.025, rtol=0.02` for FP16 or two output quantization steps plus `1e-5` for INT8. Nonfinite values, a missing QDQ graph, build errors and parity failures fail the run.
+4. Review the [engine inspector](https://docs.nvidia.com/deeplearning/tensorrt/latest/_static/python-api/infer/Core/EngineInspector.html) compute input formats and reported weight types. The report covers convolutions, pooling and matrix operations, including fused classifiers identified by ONNX metadata. Mixed compute inputs are reported as fallback, even when the graph deliberately specifies floating-point pooling. Explicit quantize/dequantize conversions are excluded. Opaque or missing evidence stays unresolved. Strict mode fails on either. These observations do not establish internal accumulator precision. Use `--mode fp16` or `--mode int8` to isolate failures.
+5. The runner replays batch one, warms up ten times, then times enqueue and stream synchronization with resident device buffers. Percentiles use nearest ranks. Throughput includes loop overhead. Host transfers, model loading and preprocessing are excluded. Compare repeated runs in the same power mode. The reported workspace limit is a builder setting and context bytes are an engine requirement. Measure system memory separately on the board.
+
+Physical ESP32, ESP32-C3, sensor, power and Jetson results remain pending until collected on the corresponding devices.

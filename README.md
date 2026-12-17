@@ -381,11 +381,22 @@ For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-com
 
 - **`model_data.h` / `model_data.cc`**: 16-byte aligned INT8 `TFL3` FlatBuffer C array (`model_data`, `model_data_len`, `MODEL_DATA_SIZE_BYTES`).
 - **`sensor_params.h`**: Input geometry (`[1, 1, T, C]`), class names, and train-split z-score `kChannelMean` / `kChannelStd` (with safe identity fallback `mean=0.0f, std=1.0f` when unstandardized) plus inline `NormalizeSensorChannel()` / `QuantizeNormalizedToInt8()` helpers.
-- **`test_sample.h`** contains the first normalized test window, its quantized NHWC input, reference logits and class. Generate it with LiteRT for firmware checks within one INT8 step. The PyTorch fallback supports a class check only.
+- **`test_sample.h`** contains model-bound INT8 inputs, class IDs and reference logits for four test windows by default (validation windows during a search). Generate with LiteRT for firmware deployment. The PyTorch fallback supports a class check only.
 
-The [ESP-IDF firmware](examples/esp32_imu/README.md) registers `Pad`, `Conv2D`, `AveragePool2D`, `FullyConnected` and `Reshape`. It checks I/O quantization, measures `arena_used_bytes()` and times 50 invocations. For live UCI-HAR input, set `dataset.sensor_axes` to the board mounting and start at rest. The 50 Hz MPU-6050 path converts angular velocity to rad/s and subtracts a continuous 0.3 Hz gravity estimate in g. This causal filter approximates offline preprocessing. Validate it on live recordings.
+The [ESP-IDF validation guide](examples/esp32_imu/README.md) covers pinned ESP32 and ESP32-C3 builds, configurable arena sizing, FreeRTOS streaming, labeled MPU-6050 replay, serial benchmarks and optional power traces.
 
-See [examples/esp32_imu/README.md](examples/esp32_imu/README.md) for copy commands, `idf.py` build/flash instructions, and I2C wiring.
+## Portable deployment packages
+
+After running the pipeline, package the corresponding Stage 4 export with the same configuration. Use a fresh output directory and pass the same `--experiment-name` if overridden. Each bundle contains models, class labels, preprocessing metadata, normalized validation inputs, a SHA-256 manifest and standalone inference scripts.
+
+```bash
+python -m deployment.package --config configs/imu_esp32.yaml --output artifacts/esp
+python -m deployment.package --config configs/gpu_sbc.yaml --output artifacts/gpu
+python artifacts/esp/inference.py
+python artifacts/gpu/inference.py --mode fp16
+```
+
+See the [deployment guide](deployment/README.md) for input formats, on-device TensorRT engine construction, precision fallback detection and numerical acceptance criteria.
 
 ## Measurement Methodology
 

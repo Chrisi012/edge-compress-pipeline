@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx
 import torch
 
@@ -441,7 +442,16 @@ def run(
                     sensor_axes=cfg["dataset"].get("sensor_axes", [1, 2, 3]),
                     class_names=data_bundle.class_names,
                 )
+                count = stage_cfg.get("golden_vectors", 4)
+                if type(count) is not int or not 1 <= count <= 32:
+                    raise ValueError("golden_vectors must be an integer from 1 to 32")
+                indices = np.linspace(0, len(test_ds) - 1, min(count, len(test_ds)), dtype=int)
+                extra_windows = []
+                for index in indices[1:]:
+                    window, label = test_ds[int(index)]
+                    extra_windows.append((window.detach().cpu().numpy(), int(label), int(index)))
                 test_sample_info = generate_test_sample_header(
+                    additional_windows=extra_windows,
                     header_path=tmp_test_sample,
                     window_normalized=golden_window.detach().cpu().numpy(),
                     ground_truth_class=int(golden_label),

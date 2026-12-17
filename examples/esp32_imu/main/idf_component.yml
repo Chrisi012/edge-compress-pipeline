@@ -1,4 +1,4 @@
-## ESP-IDF Component Manager dependencies for esp32_imu_classifier
 dependencies:
-  idf: ">=5.0.0"
-  espressif/esp-tflite-micro: "*"
+  idf: "==5.3.2"
+  espressif/esp-nn: "==1.6.0"
+  espressif/esp-tflite-micro: "==1.4.4"
