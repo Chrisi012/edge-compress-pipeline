@@ -95,14 +95,10 @@ def paired_comparison(
         ci_low = float(summary["ci_low"])
         ci_high = float(summary["ci_high"])
         ci_excludes_zero = (ci_low > 0.0) or (ci_high < 0.0)
-        if np.allclose(deltas, deltas[0]):
-            if abs(float(deltas[0])) == 0.0:
-                t_stat = 0.0
-                t_pvalue = 1.0
-            else:
-                t_stat = float(np.copysign(float("inf"), float(deltas[0])))
-                t_pvalue = 0.0
-        else:
+        # Constant differences have no estimable standard error. Allow only
+        # subtraction roundoff so small, real between-seed variation survives.
+        scale = max(float(np.max(np.abs(cand))), float(np.max(np.abs(ref))))
+        if np.ptp(deltas) > 4 * np.finfo(float).eps * scale:
             res = stats.ttest_rel(cand, ref, alternative="two-sided")
             t_stat = round(float(res.statistic), 6) if math.isfinite(float(res.statistic)) else None
             t_pvalue = round(float(res.pvalue), 6) if math.isfinite(float(res.pvalue)) else None
@@ -118,7 +114,9 @@ def paired_comparison(
 
     if n < 5:
         evidence = "insufficient_seeds_for_inference"
-    elif ci_excludes_zero and t_pvalue is not None and t_pvalue < alpha:
+    elif t_pvalue is None:
+        evidence = "inconclusive_undefined_paired_t"
+    elif ci_excludes_zero and t_pvalue < alpha:
         evidence = "paired_difference_detected"
     else:
         evidence = "inconclusive_ci_crosses_zero_or_p_ge_alpha"
