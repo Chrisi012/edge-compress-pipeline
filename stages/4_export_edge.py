@@ -16,6 +16,7 @@ Export Targets:
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import logging
@@ -1398,6 +1399,7 @@ def generate_test_sample_header(
     tflite_bytes: bytes,
     int8_model: nn.Module,
     quant_params: dict[str, Any],
+    additional_windows: Sequence[tuple[np.ndarray, int, int]] = (),
 ) -> dict[str, Any]:
     """Generate C++17 ``test_sample.h`` with a golden IMU window & expected INT8 logits.
 
@@ -1473,6 +1475,21 @@ def generate_test_sample_header(
         parity_backend = "pytorch_int8_fallback"
 
     expected_class = int(np.argmax(expected_logits_int8))
+    vectors = [(sample_index, ground_truth_class, xq_tc, expected_logits_int8)]
+    for window, label, index in additional_windows:
+        if window.shape != window_ct.shape or not np.isfinite(window).all():
+            raise ValueError("Invalid additional golden window")
+        codes = np.clip(np.rint(window.T / in_scale) + in_zp, -128, 127).astype(np.int8)
+        if parity_backend == "ai_edge_litert":
+            interp.set_tensor(in_det["index"], np.ascontiguousarray(codes[None, None]))
+            interp.invoke()
+            logits = interp.get_tensor(out_det["index"]).reshape(-1).copy()
+        else:
+            with torch.no_grad():
+                scores = int8_model(torch.from_numpy(window)[None]).cpu().numpy()[0]
+            logits = np.clip(np.rint(scores / out_scale) + out_zp, -128, 127).astype(np.int8)
+        vectors.append((index, label, codes, logits))
+
     flat_float = [float(v) for v in window_tc.reshape(-1).tolist()]
     flat_int8 = [int(v) for v in xq_tc.reshape(-1).tolist()]
     logits_int8_list = [int(v) for v in expected_logits_int8.tolist()]
@@ -1486,6 +1503,12 @@ def generate_test_sample_header(
     guard = re.sub(r"[^0-9A-Za-z_]", "_", header_path.name.upper()) + "_"
     float_body = _format_wrapped([_format_cpp_float(v) for v in flat_float], per_line=8)
     int8_body = _format_wrapped([str(v) for v in flat_int8], per_line=16)
+    vector_body = ""
+    for index, label, codes, logits in vectors:
+        inputs = _format_wrapped([str(int(v)) for v in codes.flat], per_line=16)
+        outputs = ", ".join(str(int(v)) for v in logits)
+        vector_body += f"  {{{index}, {label}, {int(logits.argmax())}, {{\n{inputs}\n  }}, {{{outputs}}}}},\n"
+    digest = hashlib.sha256(tflite_bytes).hexdigest()
     logits_i8_str = ", ".join(str(v) for v in logits_int8_list)
     logits_f32_str = ", ".join(_format_cpp_float(v) for v in logits_fp32_list)
 
@@ -1495,6 +1518,10 @@ def generate_test_sample_header(
         "#include <cstddef>\n"
         "#include <cstdint>\n\n"
         '#include "sensor_params.h"\n\n'
+        f'inline constexpr char kModelSHA256[] = "{digest}";\n'
+        "struct GoldenVector { int index, truth, predicted; int8_t input[kWindowLength * kInputChannels]; int8_t logits[kNumClasses]; };\n"
+        f"inline constexpr int kGoldenCount = {len(vectors)};\n"
+        f"inline constexpr GoldenVector kGoldenVectors[kGoldenCount] = {{\n{vector_body}}};\n"
         f"inline constexpr bool kGoldenFromLiteRT = {str(parity_backend == 'ai_edge_litert').lower()};\n"
         f"inline constexpr int kTestSampleIndex = {int(sample_index)};\n"
         f"inline constexpr int kTestSampleGroundTruthClass = {int(ground_truth_class)};\n"
@@ -1533,6 +1560,8 @@ def generate_test_sample_header(
         "output_scale": out_scale,
         "output_zero_point": int(out_zp),
         "parity_backend": parity_backend,
+        "golden_indices": [int(v[0]) for v in vectors],
+        "model_sha256": digest,
     }
 
 
@@ -1744,7 +1773,16 @@ def run(
                 sensor_axes=cfg["dataset"].get("sensor_axes", [1, 2, 3]),
                 class_names=data_bundle.class_names,
             )
+            count = stage_cfg.get("golden_vectors", 4)
+            if type(count) is not int or not 1 <= count <= 32:
+                raise ValueError("golden_vectors must be an integer from 1 to 32")
+            indices = np.linspace(0, len(test_ds) - 1, min(count, len(test_ds)), dtype=int)
+            extra_windows = []
+            for index in indices[1:]:
+                window, label = test_ds[int(index)]
+                extra_windows.append((window.detach().cpu().numpy(), int(label), int(index)))
             test_sample_info = generate_test_sample_header(
+                additional_windows=extra_windows,
                 header_path=exp_dir / "test_sample.h",
                 window_normalized=golden_window.detach().cpu().numpy(),
                 ground_truth_class=int(golden_label),
