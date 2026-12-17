@@ -8,7 +8,7 @@ experiment:
   name: gpu_sbc_eurosat_research_v1
   seed: 42
   deterministic: true
-  device: cpu
+  device: cuda  # Uses CUDA GPU when available (e.g. RTX 3050), safely falls back to CPU otherwise
   artifacts_dir: artifacts
 
 target:
