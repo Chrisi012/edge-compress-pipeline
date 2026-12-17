@@ -99,6 +99,47 @@ def test_vision_exact_and_near_duplicate_detection_and_isolation() -> None:
     assert sum(len(v[1]) for v in splits.values()) == len(x)
 
 
+def test_group_split_preserves_unequal_targets_with_two_duplicate_pairs() -> None:
+    # Scaled-down EuroSAT-like class counts. Two pairs force the grouped path.
+    counts = np.array([300, 250, 300, 250, 250, 200, 250, 300, 300, 300])
+    y = np.repeat(np.arange(len(counts)), counts)
+    x = np.arange(len(y)).reshape(-1, 1, 1, 1)
+    groups = np.arange(len(y))
+    groups[1] = groups[0]
+    groups[-1] = groups[-2]
+    ratios = {"train": 0.70, "val": 0.10, "calibration": 0.05, "test": 0.15}
+
+    splits, group_splits = group_stratified_vision_split(x, y, groups, split_ratios=ratios)
+
+    seen = set()
+    for name, ratio in ratios.items():
+        images, labels = splits[name]
+        assert abs(len(labels) - ratio * len(y)) <= 2
+        np.testing.assert_allclose(
+            np.bincount(labels, minlength=len(counts)), ratio * counts, atol=1, rtol=0
+        )
+        ids = groups[images.ravel()]
+        np.testing.assert_array_equal(group_splits[name], ids)
+        assert seen.isdisjoint(ids)
+        seen.update(ids)
+    assert seen == set(groups)
+
+
+@pytest.mark.parametrize("sizes", [[2, 1, 1, 1], [70, 5, 4, 3, 2, 1]])
+def test_group_split_keeps_indivisible_groups_and_nonempty_splits(sizes: list[int]) -> None:
+    groups = np.repeat(np.arange(len(sizes)), sizes)
+    x = np.arange(len(groups)).reshape(-1, 1, 1, 1)
+    y = np.arange(len(groups)) % 3
+    splits, group_splits = group_stratified_vision_split(x, y, groups)
+
+    assert len(splits) == 4
+    assert all(len(labels) > 0 for _, labels in splits.values())
+    indices = np.concatenate([images.ravel() for images, _ in splits.values()])
+    np.testing.assert_array_equal(np.sort(indices), np.arange(len(groups)))
+    for group in range(len(sizes)):
+        assert sum(group in ids for ids in group_splits.values()) == 1
+
+
 def test_eurosat_geographic_group_split_and_honest_fallback(tmp_path: Path) -> None:
     """Verify NPZ tile_ids, CSV lat/lon geographic splitting, fallback, and strict failure."""
     rng = np.random.default_rng(99)

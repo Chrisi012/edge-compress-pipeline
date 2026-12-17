@@ -8,6 +8,7 @@ import json
 import os
 import pickle
 import platform
+import stat
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ from eval import benchmark
 from run_pipeline import run_pipeline
 from utils import StageArtifactManager, load_config, validate_config
 from utils.artifacts import (
+    atomic_output_path,
+    atomic_write_bytes,
     atomic_write_text,
     safe_load_checkpoint_payload,
     validate_checkpoint_contract,
@@ -182,6 +185,36 @@ def test_validate_config_rejects_quant_schedule_bools_paths_and_parity() -> None
     uci_left_hand["dataset"]["sensor_axes"] = [-1, 2, 3]
     with pytest.raises(ValueError, match="right-handed"):
         validate_config(uci_left_hand)
+
+
+@pytest.mark.parametrize("writer", ["path", "bytes"])
+def test_atomic_writers_sync_writable_file_before_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    dest = tmp_path / "model.bin"
+    dest.write_bytes(b"old")
+    payload = b"new\x00data"
+    real_fsync = os.fsync
+    synced_sizes = []
+
+    def check_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            # POSIX can fsync a read-only file. Probe write access without changing its bytes.
+            os.write(fd, b"")
+            assert dest.read_bytes() == b"old"
+            synced_sizes.append(info.st_size)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", check_fsync)
+    if writer == "path":
+        with atomic_output_path(dest) as temp:
+            temp.write_bytes(payload)
+    else:
+        assert atomic_write_bytes(dest, payload) == dest
+
+    assert synced_sizes and all(size == len(payload) for size in synced_sizes)
+    assert dest.read_bytes() == payload
 
 
 def test_corrupted_and_unsafe_checkpoints_and_metrics_rejected(tmp_path: Path) -> None:

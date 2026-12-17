@@ -112,7 +112,7 @@ def atomic_output_path(target_path: Path) -> Iterator[Path]:
             os.chmod(tmp_path, 0o644)
         except OSError:
             pass
-        with tmp_path.open("rb") as handle:
+        with tmp_path.open("r+b") as handle:
             os.fsync(handle.fileno())
         os.replace(tmp_path, dest)
         try:
