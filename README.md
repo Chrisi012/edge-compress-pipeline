@@ -208,12 +208,14 @@ edge-compress-pipeline/
 
 ## Hardware-aware optimization
 
+See the [RC1 integration notes](docs/RC1_INTEGRATION.md) for verified builds, resource definitions, platform locks and remaining hardware checks.
+
 Run `python -m eval.pareto_sweep --config configs/imu_esp32.yaml` or use `configs/gpu_sbc.yaml` to search structured pruning ratios. Each candidate gets a separate directory, a validation score and an assessment against the target limits. The sweep ranks eligible models by non-dominated sorting and saves the selected artifact path, SHA-256, full fronts and reasons for rejection. The test set is excluded from selection.
 
 - [Configure limits, objectives and measured hardware results](docs/hardware_optimization.md)
 - [Review the UCI-HAR and EuroSAT optimization results and plots](docs/optimization_results.md)
 
-Stage 4 writes `hardware_report.json` with file size, theoretical weight storage, live activation memory, workspace assumptions and supplied device measurements. A required cost without evidence blocks selection. Use `--rescore` to apply new limits or import board results without retraining. The vision profiles default to compact signed QDQ for search and retain the original ONNX exports.
+Stage 4 writes `hardware_report.json` with file size, theoretical weight storage, live activation memory, workspace assumptions and supplied device measurements. A required cost without evidence blocks selection. Use `--rescore` to apply new limits or import board results without retraining. The standard vision profiles default to compact signed QDQ for search and retain the original ONNX exports.
 
 ## Hardware Target Profiles
 
@@ -343,10 +345,9 @@ Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 sate
 ```bash
 # 1. Create a Python 3.12 virtual environment and install CPU PyTorch + dependencies
 uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python .venv/bin/python -r requirements.txt \
-  --extra-index-url https://download.pytorch.org/whl/cpu \
-  --index-strategy unsafe-best-match
+uv pip install --torch-backend cpu --require-hashes -r locks/x86_64-unknown-linux-gnu.txt
+uv pip check
+# Windows x64 uses locks/x86_64-pc-windows-msvc.txt and .venv/Scripts/python.exe
 
 # 2. Run unit & integration tests (ESP32 1D IMU + Edge GPU SBC 2D Vision)
 .venv/bin/pytest -v

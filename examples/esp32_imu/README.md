@@ -15,7 +15,7 @@ bash artifacts/esp/firmware/build.sh esp32 selftest
 bash artifacts/esp/firmware/build.sh esp32c3 live
 ```
 
-The bundle includes the C++17 project, model array, sensor constants, golden vectors, per-chip dependency locks and host replay source. Keep the bundle intact. The script creates an isolated project, checks resolved component versions and hashes (esp-tflite-micro 1.4.4 and esp-nn 1.6.0), then writes `build/size.txt` and `build/firmware.sha256`. The Firmware workflow builds both chips in live mode with a digest-pinned ESP-IDF image. Download the matching chip's build outputs and the input bundle from the same run.
+The bundle includes the C++17 project, model array, sensor constants, golden vectors, per-chip dependency locks and host replay source. Keep the bundle intact. The script creates an isolated project, checks resolved component versions and hashes (esp-tflite-micro 1.4.4 and esp-nn 1.6.0), then writes `build/size.txt` and `build/firmware.sha256`. The CI workflow builds both chips in live mode with a digest-pinned ESP-IDF image. Download the matching chip's build outputs and the input bundle from the same run.
 
 ## Flash and collect evidence
 

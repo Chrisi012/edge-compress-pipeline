@@ -17,11 +17,11 @@ Running either `configs/imu_esp32_uci_har.yaml` or `configs/research/imu_esp32_u
 
 | Artifact | Purpose | Host Verification Performed |
 |---|---|---|
-| `model.onnx` | Static FP32 folded graph (`BatchNormalization` count = 0) | `onnx.checker` + ORT max abs diff |
+| `model.onnx` | Static affine INT8 QDQ graph | `onnx.checker` and ORT logit parity |
 | `model_int8.tflite` | Full-integer INT8 FlatBuffer (`TFL3` magic) | FlatBuffer structural check + `ai-edge-litert` full test-set parity |
 | `model_data.h` / `model_data.cc` | 16-byte aligned (`alignas(16)`) C++17 byte array | `g++ -std=c++17 -Wall -Wextra -Werror -c` |
 | `sensor_params.h` | Frozen train-split `mean[6]`, `std[6]`, axis map, sample rate, window shape | `g++ -std=c++17 -Wall -Wextra -Werror` |
-| `test_sample.h` | Held-out golden test window, quantized input, and reference INT8 logits/class | Verified against LiteRT INT8 interpreter (`max_int8_diff == 0`) |
+| `test_sample.h` | Model SHA-256 and indexed INT8 golden vectors | Firmware packages require LiteRT logits and class IDs |
 
 ### 1.2 Generate & Stage Firmware Headers
 ```bash
@@ -31,39 +31,29 @@ Running either `configs/imu_esp32_uci_har.yaml` or `configs/research/imu_esp32_u
 # 2. Run full compression + INT8 export pipeline
 .venv/bin/python run_pipeline.py --config configs/imu_esp32_uci_har.yaml
 
-# 3. Copy generated C++17 artifacts into the ESP-IDF firmware project
-cp artifacts/imu_esp32_uci_har_v1/model_data.h \
-   artifacts/imu_esp32_uci_har_v1/model_data.cc \
-   artifacts/imu_esp32_uci_har_v1/sensor_params.h \
-   artifacts/imu_esp32_uci_har_v1/test_sample.h \
-   examples/esp32_imu/main/
+# 3. Package an integrity-checked model, golden vectors and firmware
+.venv/bin/python -m deployment.package --config configs/imu_esp32_uci_har.yaml --output artifacts/har-bundle
+python artifacts/har-bundle/inference.py
 ```
 
-### 1.3 Build & Flash with ESP-IDF (`>= 5.0`)
-The standalone firmware project in [`examples/esp32_imu/`](../examples/esp32_imu/README.md) uses `tflite::MicroMutableOpResolver<5>` registering strictly `Pad`, `Conv2D`, `AveragePool2D`, `FullyConnected`, and `Reshape`.
+### 1.3 Cross-compile with ESP-IDF v5.3.2
+
+In a shell with the pinned SDK installed, choose new output directories for each build.
 
 ```bash
 source "$IDF_PATH/export.sh"
-cd examples/esp32_imu
-
-# Classic Xtensa ESP32
-idf.py set-target esp32
-idf.py build
-idf.py -p /dev/ttyUSB0 flash monitor
-
-# Or RISC-V ESP32-C3
-idf.py set-target esp32c3
-idf.py build
-idf.py -p /dev/ttyUSB0 flash monitor
+bash artifacts/har-bundle/firmware/build.sh esp32 selftest build-esp32
+bash artifacts/har-bundle/firmware/build.sh esp32c3 live build-esp32c3
 ```
 
-### 1.4 Pending On-Device ESP32 Validation Checklist
-Before promoting physical MCU performance claims:
-- [ ] `idf.py build` succeeds cleanly on ESP-IDF >= 5.0 for `esp32` and `esp32c3`.
-- [ ] `AllocateTensors()` succeeds and actual `interpreter.arena_used_bytes()` is recorded alongside the analytical lower bound (`SRAM_peak`).
-- [ ] On-device golden test sample passes with `predicted == expected` and `max_int8_diff <= 1` vs. LiteRT reference logits.
-- [ ] 50-run `esp_timer_get_time()` latency (`min`, `p50`, `p95`, `max` in microseconds) and Flash `.rodata`/`.text` binary size (`idf.py size`) are logged.
-- [ ] When `USE_LIVE_MPU6050 1` is enabled, live I2C sensor axis orientation (`dataset.sensor_axes`) and causal gravity filtering are validated against labeled on-body recordings.
+The [firmware guide](../examples/esp32_imu/README.md) covers component locks, board settings, flashing, power capture and host replay. CI builds the live acquisition and inference tasks on both architectures using synthetic inputs.
+
+### 1.4 Pending physical validation
+
+- [ ] Record the board, firmware hash, Flash image length, allocation success and arena usage. Compare each to the matching limit.
+- [ ] Check every LiteRT golden vector for identical top-1 and at most one INT8 step of error per logit at the default tolerance.
+- [ ] Capture one complete `EDGE_BENCH` log. The default 100 timed invocations report p50, p95 and p99 latency and throughput. Keep heap telemetry separate from whole-device SRAM.
+- [ ] Enable `CONFIG_EDGE_LIVE_IMU` and check sensor axes, causal gravity filtering, gaps, jitter and overlapping windows against labeled recordings.
 
 ---
 
@@ -77,6 +67,8 @@ Running `configs/gpu_sbc_eurosat.yaml` or `configs/research/gpu_sbc_eurosat_rese
 | `model_fp32.onnx` | Static FP32 folded graph (`0` BN nodes) | `onnx.checker` + ORT FP32 parity |
 | `model_fp16.onnx` | Static FP16 graph | `onnx.checker` + ORT FP16 test-set eval |
 | `model_int8_qdq.onnx` | Explicit `QuantizeLinear`/`DequantizeLinear` (QDQ) INT8 graph | `onnx.checker` + ORT INT8 QDQ parity |
+| `model_int8_trt_qdq.onnx` | Signed symmetric QDQ | ONNX checker and ORT |
+| `model_int8_compact_qdq.onnx` and `model_int8_compact_trt_qdq.onnx` | Folded integer weight initializers | ORT comparison to each original graph |
 
 *(ESP32 `.tflite` and C-array generation are cleanly skipped on `gpu_sbc`.)*
 
@@ -111,7 +103,10 @@ inp_name = session.get_inputs()[0].name
 logits = session.run(None, {inp_name: x_normalized.astype(np.float32)})[0]
 ```
 
-### 2.4 Building TensorRT Engines on Jetson / Edge GPU (`trtexec`)
+### 2.4 Building TensorRT engines
+
+Use the [bundle runner](../deployment/README.md) for numerical parity, per-layer precision inspection and synchronized timing. Use the signed graph selected in the bundle. The commands below illustrate the full-size signed graph with `trtexec`.
+
 On an NVIDIA Jetson Orin / Xavier or CUDA host with TensorRT installed, compile the exported static graphs directly:
 
 ```bash
@@ -124,7 +119,7 @@ trtexec \
 
 # Explicit QDQ INT8 TensorRT engine (uses QAT-learned Q/DQ scales directly — no extra TRT calibration needed)
 trtexec \
-  --onnx=artifacts/gpu_sbc_eurosat_v1/model_int8_qdq.onnx \
+  --onnx=artifacts/gpu_sbc_eurosat_v1/model_int8_trt_qdq.onnx \
   --int8 --fp16 \
   --saveEngine=edge_vision_int8_qdq.plan \
   --warmUp=500 --iterations=200
@@ -132,6 +127,6 @@ trtexec \
 
 ### 2.5 Pending On-Device Edge GPU / TensorRT Validation Checklist
 Before promoting physical Edge GPU performance claims:
-- [ ] `trtexec` parses `model_fp32.onnx`, `model_fp16.onnx`, and `model_int8_qdq.onnx` without unsupported layer fallbacks.
+- [ ] `trtexec` parses `model_fp32.onnx`, `model_fp16.onnx`, and the selected signed QDQ export without unsupported layer fallbacks.
 - [ ] TensorRT engine accuracy and Macro-F1 on the held-out EuroSAT test split match ONNX Runtime parity within configured tolerances.
 - [ ] On-device latency (`p50`/`p95` ms), throughput (FPS), peak device memory (MB), and power telemetry (`tegrastats` / `nvidia-smi`) are measured on target silicon.
