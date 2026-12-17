@@ -28,7 +28,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, file_sha256
 from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
@@ -75,7 +75,12 @@ def run(
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
         if artifact_mgr.metrics_exists(metrics_name):
-            metrics = artifact_mgr.load_metrics(metrics_name)
+            metrics = artifact_mgr.load_verified_stage_metrics(
+                metrics_name,
+                stage="train_base",
+                checkpoint_filename=ckpt_name,
+                checkpoint_payload=ckpt,
+            )
         else:
             model = load_model_from_checkpoint(ckpt, device=device)
             test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
@@ -88,6 +93,8 @@ def run(
                 "total_params": profile.total_params,
                 "total_macs": profile.total_macs,
                 "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
+                "checkpoint_sha256": file_sha256(artifact_mgr.checkpoint_path(ckpt_name)),
+                "provenance": ckpt.get("provenance"),
                 "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
             }
         logger.info(
@@ -218,6 +225,8 @@ def run(
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
         "peak_sram_layer": profile.peak_sram_layer,
         "disk_size_kb": disk_size_kb,
+        "checkpoint_sha256": file_sha256(ckpt_path),
+        "provenance": artifact_mgr.last_saved_provenance,
         "checkpoint_path": str(ckpt_path),
     }
     artifact_mgr.save_metrics(metrics_name, full_metrics)

@@ -38,8 +38,8 @@ from data import build_dataloaders
 from eval.benchmark import compute_classification_metrics, verify_tflite_litert
 from models import build_model
 from models.profiler import profile_model
-from utils.artifacts import StageArtifactManager
-from utils.config import load_config
+from utils.artifacts import StageArtifactManager, atomic_write_json, atomic_write_text
+from utils.config import load_config, validate_config
 from utils.reproducibility import set_deterministic_seed
 from utils.training import load_model_from_checkpoint
 
@@ -639,6 +639,7 @@ def run_ablation(
     Returns:
         Complete ablation report dictionary (also saved to JSON and Markdown).
     """
+    validate_config(cfg)
     exp_cfg = cfg["experiment"]
     exp_name = str(exp_cfg["name"])
     target = str(cfg["target"]["name"])
@@ -693,8 +694,8 @@ def run_ablation(
     markdown = format_ablation_markdown(report)
     json_path = resolved_out / "ablation_table.json"
     md_path = resolved_out / "ablation_table.md"
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    md_path.write_text(markdown, encoding="utf-8")
+    atomic_write_json(json_path, report)
+    atomic_write_text(md_path, markdown + "\n", encoding="utf-8")
 
     print(markdown)
     return report

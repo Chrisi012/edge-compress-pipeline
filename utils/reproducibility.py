@@ -75,8 +75,13 @@ def _init_worker(worker_id: int, *, seed: int) -> None:
 
 
 def reset_training_rng(loader: torch.utils.data.DataLoader, seed: int) -> None:
-    """Replay the same sampler stream and dropout sequence after model construction."""
+    """Replay the same sampler stream, Python/NumPy/PyTorch RNGs, and dropout sequence."""
     if loader.generator is None:
         raise ValueError("A dedicated training DataLoader generator is required")
+    seed_int = int(seed)
+    random.seed(seed_int)
+    np.random.seed(seed_int)
     loader.generator.manual_seed(loader.generator.initial_seed())
-    torch.manual_seed(seed)
+    torch.manual_seed(seed_int)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed_int)

@@ -15,6 +15,7 @@ from typing import Any
 
 from data import build_dataloaders
 from stages import STAGE_MODULES, STAGE_ORDER
+from stages.export import has_any_export_artifacts_on_disk, verify_export_artifacts
 from utils.artifacts import StageArtifactManager
 from utils.config import load_config, validate_config
 from utils.reproducibility import set_deterministic_seed
@@ -105,9 +106,35 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
             )
             upstream_ckpt = artifact_mgr.resolve_previous_checkpoint(stage_name, cfg)
             resolved_ckpt = own_ckpt or upstream_ckpt
-            if resolved_ckpt is not None and not dry_run:
+            if not dry_run:
+                if resolved_ckpt is None:
+                    raise FileNotFoundError(
+                        f"Stage '{stage_name}' is disabled and no checkpoint exists to resume from "
+                        f"in {artifact_mgr.experiment_dir}."
+                    )
                 artifact_mgr.bind_run(cfg, bundle)
-                artifact_mgr.load_checkpoint(resolved_ckpt.name)
+                ckpt_payload = artifact_mgr.load_checkpoint(resolved_ckpt.name)
+                metrics_name = str(stage_cfg["metrics_name"])
+                if stage_name != "export_edge":
+                    if own_ckpt is not None:
+                        if not artifact_mgr.metrics_exists(metrics_name):
+                            raise FileNotFoundError(
+                                f"Stage '{stage_name}' is disabled with checkpoint '{own_ckpt.name}', "
+                                f"but metrics '{metrics_name}' are missing."
+                            )
+                        artifact_mgr.load_verified_stage_metrics(
+                            metrics_name,
+                            stage=stage_name,
+                            checkpoint_filename=own_ckpt.name,
+                            checkpoint_payload=ckpt_payload,
+                        )
+                    elif artifact_mgr.metrics_exists(metrics_name):
+                        raise ValueError(
+                            f"Stale orphaned metrics '{metrics_name}' found without checkpoint "
+                            f"'{ckpt_name}'. Rerun or clean stage '{stage_name}'."
+                        )
+                elif has_any_export_artifacts_on_disk(cfg, artifact_mgr):
+                    verify_export_artifacts(cfg, artifact_mgr, data_bundle=bundle)
             logger.info(
                 "[SKIP] Stage '%s' disabled | resolved checkpoint: %s",
                 stage_name,

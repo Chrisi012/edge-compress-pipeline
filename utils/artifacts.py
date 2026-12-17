@@ -1,10 +1,18 @@
-"""Artifact directory, checkpoint, and JSON metric persistence helpers."""
+"""Artifact directory, atomic persistence, safe loading, and DAG provenance helpers."""
 
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import math
+import os
+import pickle
 import re
+import tempfile
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,15 +23,218 @@ from stages import STAGE_ORDER
 CHECKPOINT_SCHEMA_VERSION = "1.0"
 SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
 _BLOCK_WEIGHT_RE = re.compile(r"^blocks\.(\d+)\.conv\.weight$")
+_UNFOLDED_BN_RE = re.compile(r"^blocks\.(\d+)\.bn\.(weight|bias|running_mean|running_var)$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def validate_experiment_subpath(experiment_name: str, artifacts_root: str | Path) -> Path:
+    """Validate an experiment subpath and resolve it safely under ``artifacts_root``.
+
+    Permits nested relative names (e.g., ``"exp/pareto_runs/ratio_50"``) while
+    blocking empty strings, null bytes, Windows drive prefixes, backslashes,
+    absolute paths, ``.``/``..`` traversal segments, and symlink escapes.
+    """
+    if not isinstance(experiment_name, str) or not experiment_name.strip():
+        raise ValueError("experiment_name must be a non-empty string")
+    raw = experiment_name.strip()
+    if raw != experiment_name:
+        raise ValueError(
+            f"experiment_name must not contain leading or trailing whitespace: {experiment_name!r}"
+        )
+    if "\x00" in raw or "\\" in raw or ":" in raw or _WIN_DRIVE_RE.match(raw):
+        raise ValueError(f"Unsafe characters in experiment_name: {experiment_name!r}")
+    if raw.startswith("/") or raw.endswith("/") or Path(raw).is_absolute():
+        raise ValueError(f"experiment_name must be a relative subpath, got: {experiment_name!r}")
+
+    segments = raw.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise ValueError(
+            f"Invalid path traversal or empty segment in experiment_name: {experiment_name!r}"
+        )
+
+    root_path = Path(artifacts_root)
+    if root_path.is_symlink():
+        root_resolved = root_path.resolve()
+    else:
+        root_resolved = root_path.resolve()
+
+    cur_path = root_path
+    for seg in segments:
+        cur_path = cur_path / seg
+        if cur_path.is_symlink():
+            raise ValueError(f"Refusing symlinked experiment directory segment: {cur_path}")
+
+    exp_resolved = cur_path.resolve()
+    if exp_resolved == root_resolved or not exp_resolved.is_relative_to(root_resolved):
+        raise ValueError(
+            f"Experiment directory {cur_path} escapes artifacts root {artifacts_root}"
+        )
+    return cur_path
+
+
+def validate_artifact_filename(filename: str, field_name: str = "filename") -> str:
+    """Validate that an artifact filename is a single safe basename."""
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if filename != filename.strip():
+        raise ValueError(f"{field_name} must not have leading/trailing whitespace: {filename!r}")
+    if "\x00" in filename or "/" in filename or "\\" in filename or ":" in filename:
+        raise ValueError(f"Invalid path separator or control character in {field_name}: {filename!r}")
+    if filename in {".", ".."} or Path(filename).name != filename:
+        raise ValueError(f"{field_name} must be a plain filename without path segments: {filename!r}")
+    return filename
+
+
+@contextmanager
+def atomic_output_path(target_path: Path) -> Iterator[Path]:
+    """Yield a same-directory temp path that atomically replaces ``target_path`` on clean exit.
+
+    Preserves the original suffix so tools like ``torch.onnx.export`` and
+    ``matplotlib`` recognize output formats cleanly, fsyncs written data before
+    ``os.replace``, and deletes the temporary file on any exception.
+    """
+    dest = Path(target_path)
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to write through symlinked target path: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.",
+        suffix=f".tmp{dest.suffix}",
+        dir=dest.parent,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        yield tmp_path
+        if not tmp_path.is_file():
+            raise RuntimeError(f"Atomic writer failed to materialize temporary file: {tmp_path}")
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
+        with tmp_path.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dest)
+        try:
+            dir_fd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_bytes(target_path: Path, data: bytes) -> Path:
+    """Write ``bytes`` atomically to ``target_path``."""
+    with atomic_output_path(target_path) as tmp_path:
+        with tmp_path.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    return Path(target_path)
+
+
+def atomic_write_text(target_path: Path, text: str, encoding: str = "utf-8") -> Path:
+    """Write UTF-8 text atomically to ``target_path``."""
+    return atomic_write_bytes(target_path, text.encode(encoding))
+
+
+def atomic_write_json(target_path: Path, payload: Any) -> Path:
+    """Serialize ``payload`` cleanly (rejecting NaN/Inf) and write atomically."""
+    serialized = json.dumps(payload, indent=2, sort_keys=False, allow_nan=False) + "\n"
+    return atomic_write_text(target_path, serialized, encoding="utf-8")
+
+
+def atomic_torch_save(payload: Any, target_path: Path) -> Path:
+    """Atomically save a PyTorch checkpoint payload via temp-file + ``os.replace``."""
+    with atomic_output_path(target_path) as tmp_path:
+        torch.save(payload, tmp_path)
+    return Path(target_path)
+
+
+def safe_load_checkpoint_payload(
+    ckpt_path: Path,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Safely load a PyTorch checkpoint using ``weights_only=True`` and integrity checks."""
+    if ckpt_path.is_symlink():
+        raise ValueError(f"Refusing to load symlinked checkpoint: {ckpt_path}")
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+    if not ckpt_path.is_file():
+        raise ValueError(f"Checkpoint path is not a regular file: {ckpt_path}")
+    if ckpt_path.stat().st_size == 0:
+        raise ValueError(f"Corrupted or empty checkpoint file (0 bytes): {ckpt_path}")
+
+    try:
+        payload = torch.load(ckpt_path, map_location=map_location, weights_only=True)
+    except (
+        EOFError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        OSError,
+        pickle.UnpicklingError,
+        zipfile.BadZipFile,
+    ) as exc:
+        raise ValueError(f"Corrupted or unsafe checkpoint '{ckpt_path}': {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Corrupted checkpoint '{ckpt_path}': expected dict payload, got {type(payload).__name__}"
+        )
+    return payload
+
+
+def _assert_finite_tensor(tensor: torch.Tensor, label: str) -> None:
+    """Verify floating or quantized tensors contain no NaN/Inf weights or invalid scales."""
+    if tensor.is_quantized:
+        if tensor.qscheme() in (torch.per_channel_affine, torch.per_channel_symmetric):
+            scales = tensor.q_per_channel_scales()
+            if not bool(torch.isfinite(scales).all()) or not bool((scales > 0).all()):
+                raise ValueError(f"Checkpoint quantized tensor '{label}' has invalid per-channel scales.")
+        else:
+            q_scale = float(tensor.q_scale())
+            if not math.isfinite(q_scale) or q_scale <= 0.0:
+                raise ValueError(f"Checkpoint quantized tensor '{label}' has invalid scale {q_scale}.")
+        return
+    if tensor.is_floating_point() or tensor.is_complex():
+        if not bool(torch.isfinite(tensor).all()):
+            raise ValueError(f"Checkpoint tensor '{label}' contains non-finite (NaN/Inf) values.")
+
+
+def _validate_quant_params_dict(quant_params: Any) -> None:
+    """Verify serialized Stage 3 quantization metadata has positive finite scales."""
+    if not isinstance(quant_params, dict):
+        raise ValueError("Checkpoint extra.quant_params must be a dictionary when provided.")
+    in_scale = quant_params.get("input_scale")
+    if not isinstance(in_scale, (int, float)) or isinstance(in_scale, bool) or not math.isfinite(float(in_scale)) or float(in_scale) <= 0.0:
+        raise ValueError(f"Checkpoint quant_params has invalid input_scale: {in_scale!r}")
+    for idx, block in enumerate(quant_params.get("blocks", [])):
+        for s_key in ("weight_scale", "output_scale"):
+            val = block.get(s_key)
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
+                raise ValueError(f"Checkpoint quant_params.blocks[{idx}].{s_key} invalid: {val!r}")
+    cls_meta = quant_params.get("classifier", {})
+    for s_key in ("weight_scale", "output_scale"):
+        val = cls_meta.get(s_key)
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
+            raise ValueError(f"Checkpoint quant_params.classifier.{s_key} invalid: {val!r}")
 
 
 def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
-    """Validate checkpoint schema version, ``arch_config`` keys, and tensor shapes.
+    """Validate checkpoint schema version, ``arch_config`` keys, tensor finiteness, and shapes.
 
     Raises:
         KeyError: When required checkpoint containers are missing.
-        ValueError: When ``schema_version`` is unsupported or tensor shapes in
-            ``model_state_dict`` do not match ``arch_config`` channel geometry.
+        TypeError: When checkpoint payload is not a dict.
+        ValueError: When ``schema_version`` is unsupported, tensors are non-finite
+            or malformed, or tensor shapes in ``model_state_dict`` do not match
+            ``arch_config`` channel geometry.
     """
     if not isinstance(checkpoint, dict):
         raise TypeError(f"Checkpoint payload must be a dict, got {type(checkpoint).__name__}")
@@ -97,10 +308,20 @@ def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
             f"{sorted(found_block_indices)} vs arch_config {sorted(expected_indices)}."
         )
 
+    for key, val in state_dict.items():
+        if isinstance(val, torch.Tensor):
+            _assert_finite_tensor(val, f"model_state_dict.{key}")
+        elif isinstance(val, tuple):
+            for elem_idx, elem in enumerate(val):
+                if isinstance(elem, torch.Tensor):
+                    _assert_finite_tensor(elem, f"model_state_dict.{key}[{elem_idx}]")
+
     expected_in = in_channels
     for idx, (c_out, k_size) in enumerate(zip(conv_channels, kernel_sizes)):
         w_key = f"blocks.{idx}.conv.weight"
         weight = state_dict[w_key]
+        if not isinstance(weight, torch.Tensor):
+            raise ValueError(f"Checkpoint weight '{w_key}' must be a Tensor.")
         if weight.ndim != expected_weight_ndim:
             raise ValueError(
                 f"Checkpoint weight '{w_key}' has {weight.ndim} dims, expected {expected_weight_ndim} for '{arch}'."
@@ -116,7 +337,50 @@ def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
                 f"Checkpoint kernel mismatch at '{w_key}': shape {tuple(weight.shape)} "
                 f"does not match arch_config kernel_size={k_size}."
             )
+
+        bn_weight_key = f"blocks.{idx}.bn.weight"
+        if bn_weight_key in state_dict:
+            for suffix in ("weight", "bias", "running_mean", "running_var"):
+                bn_key = f"blocks.{idx}.bn.{suffix}"
+                if bn_key not in state_dict:
+                    raise ValueError(f"Checkpoint missing BatchNorm tensor '{bn_key}'.")
+                bn_t = state_dict[bn_key]
+                if tuple(bn_t.shape) != (c_out,):
+                    raise ValueError(
+                        f"Checkpoint BatchNorm shape mismatch at '{bn_key}': "
+                        f"got {tuple(bn_t.shape)}, expected {(c_out,)}."
+                    )
+            if bool((state_dict[f"blocks.{idx}.bn.running_var"] < 0).any()):
+                raise ValueError(
+                    f"Checkpoint BatchNorm 'blocks.{idx}.bn.running_var' contains negative variance."
+                )
+
         expected_in = c_out
+
+    is_quantized_ckpt = (
+        checkpoint.get("stage") == "quantize_qat"
+        or "classifier._packed_params._packed_params" in state_dict
+    )
+    if is_quantized_ckpt:
+        extra = checkpoint.get("extra", {}) or {}
+        if extra.get("fold_bn") is False:
+            raise ValueError(
+                "Incompatible quantized checkpoint: Conv+BN must be folded (fold_bn=True)."
+            )
+        unfolded_bn_keys = [k for k in state_dict if _UNFOLDED_BN_RE.match(k)]
+        if unfolded_bn_keys:
+            raise ValueError(
+                f"Incompatible quantized checkpoint: unfolded BatchNorm keys present ({unfolded_bn_keys[:3]})."
+            )
+        if "quant_params" in extra and extra["quant_params"] is not None:
+            _validate_quant_params_dict(extra["quant_params"])
+        if "folded_fp32_state_dict" in extra and extra["folded_fp32_state_dict"] is not None:
+            folded_sd = extra["folded_fp32_state_dict"]
+            if not isinstance(folded_sd, dict):
+                raise ValueError("Checkpoint extra.folded_fp32_state_dict must be a dict.")
+            for fk, fv in folded_sd.items():
+                if isinstance(fv, torch.Tensor):
+                    _assert_finite_tensor(fv, f"folded_fp32_state_dict.{fk}")
 
     if "classifier.weight" in state_dict:
         cls_shape = tuple(int(d) for d in state_dict["classifier.weight"].shape)
@@ -140,6 +404,8 @@ def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
 
 def file_sha256(path: Path) -> str:
     """Hash the exact serialized artifact, independent of its directory."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to hash symlinked artifact: {path}")
     with path.open("rb") as stream:
         digest = hashlib.sha256()
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -147,12 +413,127 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _canonicalize(value: Any) -> Any:
+    """Convert nested config objects into strictly JSON-canonical Python primitives."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float in canonical digest input: {value!r}")
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(_canonicalize(v) for v in value)
+    if isinstance(value, dict):
+        return {
+            str(k): _canonicalize(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if hasattr(value, "item") and callable(value.item):
+        return _canonicalize(value.item())
+    raise TypeError(f"Unsupported type for canonical configuration digest: {type(value).__name__}")
+
+
 def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+    """Compute a deterministic SHA-256 hex digest over canonicalized ``value``."""
+    canonical = _canonicalize(value)
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalized_model_cfg(model_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Include explicit defaults so full model config participates in fingerprinting."""
+    normalized = dict(model_cfg)
+    arch = str(normalized.get("architecture", "imu_1d_cnn"))
+    default_dropout = 0.10 if arch == "edge_vision_2d_cnn" else 0.15
+    normalized.setdefault("dropout", default_dropout)
+    normalized.setdefault("use_relu6", True)
+    return normalized
+
+
+def _normalized_target_cfg(target_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Canonicalize target hardware, runtime, budgets, and dtype byte widths."""
+    normalized = dict(target_cfg)
+    normalized.setdefault("dtype_bytes_fp32", 4)
+    normalized.setdefault("dtype_bytes_int8", 1)
+    return normalized
+
+
+def _normalized_dataset_and_data_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Canonicalize dataset & non-path data settings alongside split SHA-256s."""
+    ds_cfg = dict(cfg["dataset"])
+    ds_cfg.setdefault("normalize", True)
+    ds_cfg.setdefault("split_seed", int(cfg["experiment"]["seed"]))
+    data_cfg = {
+        k: v
+        for k, v in dict(cfg.get("data", {})).items()
+        if k != "dataset_path"
+    }
+    data_cfg.setdefault("source", "synthetic")
+    return {"dataset": ds_cfg, "data": data_cfg}
+
+
+def _normalized_stage_cfg(stage: str, settings: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return canonical stage settings dict excluding gating/output filenames."""
+    base = {
+        k: v
+        for k, v in settings.items()
+        if k not in {"enabled", "checkpoint_name", "metrics_name"}
+    }
+    if stage == "quantize_qat":
+        # Bind host resolved quantized backend so switching engines (e.g. fbgemm <-> qnnpack)
+        # invalidates incompatible quantized caches cleanly.
+        requested_backend = str(base.get("backend", "qnnpack"))
+        try:
+            stage3_mod = importlib.import_module("stages.3_quantize_qat")
+            resolved_backend = stage3_mod.resolve_quantization_backend(
+                requested_backend, warn=False
+            )
+        except Exception:
+            resolved_backend = requested_backend
+        base["resolved_backend"] = resolved_backend
+    elif stage == "export_edge":
+        base.setdefault("onnx_opset", 17)
+        base.setdefault("export_onnx", True)
+        if str(cfg.get("target", {}).get("name", "esp32")).lower() == "gpu_sbc":
+            base.setdefault("export_onnx_fp16", True)
+            base.setdefault("export_tensorrt_qdq", False)
+            base.setdefault("export_tflite_int8", False)
+            base.setdefault("generate_c_array", False)
+        else:
+            base.setdefault("export_tflite_int8", True)
+            base.setdefault("generate_c_array", True)
+            base.setdefault("c_array_name", "model_data")
+            base.setdefault("c_header_name", "model_data.h")
+            base.setdefault("c_source_name", "model_data.cc")
+        raw_parity = dict(base.get("parity") or {})
+        base["parity"] = {
+            "onnx_fp32_max_abs_diff": float(raw_parity.get("onnx_fp32_max_abs_diff", 1e-4)),
+            "onnx_fp16_max_abs_diff": float(raw_parity.get("onnx_fp16_max_abs_diff", 2.5e-2)),
+            "onnx_qdq_max_diff_steps": float(raw_parity.get("onnx_qdq_max_diff_steps", 2.5)),
+            "tflite_max_diff_steps": float(raw_parity.get("tflite_max_diff_steps", 20.0)),
+            "tflite_max_mean_diff_steps": float(raw_parity.get("tflite_max_mean_diff_steps", 4.0)),
+            "min_top1_agreement_pct": (
+                float(raw_parity["min_top1_agreement_pct"])
+                if raw_parity.get("min_top1_agreement_pct") is not None
+                else None
+            ),
+            "eval_samples": int(raw_parity.get("eval_samples", 32)),
+        }
+    return base
 
 
 def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
-    """Bind the actual ordered data seen by the model, including labels and subjects."""
+    """Bind seeds, determinism, target, model, dataset settings, and ordered split data."""
     splits = {}
     for name, dataset in bundle.datasets.items():
         digest = hashlib.sha256()
@@ -165,14 +546,16 @@ def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
             digest.update(_digest(subjects.tolist()).encode())
         splits[name] = {"samples": len(dataset), "sha256": digest.hexdigest()}
     return {
-        "seed": cfg["experiment"]["seed"],
-        "order_seed": cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]),
-        "split_seed": cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]),
-        "dataset": cfg["dataset"]["type"],
-        "source": cfg.get("data", {}).get("source", "synthetic"),
-        "target": cfg["target"]["name"],
-        "model_sha256": _digest(cfg["model"]),
-        "dataset_config_sha256": _digest(cfg["dataset"]),
+        "seed": int(cfg["experiment"]["seed"]),
+        "order_seed": int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"])),
+        "split_seed": int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"])),
+        "deterministic": bool(cfg["experiment"].get("deterministic", True)),
+        "dataset": str(cfg["dataset"]["type"]),
+        "source": str(cfg.get("data", {}).get("source", "synthetic")),
+        "target": str(cfg["target"]["name"]),
+        "target_sha256": _digest(_normalized_target_cfg(cfg["target"])),
+        "model_sha256": _digest(_normalized_model_cfg(cfg["model"])),
+        "dataset_config_sha256": _digest(_normalized_dataset_and_data_cfg(cfg)),
         "class_names": list(bundle.class_names),
         "standardizer": bundle.standardizer.to_dict() if bundle.standardizer else None,
         "splits": splits,
@@ -180,80 +563,213 @@ def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
 
 
 class StageArtifactManager:
-    """Manages checkpoints and JSON metrics under ``artifacts/<experiment_name>/``.
-
-    Provides checkpoint save/load and upstream checkpoint resolution so disabled
-    or resumed pipeline stages can load prior checkpoints without recomputing
-    earlier stages.
-    """
+    """Manages checkpoints, exported artifacts, and verified metrics under ``artifacts/<name>/``."""
 
     def __init__(
         self,
         experiment_name: str,
         artifacts_root: str | Path = "artifacts",
     ) -> None:
-        """Initialize the artifact manager and ensure the experiment directory exists.
-
-        Args:
-            experiment_name: Name of the experiment subdirectory.
-            artifacts_root: Root directory storing all experiment outputs.
-        """
-        if not experiment_name or not str(experiment_name).strip():
-            raise ValueError("experiment_name must be a non-empty string")
+        """Initialize the artifact manager after validating path containment."""
+        exp_dir = validate_experiment_subpath(experiment_name, artifacts_root)
         self.experiment_name = str(experiment_name)
         self.artifacts_root = Path(artifacts_root)
-        self.experiment_dir = self.artifacts_root / self.experiment_name
+        self.experiment_dir = exp_dir
         self.experiment_dir.mkdir(parents=True, exist_ok=True)
+        root_resolved = self.artifacts_root.resolve()
+        exp_resolved = self.experiment_dir.resolve()
+        if not exp_resolved.is_relative_to(root_resolved) or exp_resolved == root_resolved:
+            raise ValueError(f"Unsafe experiment directory outside root: {self.experiment_dir}")
 
         self._manifest: dict[str, Any] | None = None
         self._stage_hashes: dict[str, str] = {}
         self._filenames: dict[str, str] = {}
+        self._stage_to_filename: dict[str, str] = {}
         self._parents: dict[str, str] = {}
+        self._loaded_stages: dict[str, str] = {}
+        self._ancestor_stage_hashes: dict[str, str] = {}
+        self._last_saved_provenance: dict[str, Any] | None = None
+
+    def _safe_child_path(self, filename: str, field_name: str = "filename") -> Path:
+        clean_name = validate_artifact_filename(filename, field_name=field_name)
+        candidate = self.experiment_dir / clean_name
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symlinked artifact path: {candidate}")
+        if candidate.resolve().parent != self.experiment_dir.resolve():
+            raise ValueError(f"Artifact path escapes experiment directory: {candidate}")
+        return candidate
 
     def bind_run(self, cfg: dict[str, Any], bundle: Any) -> None:
-        """Start a stage with fresh provenance, including when reusing an existing manager."""
+        """Bind deterministic config/data manifest and stage hashes for this run."""
         self._manifest = _run_manifest(cfg, bundle)
         self._parents = {}
+        self._loaded_stages = {}
+        self._ancestor_stage_hashes = {}
+        self._last_saved_provenance = None
         self._stage_hashes = {
-            stage: _digest({k: v for k, v in settings.items()
-                            if k not in {"enabled", "checkpoint_name", "metrics_name"}})
+            stage: _digest(_normalized_stage_cfg(stage, settings, cfg))
             for stage, settings in cfg["stages"].items()
         }
-        self._filenames = {cfg["stages"][key]["checkpoint_name"]: key for key in STAGE_ORDER[:-1]}
+        filenames: dict[str, str] = {}
+        stage_to_filename: dict[str, str] = {}
+        for key in STAGE_ORDER[:-1]:
+            ckpt_name = validate_artifact_filename(
+                str(cfg["stages"][key]["checkpoint_name"]),
+                field_name=f"stages.{key}.checkpoint_name",
+            )
+            if ckpt_name in filenames:
+                raise ValueError(
+                    f"Duplicate checkpoint_name '{ckpt_name}' across stages "
+                    f"'{filenames[ckpt_name]}' and '{key}'."
+                )
+            filenames[ckpt_name] = key
+            stage_to_filename[key] = ckpt_name
+        self._filenames = filenames
+        self._stage_to_filename = stage_to_filename
+
+    @property
+    def run_manifest(self) -> dict[str, Any] | None:
+        """Return a shallow copy of the current bound run manifest, if any."""
+        return dict(self._manifest) if self._manifest is not None else None
+
+    @property
+    def last_saved_provenance(self) -> dict[str, Any] | None:
+        """Return provenance dict attached to the most recent ``save_checkpoint`` call."""
+        return dict(self._last_saved_provenance) if self._last_saved_provenance is not None else None
+
+    def stage_hash(self, stage: str) -> str:
+        """Return bound configuration hash for ``stage``."""
+        if stage not in self._stage_hashes:
+            raise KeyError(f"Stage '{stage}' not bound in artifact manager.")
+        return self._stage_hashes[stage]
+
+    def get_lineage_snapshot(self) -> dict[str, Any]:
+        """Return current cumulative ancestor stage hashes & parent SHA-256 map."""
+        return {
+            "run": dict(self._manifest) if self._manifest is not None else None,
+            "parents": dict(self._parents),
+            "ancestor_stage_hashes": dict(self._ancestor_stage_hashes),
+        }
 
     def _verify_provenance(self, payload: dict[str, Any], filename: str) -> None:
         assert self._manifest is not None
         stage = payload.get("stage")
-        provenance = payload.get("provenance", {})
-        if (stage not in self._stage_hashes or stage != self._filenames.get(filename)
-                or provenance.get("run") != self._manifest
-                or provenance.get("stage_sha256") != self._stage_hashes.get(stage)
-                or payload.get("seed") != self._manifest["seed"]
-                or payload.get("extra", {}).get("standardizer") != self._manifest["standardizer"]):
-            raise ValueError(f"Checkpoint provenance mismatch for {filename}. "
-                             "Use the original data and configuration or rerun the producing stage.")
-        for name, expected in provenance["parents"].items():
+        provenance = payload.get("provenance")
+        if not isinstance(provenance, dict) or not isinstance(provenance.get("parents"), dict):
+            raise ValueError(
+                f"Checkpoint provenance mismatch for {filename}. "
+                "Missing provenance metadata; rerun the producing stage."
+            )
+
+        extra = payload.get("extra", {}) or {}
+        if (
+            stage not in self._stage_hashes
+            or stage not in STAGE_ORDER[:-1]
+            or stage != self._filenames.get(filename)
+            or provenance.get("run") != self._manifest
+            or provenance.get("stage_sha256") != self._stage_hashes.get(stage)
+            or payload.get("seed") != self._manifest["seed"]
+            or extra.get("standardizer") != self._manifest["standardizer"]
+        ):
+            raise ValueError(
+                f"Checkpoint provenance mismatch for {filename}. "
+                "Use the original data and configuration or rerun the producing stage."
+            )
+
+        parents = provenance["parents"]
+        direct_parent = provenance.get("direct_parent")
+        ancestor_hashes = provenance.get("ancestor_stage_hashes")
+        if not isinstance(ancestor_hashes, dict):
+            raise ValueError(
+                f"Checkpoint provenance mismatch for {filename}: missing ancestor_stage_hashes."
+            )
+
+        if stage == STAGE_ORDER[0]:
+            if parents or direct_parent is not None or ancestor_hashes:
+                raise ValueError(
+                    f"Checkpoint provenance mismatch for base stage {filename}: "
+                    "expected empty ancestor lineage."
+                )
+        else:
+            if not parents or not isinstance(direct_parent, dict):
+                raise ValueError(
+                    f"Checkpoint lineage mismatch for {filename}: missing direct parent lineage."
+                )
+            parent_stage = direct_parent.get("stage")
+            parent_file = direct_parent.get("filename")
+            parent_sha = direct_parent.get("sha256")
+            if (
+                parent_stage not in STAGE_ORDER[:-1]
+                or STAGE_ORDER.index(str(parent_stage)) >= STAGE_ORDER.index(stage)
+                or not parent_file
+                or parents.get(parent_file) != parent_sha
+            ):
+                raise ValueError(
+                    f"Checkpoint lineage mismatch for {filename}: invalid direct_parent {direct_parent!r}."
+                )
+            if "source_checkpoint" in extra:
+                if Path(str(extra["source_checkpoint"])).name != parent_file:
+                    raise ValueError(
+                        f"Checkpoint lineage mismatch for {filename}: source_checkpoint disagrees with direct_parent."
+                    )
+            if parent_stage not in ancestor_hashes:
+                raise ValueError(
+                    f"Checkpoint lineage mismatch for {filename}: ancestor_stage_hashes missing direct parent stage '{parent_stage}'."
+                )
+            for anc_stage, expected_stage_sha in ancestor_hashes.items():
+                if (
+                    anc_stage not in self._stage_hashes
+                    or STAGE_ORDER.index(anc_stage) >= STAGE_ORDER.index(stage)
+                    or expected_stage_sha != self._stage_hashes.get(anc_stage)
+                ):
+                    raise ValueError(
+                        f"Checkpoint provenance mismatch for {filename}: upstream stage '{anc_stage}' configuration changed."
+                    )
+
+            # Reject stale runs where an intermediate stage checkpoint exists on disk
+            # strictly between direct_parent and this stage, yet was bypassed.
+            parent_idx = STAGE_ORDER.index(str(parent_stage))
+            cur_idx = STAGE_ORDER.index(stage)
+            for mid_stage in STAGE_ORDER[parent_idx + 1 : cur_idx]:
+                mid_file = self._stage_to_filename.get(mid_stage)
+                if mid_file and mid_file not in parents and self.checkpoint_exists(mid_file):
+                    raise ValueError(
+                        f"Checkpoint lineage mismatch for {filename}: intermediate checkpoint "
+                        f"'{mid_file}' exists on disk but is absent from parents."
+                    )
+
+        for name, expected in parents.items():
             # Isolated deployment bundles need not contain training checkpoints.
             if self.checkpoint_exists(name) and file_sha256(self.checkpoint_path(name)) != expected:
                 raise ValueError(f"Upstream checkpoint changed: {name}")
-        self._parents.update(provenance["parents"])
+
+        self._parents.update(parents)
         self._parents[filename] = file_sha256(self.checkpoint_path(filename))
+        self._loaded_stages[stage] = filename
+        self._ancestor_stage_hashes.update(ancestor_hashes)
+        self._ancestor_stage_hashes[stage] = str(provenance["stage_sha256"])
+
+    def artifact_path(self, filename: str) -> Path:
+        """Return the validated path for a non-checkpoint artifact inside ``experiment_dir``."""
+        return self._safe_child_path(filename, field_name="artifact_filename")
 
     def checkpoint_path(self, filename: str) -> Path:
         """Return the resolved checkpoint path inside the experiment directory."""
-        return self.experiment_dir / filename
+        return self._safe_child_path(filename, field_name="checkpoint_name")
 
     def metrics_path(self, filename: str) -> Path:
         """Return the resolved JSON metrics path inside the experiment directory."""
-        return self.experiment_dir / filename
+        return self._safe_child_path(filename, field_name="metrics_name")
 
     def checkpoint_exists(self, filename: str) -> bool:
-        """Check whether a checkpoint file exists in the experiment directory."""
-        return self.checkpoint_path(filename).is_file()
+        """Check whether a regular checkpoint file exists in the experiment directory."""
+        path = self.checkpoint_path(filename)
+        return path.exists() and path.is_file()
 
     def metrics_exists(self, filename: str) -> bool:
-        """Check whether a metrics JSON file exists in the experiment directory."""
-        return self.metrics_path(filename).is_file()
+        """Check whether a regular metrics JSON file exists in the experiment directory."""
+        path = self.metrics_path(filename)
+        return path.exists() and path.is_file()
 
     def save_checkpoint(
         self,
@@ -265,22 +781,8 @@ class StageArtifactManager:
         seed: int | None = None,
         extra: dict[str, Any] | None = None,
     ) -> Path:
-        """Persist a stage checkpoint containing schema version, weights, and metadata.
-
-        Args:
-            filename: Checkpoint filename (e.g., ``base_model.pth``).
-            model_state_dict: PyTorch ``state_dict`` mapping parameter names to tensors.
-            model_config: Architecture config dictionary (enables rebuilding pruned shapes).
-            stage: Name of the producing pipeline stage.
-            metrics: Optional dictionary of stage evaluation/profiling metrics.
-            seed: Optional experiment random seed recorded for provenance.
-            extra: Optional additional metadata (e.g., standardizer stats, qconfig).
-
-        Returns:
-            Path to the written checkpoint file.
-        """
+        """Atomically persist a stage checkpoint with schema version, contract check, and lineage."""
         out_path = self.checkpoint_path(filename)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "schema_version": CHECKPOINT_SCHEMA_VERSION,
             "stage": stage,
@@ -292,87 +794,120 @@ class StageArtifactManager:
         }
         if extra is not None:
             payload["extra"] = extra
+
         if self._manifest is not None:
+            if stage not in self._stage_hashes or stage not in STAGE_ORDER[:-1]:
+                raise ValueError(f"Unknown or non-checkpoint stage '{stage}'.")
+            if stage == STAGE_ORDER[0]:
+                parents: dict[str, str] = {}
+                direct_parent: dict[str, str] | None = None
+                ancestors: dict[str, str] = {}
+            else:
+                cur_idx = STAGE_ORDER.index(stage)
+                eligible_parents = [
+                    s for s in self._loaded_stages if STAGE_ORDER.index(s) < cur_idx
+                ]
+                if not eligible_parents:
+                    raise RuntimeError(
+                        f"Stage '{stage}' cannot save a bound checkpoint without first loading "
+                        "its upstream parent checkpoint through StageArtifactManager."
+                    )
+                direct_stage = max(eligible_parents, key=lambda s: STAGE_ORDER.index(s))
+                direct_file = self._loaded_stages[direct_stage]
+                parents = dict(self._parents)
+                direct_parent = {
+                    "stage": direct_stage,
+                    "filename": direct_file,
+                    "sha256": parents[direct_file],
+                }
+                ancestors = {
+                    s: h
+                    for s, h in self._ancestor_stage_hashes.items()
+                    if STAGE_ORDER.index(s) < cur_idx
+                }
             payload["provenance"] = {
                 "run": self._manifest,
-                "parents": dict(self._parents),
+                "parents": parents,
+                "direct_parent": direct_parent,
                 "stage_sha256": self._stage_hashes[stage],
+                "ancestor_stage_hashes": ancestors,
             }
             validate_checkpoint_contract(payload)
-        torch.save(payload, out_path)
-        return out_path
+            self._last_saved_provenance = payload["provenance"]
+        else:
+            self._last_saved_provenance = None
+
+        return atomic_torch_save(payload, out_path)
 
     def load_checkpoint(
         self,
         filename: str,
         map_location: str | torch.device = "cpu",
     ) -> dict[str, Any]:
-        """Load a saved stage checkpoint payload.
-
-        Args:
-            filename: Checkpoint filename relative to ``self.experiment_dir``.
-            map_location: Target device passed to ``torch.load``.
-
-        Returns:
-            Loaded checkpoint dictionary.
-        """
+        """Safely load a saved stage checkpoint payload and verify contract & lineage."""
         ckpt_path = self.checkpoint_path(filename)
-        if not ckpt_path.is_file():
-            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-        # Checkpoints store structured architecture/metric dicts alongside tensors.
-        payload = torch.load(ckpt_path, map_location=map_location, weights_only=True)
+        payload = safe_load_checkpoint_payload(ckpt_path, map_location=map_location)
         if self._manifest is not None:
             validate_checkpoint_contract(payload)
             self._verify_provenance(payload, filename)
         return payload
 
     def save_metrics(self, filename: str, metrics: dict[str, Any]) -> Path:
-        """Serialize stage metrics to formatted JSON.
-
-        Args:
-            filename: Metrics JSON filename relative to ``self.experiment_dir``.
-            metrics: JSON-serializable dictionary of metrics.
-
-        Returns:
-            Path to the written JSON file.
-        """
+        """Atomically serialize stage metrics to formatted JSON."""
         out_path = self.metrics_path(filename)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_path.open("w", encoding="utf-8") as handle:
-            json.dump(metrics, handle, indent=2, sort_keys=False)
-            handle.write("\n")
-        return out_path
+        return atomic_write_json(out_path, metrics)
 
     def load_metrics(self, filename: str) -> dict[str, Any]:
-        """Load stage metrics from JSON.
-
-        Args:
-            filename: Metrics JSON filename relative to ``self.experiment_dir``.
-
-        Returns:
-            Parsed JSON dictionary.
-        """
+        """Load and validate stage metrics JSON safely."""
         path = self.metrics_path(filename)
-        if not path.is_file():
+        if not path.exists():
             raise FileNotFoundError(f"Metrics file not found: {path}")
-        with path.open("r", encoding="utf-8") as handle:
-            return json.load(handle)
+        if not path.is_file():
+            raise ValueError(f"Metrics path is not a regular file: {path}")
+        if path.stat().st_size == 0:
+            raise ValueError(f"Corrupted or empty metrics file: {path}")
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Corrupted JSON metrics file '{path}': {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Corrupted metrics file '{path}': expected JSON object, got {type(data).__name__}"
+            )
+        return data
+
+    def load_verified_stage_metrics(
+        self,
+        metrics_filename: str,
+        *,
+        stage: str,
+        checkpoint_filename: str,
+        checkpoint_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Load ``metrics_filename`` and confirm it matches the verified checkpoint on disk."""
+        metrics = self.load_metrics(metrics_filename)
+        ckpt_sha = file_sha256(self.checkpoint_path(checkpoint_filename))
+        if (
+            metrics.get("stage") != stage
+            or metrics.get("checkpoint_sha256") != ckpt_sha
+            or (
+                "provenance" in checkpoint_payload
+                and metrics.get("provenance") != checkpoint_payload.get("provenance")
+            )
+        ):
+            raise ValueError(
+                f"Stale or mismatched metrics in '{metrics_filename}' for checkpoint "
+                f"'{checkpoint_filename}'. Rerun stage '{stage}'."
+            )
+        return metrics
 
     def resolve_previous_checkpoint(
         self,
         stage_name: str,
         cfg: dict[str, Any],
     ) -> Path | None:
-        """Find the latest existing checkpoint produced by any stage prior to ``stage_name``.
-
-        Args:
-            stage_name: Target stage name from ``STAGE_ORDER``.
-            cfg: Validated pipeline configuration dictionary.
-
-        Returns:
-            Path to the most recent existing upstream checkpoint, or ``None`` if no
-            upstream checkpoint exists yet on disk.
-        """
+        """Find the latest existing checkpoint produced by any stage prior to ``stage_name``."""
         if stage_name not in STAGE_ORDER:
             raise ValueError(
                 f"Unknown stage '{stage_name}'. Expected one of {STAGE_ORDER}."
@@ -383,6 +918,6 @@ class StageArtifactManager:
         for prev_stage in reversed(STAGE_ORDER[:stage_idx]):
             prev_cfg = stages_cfg.get(prev_stage, {})
             ckpt_name = prev_cfg.get("checkpoint_name")
-            if ckpt_name and self.checkpoint_exists(ckpt_name):
-                return self.checkpoint_path(ckpt_name)
+            if ckpt_name and self.checkpoint_exists(str(ckpt_name)):
+                return self.checkpoint_path(str(ckpt_name))
         return None
