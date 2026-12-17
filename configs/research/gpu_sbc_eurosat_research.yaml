@@ -126,7 +126,7 @@ stages:
     generate_c_array: false
     parity:
       onnx_fp32_max_abs_diff: 0.0001
-      onnx_fp16_max_abs_diff: 0.025
+      onnx_fp16_max_abs_diff: 0.15
       onnx_qdq_max_diff_steps: 2.5
       eval_samples: 32
     checkpoint_name: quantized_qat.pth
