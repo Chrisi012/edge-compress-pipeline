@@ -311,6 +311,12 @@ def test_gpu_sbc_end_to_end_pipeline_and_benchmark(tmp_path: Path) -> None:
     assert int8_ort_row["params"] < base_row["params"]
     assert int8_ort_row["macs"] < base_row["macs"]
     assert int8_ort_row["disk_size_mb"] > 0.0
+    assert int8_ort_row["checkpoint_bytes"] is None
+    assert int8_ort_row["model_bytes"] > int8_ort_row["weight_bytes"]
+    assert base_row["checkpoint_bytes"] > 0 and base_row["model_bytes"] is None
+    assert int8_ort_row["structural_weight_ratio_vs_base"] == pytest.approx(
+        base_row["weight_bytes"] / int8_ort_row["weight_bytes"]
+    )
     paired = int8_ort_row["parity"]
     assert paired["eager_vs_symmetric_ort"]["runtime"] == "onnxruntime_cpu"
     for pair in paired.values():

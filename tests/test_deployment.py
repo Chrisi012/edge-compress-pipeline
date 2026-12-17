@@ -75,7 +75,8 @@ def test_portable_bundle_and_replay(trained, tmp_path):
     if esp:
         exported = json.loads((src / "export_metrics.json").read_text())
         info = exported["test_sample"]
-        assert info["golden_indices"] == [0, 13, 26, 39]
+        assert info["split"] == "val"
+        assert info["golden_indices"] == [0, 9, 19, 29]
         assert info["model_sha256"] == sha(src / "model_int8.tflite")
         if not importlib.util.find_spec("ai_edge_litert"):
             with pytest.raises(ValueError, match="LiteRT"):

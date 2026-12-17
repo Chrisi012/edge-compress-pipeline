@@ -75,10 +75,13 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
     stage0.run(cfg, mgr)
     base_mtime_before = mgr.checkpoint_path("base_fp32.pth").stat().st_mtime_ns
 
+    # The most aggressive export can exceed the QDQ step limit on some
+    # CPU backends. Its rejection must also be invariant to sweep order.
+    ratios = (0.50, 0.70, 0.85)
     plot_out = tmp_path / "pareto_frontier.png"
     report = run_pareto_sweep(
         cfg=cfg,
-        ratios=(0.50, 0.85),
+        ratios=ratios,
         round_to=2,
         min_channels=4,
         plot_path=plot_out,
@@ -94,11 +97,21 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
 
     saved_json = mgr.load_metrics("pareto_sweep.json")
     assert "baseline_fp32" in saved_json
-    assert len(saved_json["points"]) == 2
-    p50, p85 = saved_json["points"]
-    reversed_run = run_pareto_sweep(cfg=cfg, ratios=(0.85, 0.50), round_to=2,
-                                   min_channels=4, plot_path=None)
-    assert reversed_run["points"] == [p85, p50]
+    md_txt = md_path.read_text(encoding="utf-8")
+    points = saved_json["points"]
+    failures = saved_json["rejected_exports"]
+    assert [p["target_ratio"] for p in points] == list(ratios[:len(points)])
+    assert len(points) >= 2
+    assert [r["target_ratio"] for r in failures] == list(ratios[len(points):])
+    for failure in failures:
+        assert failure["status"] == "infeasible"
+        assert "parity failure" in failure["reason"]
+        assert failure["reason"] in md_txt
+    reversed_run = run_pareto_sweep(
+        cfg=cfg, ratios=ratios[::-1], round_to=2, min_channels=4, plot_path=None
+    )
+    assert reversed_run["points"] == points[::-1]
+    assert reversed_run["rejected_exports"] == failures[::-1]
     assert reversed_run["candidate_root"] != report["candidate_root"]
     assert reversed_run["selection"]["fronts"] == report["selection"]["fronts"]
     assert reversed_run["selection"]["selected_id"] == report["selection"]["selected_id"]
@@ -115,19 +128,20 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
         "retrained_fp32_acc_pct",
         "int8_qat_acc_pct",
     }
-    assert required_keys.issubset(p50.keys())
-    assert required_keys.issubset(p85.keys())
-    assert all(c >= 4 for c in p85["channels"])
+    for point in points:
+        assert required_keys.issubset(point)
+        assert all(c >= 4 for c in point["channels"])
+    for key in ("params", "macs"):
+        assert points[0][key] < report["baseline_fp32"][key]
+    for larger, smaller in zip(points, points[1:]):
+        for key in ("params", "macs", "int8_tflite_flash_kb"):
+            assert smaller[key] < larger[key]
+        assert smaller["peak_sram_int8_kb"] <= larger["peak_sram_int8_kb"]
 
-    assert p85["params"] < p50["params"] < report["baseline_fp32"]["params"]
-    assert p85["macs"] < p50["macs"] < report["baseline_fp32"]["macs"]
-    assert p85["int8_tflite_flash_kb"] < p50["int8_tflite_flash_kb"]
-    assert p85["peak_sram_int8_kb"] <= p50["peak_sram_int8_kb"]
-
-    md_txt = md_path.read_text(encoding="utf-8")
     assert "0% (FP32 Base)" in md_txt
     assert "50%" in md_txt
-    assert "85%" in md_txt
+    assert "70%" in md_txt
+    assert ("Rejected ratio 0.85" if failures else "85%") in md_txt
 
 
 def test_pareto_sweep_supports_gpu_sbc_target(tmp_path: Path) -> None:

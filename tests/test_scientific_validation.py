@@ -132,10 +132,11 @@ def test_validation_only_selection_ignores_test_metrics_and_enforces_budgets() -
         candidates, flash_budget_kb=256, arena_budget_kb=64
     )
     assert selected["selected_configuration"] == "Compact From Scratch (FP32)"
-    with pytest.raises(ValueError, match="No feasible"):
-        select_best_candidate_on_validation(
-            candidates[-1:], flash_budget_kb=256, arena_budget_kb=64
-        )
+    blocked = select_best_candidate_on_validation(
+        candidates[-1:], flash_budget_kb=256, arena_budget_kb=64
+    )
+    assert blocked["outcome"] == "no_feasible_solution"
+    assert blocked["selected_configuration"] is None and not blocked["validation_ranking"]
 
 
 def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Path) -> None:

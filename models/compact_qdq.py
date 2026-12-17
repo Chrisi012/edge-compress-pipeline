@@ -7,7 +7,7 @@ import onnx
 import onnxruntime as ort
 
 
-def compact_qdq(source: Path, destination: Path) -> dict:
+def compact_qdq(source: Path, destination: Path, validation=None) -> dict:
     model = onnx.load(source)
     graph = model.graph
     arrays = {t.name: onnx.numpy_helper.to_array(t) for t in graph.initializer}
@@ -40,8 +40,10 @@ def compact_qdq(source: Path, destination: Path) -> dict:
     ]
     meta = sessions[0].get_inputs()[0]
     rng = np.random.default_rng(42)
-    for scale in (0, 1, 4):
-        x = rng.normal(0, scale, meta.shape).astype(np.float32)
+    probes = [rng.normal(0, scale, meta.shape).astype(np.float32) for scale in (0, 1, 4)]
+    if validation is not None:
+        probes.extend(x[None] for x in validation)
+    for x in probes:
         a, b = [session.run(None, {meta.name: x})[0] for session in sessions]
         if not np.isfinite(b).all() or not np.array_equal(a, b):
             raise ValueError("Compact ONNX changed reference logits")
@@ -52,5 +54,5 @@ def compact_qdq(source: Path, destination: Path) -> dict:
         original_bytes=source.stat().st_size,
         folded_weights=folded,
         verified_runtime="onnxruntime_cpu",
-        parity_probes=3,
+        parity_probes=len(probes),
     )

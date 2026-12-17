@@ -165,7 +165,9 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
         logger.info("[RUN] Executing stage '%s' (%s)", stage_name, STAGE_MODULES[stage_name])
         # Dynamic import is required because stage filenames start with digits (0_train_base, etc.).
         module = importlib.import_module(STAGE_MODULES[stage_name])
-        stage_result = module.run(cfg, artifact_mgr, data_bundle=bundle)
+        stage_result = module.run(
+            cfg, artifact_mgr, data_bundle=bundle, validation_only=stage_name != "export_edge"
+        )
         summary["stages"][stage_name] = {
             "status": "completed",
             "result": stage_result,

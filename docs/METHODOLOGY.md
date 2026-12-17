@@ -125,7 +125,7 @@ Satellite image tiles suffer from both near-duplicate patches and spatial autoco
 
 ### 6.1 Validation-Only Selection Invariant
 - Every training stage (`0_train_base.py`, `2_retrain.py`, `3_quantize_qat.py`) selects its best checkpoint strictly by maximizing **validation** accuracy (`val_loader`).
-- In `eval/run_ablation.py`, selection runs independently for each training seed. Candidates meeting the Flash and arena budgets rank first, followed by higher validation Macro-F1, higher validation accuracy and smaller Flash footprint. The [EuroSAT results](BENCHMARK_PROTOCOL.md#eurosat-validation-results) aggregate the selected candidates’ held-out scores across seeds.
+- In `eval/run_ablation.py`, only eligible exports enter the per-seed ranking by validation Macro-F1, validation accuracy and smaller model payload. Missing required evidence blocks selection. See [current selection rules](INTEGRITY_GATES.md) and the [historical EuroSAT results](BENCHMARK_PROTOCOL.md#eurosat-validation-results).
 
 ### 6.2 Multi-Seed Confidence Intervals & Paired Tests
 Across $n \ge 5$ training seeds on identical fixed data splits, metric summaries report sample mean $\bar{x}$, unbiased standard deviation $s$ ($\text{ddof} = 1$), and the two-sided 95% Student-$t$ confidence interval:

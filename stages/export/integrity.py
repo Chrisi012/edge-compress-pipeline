@@ -37,7 +37,9 @@ class ParityThresholds:
     onnx_qdq_max_diff_steps: float = 2.5
     tflite_max_diff_steps: float = 20.0
     tflite_max_mean_diff_steps: float = 4.0
-    min_top1_agreement_pct: float | None = None
+    min_top1_agreement_pct: float = 99.0
+    min_fp_top1_agreement_pct: float = 99.9
+    max_metric_drop_pp: float = 0.5
     eval_samples: int = 32
 
     def to_dict(self) -> dict[str, Any]:
@@ -48,14 +50,19 @@ class ParityThresholds:
 def resolve_parity_thresholds(cfg: dict[str, Any]) -> ParityThresholds:
     """Resolve ``stages.export_edge.parity`` configuration with safe defaults."""
     raw = cfg.get("stages", {}).get("export_edge", {}).get("parity") or {}
-    min_agree = raw.get("min_top1_agreement_pct")
+    for key in ("min_top1_agreement_pct", "min_fp_top1_agreement_pct", "max_metric_drop_pp"):
+        value = raw.get(key)
+        if type(value) not in (int, float) or not 0 <= value <= 100 or (value == 0 and key.startswith("min")):
+            raise ValueError(f"Explicit valid export parity.{key} required")
     return ParityThresholds(
         onnx_fp32_max_abs_diff=float(raw.get("onnx_fp32_max_abs_diff", 1e-4)),
         onnx_fp16_max_abs_diff=float(raw.get("onnx_fp16_max_abs_diff", 2.5e-2)),
         onnx_qdq_max_diff_steps=float(raw.get("onnx_qdq_max_diff_steps", 2.5)),
         tflite_max_diff_steps=float(raw.get("tflite_max_diff_steps", 20.0)),
         tflite_max_mean_diff_steps=float(raw.get("tflite_max_mean_diff_steps", 4.0)),
-        min_top1_agreement_pct=float(min_agree) if min_agree is not None else None,
+        min_top1_agreement_pct=float(raw["min_top1_agreement_pct"]),
+        min_fp_top1_agreement_pct=float(raw["min_fp_top1_agreement_pct"]),
+        max_metric_drop_pp=float(raw["max_metric_drop_pp"]),
         eval_samples=int(raw.get("eval_samples", 32)),
     )
 
@@ -169,6 +176,8 @@ def verify_export_artifacts(
     ckpt_sha = file_sha256(artifact_mgr.checkpoint_path(ckpt_name))
 
     metrics = artifact_mgr.load_metrics(metrics_name)
+    if metrics.get("evaluation_split") != "val":
+        raise ValueError("Export provenance mismatch: validation gates required. Rerun Stage 4.")
     if metrics.get("stage") != "export_edge" or metrics.get("source_sha256") != ckpt_sha:
         raise ValueError("Export provenance mismatch. Rerun Stage 4.")
 

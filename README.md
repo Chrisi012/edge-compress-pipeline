@@ -12,6 +12,8 @@ Set `enabled: false` to reuse a stage checkpoint. Keep the original data availab
 
 ## v1.0.0-rc1 Scientific Validation & Release Candidate
 
+> **Historical evidence.** The tables and plots below retain the original protocol. Export checks used held-out probes and the former selector mixed checkpoint and deployable file sizes. The five-seed selections and deployment claims are pending revalidation. See [current gates and the EuroSAT validation replay](docs/INTEGRITY_GATES.md). Historical Flash columns describe file sizes and peak SRAM columns are analytical estimates.
+
 `v1.0.0-rc1` introduces strict data-leakage controls (`official_subject_holdout` for UCI-HAR; exact SHA-256 + 64-bit `dHash` duplicate grouping and optional geographic splitting for EuroSAT), 5-seed controlled 8-arm ablations (including `Compact From Scratch (FP32)`), 95% Student-$t$ confidence intervals, paired statistical tests, physical-domain robustness suites, validation-only model selection, and separated lightweight CI vs. full research configurations.
 
 - **Documentation Suite**: [Mathematical Methodology](docs/METHODOLOGY.md) · [Benchmark Protocol](docs/BENCHMARK_PROTOCOL.md) · [Deployment Guide](docs/DEPLOYMENT_GUIDE.md) · [Audit & Traceability Matrix](docs/AUDIT_TRACEABILITY_v1.0.0-rc1.md) · [Changelog](CHANGELOG.md)
@@ -122,7 +124,7 @@ The five-seed robustness study used the first 1,000 held-out images for both cle
 
 **PyTorch INT8 QAT and ONNX INT8 QDQ tracked closely** in aggregate. Both retained 52.56% of clean Macro-F1 to two decimals. The largest gap in mean Macro-F1 was 0.1036 pp at 1% hot pixels. Individual predictions can still differ. Radiometric noise at σ = 0.10 caused the largest drop, leaving both INT8 models at 6.17% Macro-F1.
 
-The [benchmark protocol](docs/BENCHMARK_PROTOCOL.md#eurosat-validation-results) lists per-seed selections and training costs. The [FP16 export check](docs/DEPLOYMENT_GUIDE.md#eurosat-fp16-parity) explains the research tolerance change from `0.025` to `0.15`. A separate 128-image check found 100% top-1 agreement and a mean absolute logit difference of 0.0053.
+The [benchmark protocol](docs/BENCHMARK_PROTOCOL.md#eurosat-validation-results) lists historical selections and training costs. The [seed-42 validation replay](docs/INTEGRITY_GATES.md) found one FP16 disagreement in 2,700 images and a maximum absolute error of 0.09256. The research cap is now 0.10.
 
 ### Physical hardware validation
 
@@ -253,7 +255,7 @@ Measured end-to-end compression on the public **UCI HAR Dataset** (`10,299` wind
 | INT8 Quantized | [16, 32, 48] |    8,326 | 198,944 | 10.74 (model_int8.tflite)   |           2.00 |        89.64 |        90.26 |
 
 - **LiteRT (`ai-edge-litert`) INT8 Parity**: Direct execution of the exported `model_int8.tflite` (`10.74 KB` / `11,000` bytes, `model_data.{h,cc}`) over all `2,047` unseen-subject test windows achieves **89.15% Test Accuracy** and **89.75% Macro-F1**, with **93.50% top-1 prediction agreement** against PyTorch eager INT8 (`quantized_qat.pth`).
-- **Hardware Fit & Compression Summary**: Physical 50% channel pruning (`[32, 64, 96] -> [16, 32, 48]`) + KD recovery + INT8 QAT cuts parameters by **73.1%** (`30,982 -> 8,326`), MACs by **71.9%** (`709,184 -> 198,944`), Flash footprint to **10.74 KB** (`4.2%` of the 256 KB budget), and Peak INT8 SRAM to **2.00 KB** (`3.1%` of the 64 KB TFLM tensor arena cap) with only `-1.18%` PyTorch INT8 accuracy delta on unseen subjects.
+- Physical channel pruning from `[32, 64, 96]` to `[16, 32, 48]` cut parameters by **73.1%** and MACs by **71.9%**. The INT8 FlatBuffer occupied **10.74 KiB** and the adjacent-buffer estimate was **2.00 KiB**. Complete firmware Flash and runtime arena usage require separate measurements.
 
 ### Ablation Study Table (UCI-HAR, Subject-Wise Split)
 
@@ -274,7 +276,7 @@ Controlled 3-seed (`42, 123, 999`) ablation sharing identical Stage 0 baseline a
 | + QAT INT8 | 8,326 | 198,944 | 10.74 | 2.00 | 89.12 ± 1.36 | 89.81 ± 1.25 | -2.08 ± 1.10% |
 
 - **3-Seed LiteRT (`.tflite` INT8) Verification (`2,047` test samples, `[1, 1, 128, 6]` `int8`)**: Seed `42` (`90.62%` Acc, `91.19%` Macro-F1, `93.75%` PyTorch INT8 agreement), Seed `123` (`87.25%` Acc, `88.01%` Macro-F1, `93.84%` agreement), Seed `999` (`89.50%` Acc, `90.13%` Macro-F1, `93.50%` agreement).
-- **Ablation Takeaways**: Retraining recovers `+56.19` pp (CE-only) / `+56.03` pp (CE+KD, cutting cross-seed σ from `0.61` to `0.36`) after 50% channel pruning, Histogram PTQ outperforms MinMax by `+0.21` pp without QAT, and INT8 QAT recovers `+1.19` pp over Histogram PTQ back to `89.12 ± 1.36%` (`-2.08%` vs. 4×-larger FP32 baseline).
+- **Ablation Takeaways**: Retraining recovers `+56.19` pp (CE-only) / `+56.03` pp (CE+KD, cutting cross-seed σ from `0.61` to `0.36`) after 50% channel pruning, Histogram PTQ outperforms MinMax by `+0.21` pp without QAT, and INT8 QAT recovers `+1.19` pp over Histogram PTQ back to `89.12 ± 1.36%` (`-2.08%` vs. FP32 baseline).
 
 ## Synthetic Compression Stress-Test (Pareto Frontier)
 
@@ -382,7 +384,7 @@ For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-com
 
 - **`model_data.h` / `model_data.cc`**: 16-byte aligned INT8 `TFL3` FlatBuffer C array (`model_data`, `model_data_len`, `MODEL_DATA_SIZE_BYTES`).
 - **`sensor_params.h`**: Input geometry (`[1, 1, T, C]`), class names, and train-split z-score `kChannelMean` / `kChannelStd` (with safe identity fallback `mean=0.0f, std=1.0f` when unstandardized) plus inline `NormalizeSensorChannel()` / `QuantizeNormalizedToInt8()` helpers.
-- **`test_sample.h`** contains model-bound INT8 inputs, class IDs and reference logits for four test windows by default (validation windows during a search). Generate with LiteRT for firmware deployment. The PyTorch fallback supports a class check only.
+- **`test_sample.h`** contains model-bound INT8 inputs, class IDs and reference logits for four validation windows by default. Generate with LiteRT for firmware deployment. The PyTorch fallback supports a class check only.
 
 The [ESP-IDF validation guide](examples/esp32_imu/README.md) covers pinned ESP32 and ESP32-C3 builds, configurable arena sizing, FreeRTOS streaming, labeled MPU-6050 replay, serial benchmarks and optional power traces.
 

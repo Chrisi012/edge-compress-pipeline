@@ -174,6 +174,7 @@ def run(
                 f"Stage 'prune' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
+        split = "val" if validation_only else "test"
         bundle = data_bundle or build_dataloaders(cfg)
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
@@ -186,13 +187,13 @@ def run(
             )
         else:
             model = load_model_from_checkpoint(ckpt, device=device)
-            test_eval = evaluate_classifier(model, bundle.test_loader, device=device)
+            restored = evaluate_classifier(model, bundle.loaders[split], device=device)
             profile = profile_model(model, input_shape=bundle.input_shape)
             metrics = {
                 "stage": "prune",
                 "arch_config": model.export_architecture_config(),
-                "test_accuracy": float(test_eval["accuracy"]),
-                "test_loss": float(test_eval["loss"]),
+                f"{split}_accuracy": float(restored["accuracy"]),
+                f"{split}_loss": float(restored["loss"]),
                 "total_params": profile.total_params,
                 "total_macs": profile.total_macs,
                 "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
@@ -207,8 +208,8 @@ def run(
         )
         return metrics
 
-    score_split = "val" if validation_only else "test"
     set_deterministic_seed(seed=seed, deterministic=deterministic)
+    score_split = "val" if validation_only else "test"
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
 

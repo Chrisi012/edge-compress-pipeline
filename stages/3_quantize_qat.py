@@ -40,6 +40,7 @@ from torch.ao.quantization import (
     QConfig,
     convert,
     disable_observer,
+    enable_observer,
     fuse_modules_qat,
     prepare,
     prepare_qat,
@@ -500,6 +501,7 @@ def run(
                 f"Stage 'quantize_qat' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
+        split = "val" if validation_only else "test"
         bundle = data_bundle or build_dataloaders(cfg)
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
@@ -512,14 +514,14 @@ def run(
             )
         else:
             int8_model = load_quantized_model_from_checkpoint(ckpt)
-            test_eval = evaluate_classifier(int8_model, bundle.test_loader, device="cpu")
+            restored = evaluate_classifier(int8_model, bundle.loaders[split], device="cpu")
             arch_cfg = ckpt.get("arch_config") or ckpt["model_config"]
             profile = profile_model(build_model(arch_cfg), input_shape=bundle.input_shape)
             metrics = {
                 "stage": "quantize_qat",
                 "arch_config": arch_cfg,
-                "test_accuracy": float(test_eval["accuracy"]),
-                "test_loss": float(test_eval["loss"]),
+                f"{split}_accuracy": float(restored["accuracy"]),
+                f"{split}_loss": float(restored["loss"]),
                 "total_params": profile.total_params,
                 "total_macs": profile.total_macs,
                 "peak_sram_kb_int8": profile.peak_sram_kb_int8,
@@ -534,8 +536,8 @@ def run(
         )
         return metrics
 
-    score_split = "val" if validation_only else "test"
     set_deterministic_seed(seed=seed, deterministic=deterministic)
+    score_split = "val" if validation_only else "test"
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
 
@@ -571,7 +573,7 @@ def run(
         backend=backend,
         fold_bn=fold_bn,
     )
-    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.val_loader if validation_only else bundle.test_loader, device="cpu")
+    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.val_loader, device="cpu")
     minmax_input_scale = float(ptq_minmax.quant.scale.item())
 
     if observer_type == "minmax":
@@ -586,15 +588,15 @@ def run(
             backend=backend,
             fold_bn=fold_bn,
         )
-        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.val_loader if validation_only else bundle.test_loader, device="cpu")
+        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.val_loader, device="cpu")
     conf_input_scale = float(ptq_configured.quant.scale.item())
 
     ptq_comparison = {
         "minmax_input_scale": minmax_input_scale,
-        f"minmax_{score_split}_accuracy": float(ptq_minmax_eval["accuracy"]),
+        "minmax_val_accuracy": float(ptq_minmax_eval["accuracy"]),
         "configured_observer": observer_type,
         "configured_input_scale": conf_input_scale,
-        f"configured_{score_split}_accuracy": float(ptq_conf_eval["accuracy"]),
+        "configured_val_accuracy": float(ptq_conf_eval["accuracy"]),
         "scale_inflation_ratio": minmax_input_scale / max(conf_input_scale, 1e-12),
     }
 
@@ -613,13 +615,18 @@ def run(
             warnings.simplefilter("ignore", DeprecationWarning)
             prepare_qat(qat_model, inplace=True)
 
-        # Warm up activation/weight observers on calibration split before STE training
-        _reset_loader_generator(bundle.calibration_loader)
-        qat_model.eval()
-        with torch.no_grad():
-            for x_batch, _ in islice(bundle.calibration_loader, calibration_batches or None):
-                _ = qat_model(x_batch.cpu())
+        # Observe calibration samples only. Fake quantization remains active
+        # during gradient steps, but training batches must not update ranges.
+        def observe_calibration():
+            _reset_loader_generator(bundle.calibration_loader)
+            qat_model.eval()
+            qat_model.apply(enable_observer)
+            with torch.no_grad():
+                for x_batch, _ in islice(bundle.calibration_loader, calibration_batches or None):
+                    qat_model(x_batch.cpu())
+            qat_model.apply(disable_observer)
 
+        observe_calibration()
         qat_epochs = int(qat_cfg.get("epochs", 12))
         qat_lr = float(qat_cfg.get("lr", 2e-4))
         freeze_bn_after = int(qat_cfg.get("freeze_bn_after_epoch", 6))
@@ -637,8 +644,6 @@ def run(
             qat_model.train()
             if epoch > freeze_bn_after:
                 qat_model.apply(freeze_bn_stats)
-            if epoch > freeze_obs_after:
-                qat_model.apply(disable_observer)
 
             running_loss = 0.0
             running_correct = 0
@@ -657,6 +662,8 @@ def run(
                 running_total += bsz
 
             scheduler.step()
+            if epoch <= freeze_obs_after:
+                observe_calibration()
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
@@ -806,10 +813,10 @@ def run(
 
     logger.info(
         "[Stage 3] PTQ(minmax=%.2f%%, S=%.4f | %s=%.2f%%, S=%.4f, inflation=%.2fx) | Final INT8%s %s_acc=%.2f%% | SRAM=%.2f KB",
-        100.0 * ptq_comparison[f"minmax_{score_split}_accuracy"],
+        100.0 * ptq_comparison["minmax_val_accuracy"],
         minmax_input_scale,
         observer_type,
-        100.0 * ptq_comparison[f"configured_{score_split}_accuracy"],
+        100.0 * ptq_comparison["configured_val_accuracy"],
         conf_input_scale,
         ptq_comparison["scale_inflation_ratio"],
         "+QAT" if qat_enabled else "",

@@ -117,17 +117,20 @@ stages:
     export_tflite_int8: false
     generate_c_array: false
     parity:
+      min_fp_top1_agreement_pct: 99.9
+      min_top1_agreement_pct: 90.0
+      max_metric_drop_pp: 10.0
       onnx_fp32_max_abs_diff: 0.0001
       onnx_fp16_max_abs_diff: 0.025
       onnx_qdq_max_diff_steps: 2.5
-      eval_samples: 32
+      eval_samples: 128
     checkpoint_name: quantized_qat.pth
     metrics_name: export_metrics.json
 
 optimization:
   deployment: compact_trt_qdq
   metric: accuracy
-  objectives: [macs, flash_bytes, sram_bytes]
+  objectives: [macs, model_bytes, sram_bytes]
   require_measured: false
   diagnostics: true
 

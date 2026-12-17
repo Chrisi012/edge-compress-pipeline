@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import importlib
 import json
 import shutil
@@ -38,7 +37,9 @@ import torch
 from torch.utils.data import DataLoader
 
 from data import build_dataloaders
+from eval.ablation_cache import cache_identity, load_seed, save_seed
 from eval.benchmark import compute_classification_metrics, verify_tflite_litert
+from eval.runtime import score_export
 from eval.statistics import (
     aggregate_confusion_matrices,
     paired_comparison,
@@ -47,12 +48,12 @@ from eval.statistics import (
 from models import build_model
 from models.deployment import evaluate_checkpoint
 from models.profiler import profile_model
+from stages.export.quality import ExportQualityError
 from utils.artifacts import (
     StageArtifactManager,
     atomic_output_path,
     atomic_write_json,
     atomic_write_text,
-    file_sha256,
 )
 from utils.config import load_config, validate_config
 from utils.reproducibility import (
@@ -238,27 +239,35 @@ def select_best_candidate_on_validation(
     hardware budgets so held-out test metrics can never influence model selection.
     """
     excluded = set(exclude_configurations)
-    eligible = [
-        {
-            "configuration": str(rec["configuration"]),
-            "val_accuracy_pct": float(rec["val_accuracy_pct"]),
-            "val_macro_f1_pct": float(rec["val_macro_f1_pct"]),
-            "flash_kb": (
-                rec["hardware"]["compliance"]["checks"]["flash_bytes"]["value"] / 1024
-                if "hardware" in rec else float(rec["flash_kb"])
-            ),
-            "peak_sram_kb": float(rec["peak_sram_kb"]),
-            "within_budgets": (
-                rec["hardware"]["compliance"]["feasible"]
-                if "hardware" in rec else float(rec["flash_kb"]) <= float(flash_budget_kb)
-                and float(rec["peak_sram_kb"]) <= float(arena_budget_kb)
-            ),
-        }
-        for rec in validation_candidates
-        if str(rec["configuration"]) not in excluded
-    ]
-    if not eligible:
-        raise ValueError("No eligible compressed candidates provided for validation selection.")
+    eligible = []
+    rejected = []
+    for rec in validation_candidates:
+        name = str(rec["configuration"])
+        if name in excluded:
+            continue
+        hw = rec.get("hardware")
+        if hw:
+            status = hw["compliance"].get("status", "unverified")
+            feasible = status in {"estimated_feasible", "measured_feasible"} and hw["compliance"]["feasible"]
+        else:
+            # Backward-compatible standalone API with explicit model/activation caps.
+            feasible = (float(rec["flash_kb"]) <= flash_budget_kb
+                        and float(rec["peak_sram_kb"]) <= arena_budget_kb)
+            status = "estimated_feasible" if feasible else "infeasible"
+        if not feasible:
+            rejected.append(dict(configuration=name, status=status))
+            continue
+        eligible.append(dict(
+            configuration=name,
+            val_accuracy_pct=float(rec["val_accuracy_pct"]),
+            val_macro_f1_pct=float(rec["val_macro_f1_pct"]),
+            flash_kb=float(rec["flash_kb"]),
+            peak_sram_kb=float(rec["peak_sram_kb"]),
+            runtime=rec.get("runtime", "unspecified"),
+            provisional=rec.get("provisional", True),
+            status=status,
+            within_budgets=True,
+        ))
 
     ranked = sorted(
         eligible,
@@ -270,18 +279,20 @@ def select_best_candidate_on_validation(
         ),
         reverse=True,
     )
-    winner = ranked[0]
-    if not winner["within_budgets"]:
-        raise ValueError("No feasible compressed candidate for validation selection")
+    winner = ranked[0] if ranked else {}
     return {
         "selection_split": "val",
         "selection_criterion": "within_budgets, val_macro_f1_pct, val_accuracy_pct, -flash_kb",
         "flash_budget_kb": float(flash_budget_kb),
         "arena_budget_kb": float(arena_budget_kb),
-        "selected_configuration": winner["configuration"],
-        "selected_within_budgets": bool(winner["within_budgets"]),
-        "selected_val_accuracy_pct": round(winner["val_accuracy_pct"], 4),
-        "selected_val_macro_f1_pct": round(winner["val_macro_f1_pct"], 4),
+        "outcome": "selected" if winner else "no_feasible_solution",
+        "rejected": rejected,
+        "selected_configuration": winner.get("configuration"),
+        "selected_within_budgets": bool(winner),
+        "selected_val_accuracy_pct": winner.get("val_accuracy_pct"),
+        "selected_val_macro_f1_pct": winner.get("val_macro_f1_pct"),
+        "runtime": winner.get("runtime"),
+        "provisional": winner.get("provisional"),
         "validation_ranking": ranked,
     }
 
@@ -313,9 +324,6 @@ def _make_row(
     hardware: dict[str, Any],
     peak_sram_kb: float,
     val_diag: dict[str, Any],
-    test_diag: dict[str, Any],
-    baseline_accuracy_pct: float,
-    baseline_macro_f1_pct: float,
     *,
     train_time_sec: float,
     cumulative_time_sec: float,
@@ -324,9 +332,7 @@ def _make_row(
     estimated_train_gflops: float,
     cumulative_train_gflops: float,
 ) -> dict[str, Any]:
-    """Construct one normalized ablation record dict with validation, test, and cost metrics."""
-    acc = float(test_diag["accuracy"]) * 100.0
-    macro_f1 = float(test_diag["macro_f1"]) * 100.0
+    """Record validation and cost metrics before any held-out evaluation."""
     val_acc = float(val_diag["accuracy"]) * 100.0
     val_macro_f1 = float(val_diag["macro_f1"]) * 100.0
     return {
@@ -334,17 +340,14 @@ def _make_row(
         "params": int(params),
         "macs": int(macs),
         "hardware": hardware,
-        "flash_kb": round(hardware["resources"]["artifact_bytes"] / 1024, 4),
+        "checkpoint_bytes": hardware["resources"].get("checkpoint_bytes"),
+        "model_bytes": hardware["resources"].get("model_bytes"),
+        "file_kb": round(hardware["resources"]["artifact_bytes"] / 1024, 4),
+        "file_kind": hardware["resources"]["representation"],
         "peak_sram_kb": round(float(peak_sram_kb), 4),
         "within_budgets": hardware["compliance"]["feasible"],
         "val_accuracy_pct": round(val_acc, 4),
         "val_macro_f1_pct": round(val_macro_f1, 4),
-        "accuracy_pct": round(acc, 4),
-        "macro_f1_pct": round(macro_f1, 4),
-        "delta_accuracy_pct": round(acc - baseline_accuracy_pct, 4),
-        "delta_macro_f1_pct": round(macro_f1 - baseline_macro_f1_pct, 4),
-        "per_class": test_diag["per_class"],
-        "confusion_matrix": test_diag["confusion_matrix"],
         "train_time_sec": round(float(train_time_sec), 3),
         "cumulative_time_sec": round(float(cumulative_time_sec), 3),
         "train_epochs": int(train_epochs),
@@ -392,13 +395,16 @@ def _run_single_seed_ablation(
 
     rows: list[dict[str, Any]] = []
 
+    final_models = []
+    exports = {}
+
     # 1. Baseline FP32 (Stage 0)
     base_mgr = StageArtifactManager(experiment_name="00_base_fp32", artifacts_root=seed_work_dir)
     stage0_cfg = copy.deepcopy(seed_cfg)
     stage0_cfg.setdefault("stages", {}).setdefault("train_base", {})["enabled"] = True
     set_deterministic_seed(seed, deterministic=deterministic)
     t0 = time.perf_counter()
-    STAGE0_MOD.run(stage0_cfg, base_mgr, data_bundle=data_bundle)
+    STAGE0_MOD.run(stage0_cfg, base_mgr, data_bundle=data_bundle, validation_only=True)
     t_base = time.perf_counter() - t0
 
     base_ckpt = base_mgr.load_checkpoint("base_fp32.pth", map_location="cpu")
@@ -411,11 +417,7 @@ def _run_single_seed_ablation(
     base_val_diag, _, _ = _evaluate_model_with_preds(
         base_model, data_bundle.val_loader, num_classes, class_names
     )
-    base_test_diag, _, _ = _evaluate_model_with_preds(
-        base_model, data_bundle.test_loader, num_classes, class_names
-    )
-    baseline_acc = float(base_test_diag["accuracy"]) * 100.0
-    baseline_f1 = float(base_test_diag["macro_f1"]) * 100.0
+    final_models.append(base_model)
     rows.append(
         _make_row(
             configuration="Baseline FP32",
@@ -424,9 +426,6 @@ def _run_single_seed_ablation(
             hardware=base_hardware,
             peak_sram_kb=base_profile.peak_sram_kb_fp32,
             val_diag=base_val_diag,
-            test_diag=base_test_diag,
-            baseline_accuracy_pct=baseline_acc,
-            baseline_macro_f1_pct=baseline_f1,
             train_time_sec=t_base,
             cumulative_time_sec=t_base,
             train_epochs=base_epochs,
@@ -444,7 +443,7 @@ def _run_single_seed_ablation(
     stage1_cfg["stages"]["prune"]["target_ratio"] = float(pruning_ratio)
     set_deterministic_seed(seed, deterministic=deterministic)
     t0 = time.perf_counter()
-    STAGE1_MOD.run(stage1_cfg, prune_mgr, data_bundle=data_bundle)
+    STAGE1_MOD.run(stage1_cfg, prune_mgr, data_bundle=data_bundle, validation_only=True)
     t_prune = time.perf_counter() - t0
 
     pruned_ckpt = prune_mgr.load_checkpoint("pruned_model.pth", map_location="cpu")
@@ -454,9 +453,7 @@ def _run_single_seed_ablation(
     pruned_val_diag, _, _ = _evaluate_model_with_preds(
         pruned_model, data_bundle.val_loader, num_classes, class_names
     )
-    pruned_test_diag, _, _ = _evaluate_model_with_preds(
-        pruned_model, data_bundle.test_loader, num_classes, class_names
-    )
+    final_models.append(pruned_model)
     rows.append(
         _make_row(
             configuration="+ Structured Pruning",
@@ -465,9 +462,6 @@ def _run_single_seed_ablation(
             hardware=pruned_hardware,
             peak_sram_kb=pruned_profile.peak_sram_kb_fp32,
             val_diag=pruned_val_diag,
-            test_diag=pruned_test_diag,
-            baseline_accuracy_pct=baseline_acc,
-            baseline_macro_f1_pct=baseline_f1,
             train_time_sec=t_prune,
             cumulative_time_sec=t_base + t_prune,
             train_epochs=0,
@@ -492,7 +486,7 @@ def _run_single_seed_ablation(
         scratch_epochs = int(scratch_cfg["stages"]["train_base"].get("epochs", 30))
         set_deterministic_seed(seed, deterministic=deterministic)
         t0 = time.perf_counter()
-        STAGE0_MOD.run(scratch_cfg, scratch_mgr, data_bundle=data_bundle)
+        STAGE0_MOD.run(scratch_cfg, scratch_mgr, data_bundle=data_bundle, validation_only=True)
         t_scratch = time.perf_counter() - t0
 
         scratch_ckpt = scratch_mgr.load_checkpoint("base_fp32.pth", map_location="cpu")
@@ -514,9 +508,7 @@ def _run_single_seed_ablation(
         scratch_val_diag, _, _ = _evaluate_model_with_preds(
             scratch_model, data_bundle.val_loader, num_classes, class_names
         )
-        scratch_test_diag, _, _ = _evaluate_model_with_preds(
-            scratch_model, data_bundle.test_loader, num_classes, class_names
-        )
+        final_models.append(scratch_model)
         rows.append(
             _make_row(
                 configuration="Compact From Scratch (FP32)",
@@ -525,9 +517,6 @@ def _run_single_seed_ablation(
                 hardware=scratch_hardware,
                 peak_sram_kb=scratch_profile.peak_sram_kb_fp32,
                 val_diag=scratch_val_diag,
-                test_diag=scratch_test_diag,
-                baseline_accuracy_pct=baseline_acc,
-                baseline_macro_f1_pct=baseline_f1,
                 train_time_sec=t_scratch,
                 cumulative_time_sec=t_scratch,
                 train_epochs=scratch_epochs,
@@ -551,7 +540,7 @@ def _run_single_seed_ablation(
     retrain_epochs = int(retrain_ce_cfg["stages"]["retrain"].get("epochs", 20))
     set_deterministic_seed(seed, deterministic=deterministic)
     t0 = time.perf_counter()
-    STAGE2_MOD.run(retrain_ce_cfg, retrain_ce_mgr, data_bundle=data_bundle)
+    STAGE2_MOD.run(retrain_ce_cfg, retrain_ce_mgr, data_bundle=data_bundle, validation_only=True)
     t_ce = time.perf_counter() - t0
 
     retrain_ce_ckpt = retrain_ce_mgr.load_checkpoint("retrained_model.pth", map_location="cpu")
@@ -571,9 +560,7 @@ def _run_single_seed_ablation(
     retrain_ce_val_diag, _, _ = _evaluate_model_with_preds(
         retrain_ce_model, data_bundle.val_loader, num_classes, class_names
     )
-    retrain_ce_test_diag, _, _ = _evaluate_model_with_preds(
-        retrain_ce_model, data_bundle.test_loader, num_classes, class_names
-    )
+    final_models.append(retrain_ce_model)
     rows.append(
         _make_row(
             configuration="+ Retrain (CE only, KD disabled)",
@@ -582,9 +569,6 @@ def _run_single_seed_ablation(
             hardware=retrain_ce_hardware,
             peak_sram_kb=retrain_ce_profile.peak_sram_kb_fp32,
             val_diag=retrain_ce_val_diag,
-            test_diag=retrain_ce_test_diag,
-            baseline_accuracy_pct=baseline_acc,
-            baseline_macro_f1_pct=baseline_f1,
             train_time_sec=t_ce,
             cumulative_time_sec=t_base + t_prune + t_ce,
             train_epochs=retrain_epochs,
@@ -607,7 +591,7 @@ def _run_single_seed_ablation(
     retrain_kd_cfg = _configure_stage2_kd(seed_cfg, kd_enabled=True)
     set_deterministic_seed(seed, deterministic=deterministic)
     t0 = time.perf_counter()
-    STAGE2_MOD.run(retrain_kd_cfg, retrain_kd_mgr, data_bundle=data_bundle)
+    STAGE2_MOD.run(retrain_kd_cfg, retrain_kd_mgr, data_bundle=data_bundle, validation_only=True)
     t_kd = time.perf_counter() - t0
 
     retrain_kd_ckpt = retrain_kd_mgr.load_checkpoint("retrained_model.pth", map_location="cpu")
@@ -632,9 +616,7 @@ def _run_single_seed_ablation(
     retrain_kd_val_diag, _, _ = _evaluate_model_with_preds(
         retrain_kd_model, data_bundle.val_loader, num_classes, class_names
     )
-    retrain_kd_test_diag, _, _ = _evaluate_model_with_preds(
-        retrain_kd_model, data_bundle.test_loader, num_classes, class_names
-    )
+    final_models.append(retrain_kd_model)
     rows.append(
         _make_row(
             configuration="+ Retrain (CE + KD)",
@@ -643,9 +625,6 @@ def _run_single_seed_ablation(
             hardware=retrain_kd_hardware,
             peak_sram_kb=retrain_kd_profile.peak_sram_kb_fp32,
             val_diag=retrain_kd_val_diag,
-            test_diag=retrain_kd_test_diag,
-            baseline_accuracy_pct=baseline_acc,
-            baseline_macro_f1_pct=baseline_f1,
             train_time_sec=t_kd,
             cumulative_time_sec=t_base + t_prune + t_kd,
             train_epochs=retrain_epochs,
@@ -659,9 +638,9 @@ def _run_single_seed_ablation(
     non_minmax_obs, non_minmax_label = _resolve_non_minmax_observer(seed_cfg)
 
     quant_variants = [
-        ("04_ptq_minmax", "+ PTQ INT8 (MinMax)", "minmax", False, False),
-        (f"05_ptq_{non_minmax_obs}", non_minmax_label, non_minmax_obs, False, False),
-        ("06_qat_int8", "+ QAT INT8", None, True, target == "esp32"),
+        ("04_ptq_minmax", "+ PTQ INT8 (MinMax)", "minmax", False),
+        (f"05_ptq_{non_minmax_obs}", non_minmax_label, non_minmax_obs, False),
+        ("06_qat_int8", "+ QAT INT8", None, True),
     ]
 
     litert_verification: dict[str, Any] = {
@@ -669,7 +648,7 @@ def _run_single_seed_ablation(
         "reason": f"skipped for target={target}",
     }
 
-    for subdir, label, observer, run_qat, should_verify_litert in quant_variants:
+    for subdir, label, observer, run_qat in quant_variants:
         q_mgr = StageArtifactManager(experiment_name=subdir, artifacts_root=seed_work_dir)
         shutil.copy2(retrained_src, q_mgr.checkpoint_path("retrained_model.pth"))
         q_cfg = _configure_stage3_quant(retrain_kd_cfg, observer=observer, run_qat=run_qat)
@@ -677,7 +656,7 @@ def _run_single_seed_ablation(
 
         set_deterministic_seed(seed, deterministic=deterministic)
         t0 = time.perf_counter()
-        STAGE3_MOD.run(q_cfg, q_mgr, data_bundle=data_bundle)
+        STAGE3_MOD.run(q_cfg, q_mgr, data_bundle=data_bundle, validation_only=True)
         t_q = time.perf_counter() - t0
 
         q_ckpt = q_mgr.load_checkpoint("quantized_qat.pth", map_location="cpu")
@@ -694,18 +673,33 @@ def _run_single_seed_ablation(
         )
 
         q_model = STAGE3_MOD.load_quantized_model_from_checkpoint(q_ckpt)
-        q_val_diag, _, _ = _evaluate_model_with_preds(
-            q_model, data_bundle.val_loader, num_classes, class_names
-        )
-        q_test_diag, _, q_preds = _evaluate_model_with_preds(
-            q_model, data_bundle.test_loader, num_classes, class_names
-        )
+        final_models.append(q_model)
 
         export_cfg = copy.deepcopy(q_cfg)
         export_cfg.setdefault("stages", {}).setdefault("export_edge", {})["enabled"] = True
         set_deterministic_seed(seed, deterministic=deterministic)
         t_exp0 = time.perf_counter()
-        export_metrics = STAGE4_MOD.run(export_cfg, q_mgr, data_bundle=data_bundle, validation_only=True)
+        try:
+            export_metrics = STAGE4_MOD.run(
+                export_cfg, q_mgr, data_bundle=data_bundle, validation_only=True
+            )
+        except ExportQualityError as exc:
+            hardware = evaluate_checkpoint(seed_cfg, q_mgr.checkpoint_path("quantized_qat.pth"), q_profile)
+            hardware["compliance"].update(status="infeasible", reason=str(exc))
+            q_val_diag, _, _ = _evaluate_model_with_preds(
+                q_model, data_bundle.val_loader, num_classes, class_names
+            )
+            q_val_diag = dict(accuracy=q_val_diag["accuracy"], macro_f1=q_val_diag["macro_f1"],
+                              runtime="eager_int8_proxy", provisional=True)
+        else:
+            hardware = export_metrics["hardware"]
+            path = q_mgr.experiment_dir / hardware["resources"]["filename"]
+            exports[label] = path
+            q_val_diag = score_export(seed_cfg, data_bundle, path, split="val", eager=q_model)
+            if (q_val_diag.get("missing_target_evidence")
+                    and hardware["compliance"]["status"] != "infeasible"):
+                hardware["compliance"].update(status="unverified", feasible=False,
+                                              reason="missing_runtime_validation")
         t_exp = time.perf_counter() - t_exp0
         q_gflops = _estimate_train_gflops(q_profile.total_macs, train_samples, q_epochs)
 
@@ -714,12 +708,9 @@ def _run_single_seed_ablation(
                 configuration=label,
                 params=q_profile.total_params,
                 macs=q_profile.total_macs,
-                hardware=export_metrics["hardware"],
+                hardware=hardware,
                 peak_sram_kb=q_profile.peak_sram_kb_int8,
                 val_diag=q_val_diag,
-                test_diag=q_test_diag,
-                baseline_accuracy_pct=baseline_acc,
-                baseline_macro_f1_pct=baseline_f1,
                 train_time_sec=t_q + t_exp,
                 cumulative_time_sec=t_base + t_prune + t_kd + t_q + t_exp,
                 train_epochs=q_epochs,
@@ -729,26 +720,7 @@ def _run_single_seed_ablation(
             )
         )
 
-        if should_verify_litert:
-            tflite_path = Path(
-                export_metrics.get("tflite", {}).get(
-                    "tflite_path", q_mgr.experiment_dir / "model_int8.tflite"
-                )
-            )
-            litert_verification = verify_tflite_litert(
-                tflite_path=tflite_path,
-                data_loader=data_bundle.test_loader,
-                num_classes=num_classes,
-                class_names=class_names,
-                reference_preds=q_preds,
-            )
-
-    row_by_name = {r["configuration"]: r for r in rows}
-    kd_minus_ce_pp = round(
-        row_by_name["+ Retrain (CE + KD)"]["accuracy_pct"]
-        - row_by_name["+ Retrain (CE only, KD disabled)"]["accuracy_pct"],
-        6,
-    )
+        rows[-1]["validation_runtime"] = q_val_diag
 
     # Validation-only model selection (never inspects held-out test metrics)
     val_only_records = [
@@ -756,9 +728,11 @@ def _run_single_seed_ablation(
             "configuration": r["configuration"],
             "val_accuracy_pct": r["val_accuracy_pct"],
             "val_macro_f1_pct": r["val_macro_f1_pct"],
-            "flash_kb": r["flash_kb"],
+            "flash_kb": r["model_bytes"] / 1024 if r["model_bytes"] else None,
             "peak_sram_kb": r["peak_sram_kb"],
             "hardware": r["hardware"],
+            "runtime": r.get("validation_runtime", {}).get("runtime", "pytorch_cpu"),
+            "provisional": r.get("validation_runtime", {}).get("provisional", True),
         }
         for r in rows
     ]
@@ -767,10 +741,42 @@ def _run_single_seed_ablation(
         flash_budget_kb=flash_budget_kb,
         arena_budget_kb=arena_budget_kb,
     )
-    winner_row = row_by_name[selection["selected_configuration"]]
-    selection["held_out_test_accuracy_pct"] = winner_row["accuracy_pct"]
-    selection["held_out_test_macro_f1_pct"] = winner_row["macro_f1_pct"]
-    selection["held_out_delta_accuracy_pct"] = winner_row["delta_accuracy_pct"]
+    # Freeze the decision before touching any held-out example. Scientific
+    # comparisons retain the original eager arms and report deployment separately.
+    kd_minus_ce_pp = None
+    winner = selection["selected_configuration"]
+    if winner is not None:
+        for row, model in zip(rows, final_models, strict=True):
+            diag, _, predictions = _evaluate_model_with_preds(
+                model, data_bundle.test_loader, num_classes, class_names
+            )
+            acc, f1 = 100 * diag["accuracy"], 100 * diag["macro_f1"]
+            if row is rows[0]:
+                baseline_acc, baseline_f1 = acc, f1
+            row.update(
+                accuracy_pct=round(acc, 4), macro_f1_pct=round(f1, 4),
+                delta_accuracy_pct=round(acc - baseline_acc, 4),
+                delta_macro_f1_pct=round(f1 - baseline_f1, 4),
+                per_class=diag["per_class"], confusion_matrix=diag["confusion_matrix"],
+            )
+            if row["configuration"] == "+ QAT INT8" and target == "esp32" and "+ QAT INT8" in exports:
+                litert_verification = verify_tflite_litert(
+                    exports["+ QAT INT8"], data_bundle.test_loader, num_classes, class_names,
+                    reference_preds=predictions,
+                )
+            if row["configuration"] == winner:
+                result = score_export(seed_cfg, data_bundle, exports[winner], split="test", eager=model)
+                selection.update(
+                    held_out_runtime=result["runtime"],
+                    held_out_test_accuracy_pct=round(100 * result["accuracy"], 4),
+                    held_out_test_macro_f1_pct=round(100 * result["macro_f1"], 4),
+                    held_out_delta_accuracy_pct=round(100 * result["accuracy"] - baseline_acc, 4),
+                )
+        row_by_name = {r["configuration"]: r for r in rows}
+        kd_minus_ce_pp = round(
+            row_by_name["+ Retrain (CE + KD)"]["accuracy_pct"]
+            - row_by_name["+ Retrain (CE only, KD disabled)"]["accuracy_pct"], 6,
+        )
 
     return (
         {
@@ -799,7 +805,7 @@ def _aggregate_ablation_rows(
     metric_fields = (
         ("params", "params"),
         ("macs", "macs"),
-        ("flash_kb", "flash_kb"),
+        ("file_kb", "file_kb"),
         ("peak_sram_kb", "peak_sram_kb"),
         ("val_accuracy_pct", "val_accuracy_pct"),
         ("val_macro_f1_pct", "val_macro_f1_pct"),
@@ -817,8 +823,12 @@ def _aggregate_ablation_rows(
 
     for idx in range(num_rows):
         config_name = per_seed_results[0]["rows"][idx]["configuration"]
-        entry: dict[str, Any] = {"configuration": config_name}
+        kinds = {seed["rows"][idx]["file_kind"] for seed in per_seed_results}
+        entry = {"configuration": config_name, "file_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed"}
         for src_key, dst_prefix in metric_fields:
+            if src_key == "file_kb" and len(kinds) > 1:
+                entry["file_kb_mean"] = entry["file_kb_std"] = None
+                continue
             vals = [seed_res["rows"][idx][src_key] for seed_res in per_seed_results]
             stat = summarize_metric(vals, confidence=0.95)
             entry[f"{dst_prefix}_mean"] = stat["mean"]
@@ -912,7 +922,7 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
         dtype=np.float64,
     )
     cum_times = np.asarray([row["cumulative_time_sec_mean"] for row in summary], dtype=np.float64)
-    flash_kbs = np.asarray([row["flash_kb_mean"] for row in summary], dtype=np.float64)
+    kmacs = np.asarray([row["macs_mean"] / 1000 for row in summary], dtype=np.float64)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.8), dpi=180)
     y_pos = np.arange(len(names))
@@ -950,7 +960,7 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
     ax1.grid(axis="x", linestyle=":", alpha=0.5)
     ax1.legend(loc="lower left", fontsize=8)
 
-    # Panel 2: Held-out Macro-F1 vs Artifact Footprint (bubble size proportional to cum train time)
+    # Panel 2: Held-out Macro-F1 vs structural MACs (bubble size proportional to cum train time)
     colors = [
         "#64748b" if "Baseline" in n
         else "#dc2626" if "Structured Pruning" in n
@@ -961,14 +971,14 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
         for n in names
     ]
     sizes = 90.0 + 260.0 * (cum_times / max(float(np.max(cum_times)), 1e-6))
-    ax2.scatter(flash_kbs, f1_means, s=sizes, c=colors, alpha=0.88, edgecolors="#0f172a", linewidth=0.9, zorder=3)
+    ax2.scatter(kmacs, f1_means, s=sizes, c=colors, alpha=0.88, edgecolors="#0f172a", linewidth=0.9, zorder=3)
 
     # Sort points by (x, y) to assign deterministic non-overlapping annotation offsets
-    order = sorted(range(len(names)), key=lambda i: (round(float(flash_kbs[i]), 1), float(f1_means[i])))
-    x_span = max(float(np.max(flash_kbs) - np.min(flash_kbs)), 1.0)
+    order = sorted(range(len(names)), key=lambda i: (round(float(kmacs[i]), 1), float(f1_means[i])))
+    x_span = max(float(np.max(kmacs) - np.min(kmacs)), 1.0)
     y_min = max(0.0, float(np.min(f1_means)) - 10.0)
     y_max = min(105.0, float(np.max(f1_means)) + 9.0)
-    ax2.set_xlim(max(0.0, float(np.min(flash_kbs)) - 0.12 * x_span), float(np.max(flash_kbs)) + 0.30 * x_span)
+    ax2.set_xlim(max(0.0, float(np.min(kmacs)) - 0.12 * x_span), float(np.max(kmacs)) + 0.30 * x_span)
     ax2.set_ylim(y_min, y_max)
 
     cluster_counts: dict[int, int] = {}
@@ -982,17 +992,17 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
             .replace("+ QAT INT8", "QAT INT8")
             .replace("+ Structured Pruning", "Pruned")
         )
-        bucket = int(round(float(flash_kbs[idx]) / max(x_span * 0.08, 1.0)))
+        bucket = int(round(float(kmacs[idx]) / max(x_span * 0.08, 1.0)))
         rank = cluster_counts.get(bucket, 0)
         cluster_counts[bucket] = rank + 1
 
-        if float(flash_kbs[idx]) >= float(np.max(flash_kbs)) - 0.05 * x_span:
+        if float(kmacs[idx]) >= float(np.max(kmacs)) - 0.05 * x_span:
             offset = (-12, -24)
             ha = "right"
         elif "Pruned" in short_lbl:
             offset = (12, 4)
             ha = "left"
-        elif float(flash_kbs[idx]) <= float(np.min(flash_kbs)) + 0.08 * x_span:
+        elif float(kmacs[idx]) <= float(np.min(kmacs)) + 0.08 * x_span:
             left_slots = [(8, -56), (10, -28), (12, 16), (12, 36)]
             offset = left_slots[rank % len(left_slots)]
             ha = "left"
@@ -1003,7 +1013,7 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
 
         ax2.annotate(
             f"{short_lbl} ({f1_means[idx]:.1f}%, {cum_times[idx]:.0f}s)",
-            (flash_kbs[idx], f1_means[idx]),
+            (kmacs[idx], f1_means[idx]),
             textcoords="offset points",
             xytext=offset,
             ha=ha,
@@ -1013,9 +1023,9 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
             bbox={"boxstyle": "round,pad=0.18", "fc": "white", "ec": "none", "alpha": 0.85},
             zorder=4,
         )
-    ax2.set_xlabel("Deployed / Checkpoint Footprint (KB)")
+    ax2.set_xlabel("Structural compute (kMACs)")
     ax2.set_ylabel("Held-Out Test Macro-F1 (%)")
-    ax2.set_title("Macro-F1 vs. Footprint (Marker Area ∝ Cum. Training Time)")
+    ax2.set_title("Macro-F1 vs. Compute (Marker Area ∝ Cum. Training Time)")
     ax2.grid(True, linestyle=":", alpha=0.5)
 
     fig.tight_layout()
@@ -1050,7 +1060,7 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |",
+            "| Configuration | Params | MACs | File (KiB, kind) | Analytical activations (KiB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
@@ -1068,10 +1078,10 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 if row["macs_std"] == 0.0
                 else f"{row['macs_mean']:,.1f} ± {row['macs_std']:,.1f}"
             )
-            flash_str = (
-                f"{row['flash_kb_mean']:.2f}"
-                if row["flash_kb_std"] == 0.0
-                else f"{row['flash_kb_mean']:.2f} ± {row['flash_kb_std']:.2f}"
+            flash_str = "n/a" if row["file_kind"] == "mixed" else (
+                f"{row['file_kb_mean']:.2f}"
+                if row["file_kb_std"] == 0.0
+                else f"{row['file_kb_mean']:.2f} ± {row['file_kb_std']:.2f}"
             )
             sram_str = (
                 f"{row['peak_sram_kb_mean']:.2f}"
@@ -1087,12 +1097,13 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
         else:
             params_str = f"{int(round(row['params_mean'])):,}"
             macs_str = f"{int(round(row['macs_mean'])):,}"
-            flash_str = f"{row['flash_kb_mean']:.2f}"
+            flash_str = f"{row['file_kb_mean']:.2f}"
             sram_str = f"{row['peak_sram_kb_mean']:.2f}"
             acc_str = f"{row['accuracy_pct_mean']:.2f}"
             f1_str = f"{row['macro_f1_pct_mean']:.2f}"
             delta_str = "0.00%" if name == "Baseline FP32" else f"{row['delta_accuracy_pct_mean']:+.2f}%"
 
+        flash_str = "n/a" if row["file_kind"] == "mixed" else f"{flash_str} ({row['file_kind']})"
         lines.append(
             f"| {name} | {params_str} | {macs_str} | {flash_str} | {sram_str} | "
             f"{acc_str} | {f1_str} | {delta_str} |"
@@ -1154,6 +1165,7 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 "## Validation-Only Model Selection & Independent Held-Out Test Evaluation",
                 "",
                 f"- **Selection rule**: `{val_sel['selection_criterion']}` (strictly on `val` split)",
+                f"- **Provisional host selection**: {val_sel['provisional']}",
                 f"- **Selected per seed**: `{val_sel['selected_counts']}`",
                 f"- **Held-out Test Accuracy of validation-selected winners**: "
                 f"`{val_sel['held_out_test_accuracy_pct']['mean']:.2f} ± {val_sel['held_out_test_accuracy_pct']['std']:.2f}%`",
@@ -1239,48 +1251,17 @@ def run_ablation(
     resolved_out = Path(output_dir) if output_dir is not None else Path("artifacts") / exp_name
     resolved_out.mkdir(parents=True, exist_ok=True)
 
-    base_hash_cfg = copy.deepcopy(cfg)
-    base_hash_cfg["hardware_schema_version"] = 1
-    campaign = cfg.get("optimization", {}).get("measurements")
-    if campaign:
-        base_hash_cfg["measurements_sha256"] = file_sha256(Path(campaign))
-    base_hash_cfg["experiment"]["seed"] = 0
-    if isinstance(base_hash_cfg.get("data"), dict):
-        base_hash_cfg["data"].pop("dataset_path", None)
-        base_hash_cfg["data"].pop("geo_metadata_path", None)
-    ablation_cfg_hash = hashlib.sha256(
-        json.dumps(base_hash_cfg, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()[:16]
-
-    per_seed_list: list[dict[str, Any]] = []
-    per_seed_map: dict[str, Any] = {}
-    shared_bundle: Any | None = None
-    cached_class_names: list[str] | None = None
-    cached_split_audit: dict[str, Any] | None = None
-
+    shared_bundle = build_dataloaders(cfg)
+    identity = cache_identity(cfg, shared_bundle, effective_ratio, use_compact_scratch)
+    per_seed_list = []
+    per_seed_map = {}
     for seed in effective_seeds:
-        seed_cache_path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
-        reused = False
-        if resume and seed_cache_path.is_file():
-            try:
-                cached = json.loads(seed_cache_path.read_text(encoding="utf-8"))
-                if (
-                    cached.get("config_hash") == ablation_cfg_hash
-                    and abs(float(cached.get("pruning_ratio", -1.0)) - effective_ratio) < 1e-9
-                    and bool(cached.get("include_compact_scratch")) == use_compact_scratch
-                    and int(cached.get("seed", -1)) == seed
-                    and isinstance(cached.get("result"), dict)
-                ):
-                    seed_res = cached["result"]
-                    cached_class_names = list(cached.get("class_names", [])) or cached_class_names
-                    if isinstance(cached.get("split_audit"), dict):
-                        cached_split_audit = cached["split_audit"]
-                    reused = True
-            except (OSError, ValueError, KeyError, TypeError):
-                reused = False
-
-        if not reused:
-            seed_res, shared_bundle = _run_single_seed_ablation(
+        path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
+        seed_identity = dict(identity, seed=seed, order_seed=exp_cfg.get("order_seed", seed))
+        if resume and path.parent.exists():
+            seed_res = load_seed(path, cfg, seed_identity)
+        else:
+            seed_res, _ = _run_single_seed_ablation(
                 cfg=cfg,
                 pruning_ratio=effective_ratio,
                 seed=seed,
@@ -1288,34 +1269,18 @@ def run_ablation(
                 include_compact_scratch=use_compact_scratch,
                 shared_bundle=shared_bundle,
             )
-            cached_class_names = list(shared_bundle.class_names)
-            cached_split_audit = getattr(shared_bundle, "split_audit", {})
-            atomic_write_json(
-                seed_cache_path,
-                {
-                    "config_hash": ablation_cfg_hash,
-                    "pruning_ratio": effective_ratio,
-                    "include_compact_scratch": use_compact_scratch,
-                    "seed": seed,
-                    "class_names": cached_class_names,
-                    "split_audit": cached_split_audit,
-                    "result": seed_res,
-                },
-            )
-
+            save_seed(path, cfg, seed_identity, seed_res)
         per_seed_list.append(seed_res)
         per_seed_map[str(seed)] = seed_res
 
-    class_names = (
-        list(shared_bundle.class_names)
-        if shared_bundle is not None
-        else list(cached_class_names or cfg.get("dataset", {}).get("class_names", []))
-    )
-    split_audit = (
-        getattr(shared_bundle, "split_audit", {})
-        if shared_bundle is not None
-        else dict(cached_split_audit or {})
-    )
+    class_names = list(shared_bundle.class_names)
+    split_audit = getattr(shared_bundle, "split_audit", {})
+    if any(s["validation_selection"]["selected_configuration"] is None for s in per_seed_list):
+        report = dict(outcome="no_feasible_solution", per_seed=per_seed_map, seeds=effective_seeds,
+                      validation_selection_summary={"selection_split": "val", "selected_counts": {}})
+        atomic_write_json(resolved_out / "ablation_table.json", report)
+        atomic_write_text(resolved_out / "ablation_table.md", "# No feasible solution across all seeds\n")
+        return report
     _, non_minmax_label = _resolve_non_minmax_observer(cfg)
     summary, pooled_cms = _aggregate_ablation_rows(per_seed_list, class_names)
     paired_comps = _compute_paired_comparisons(per_seed_list, non_minmax_label)
@@ -1328,6 +1293,7 @@ def run_ablation(
 
     val_selection_summary = {
         "selection_split": "val",
+        "provisional": any(s["validation_selection"]["provisional"] for s in per_seed_list),
         "selection_criterion": per_seed_list[0]["validation_selection"]["selection_criterion"],
         "selected_counts": selected_counts,
         "held_out_test_accuracy_pct": summarize_metric(
@@ -1339,6 +1305,7 @@ def run_ablation(
     }
 
     report: dict[str, Any] = {
+        "outcome": "selected",
         "experiment": exp_name,
         "target": target,
         "config_path": str(config_path),
@@ -1423,7 +1390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning process exit status."""
     args = parse_args(argv)
     cfg = load_config(args.config)
-    run_ablation(
+    report = run_ablation(
         cfg=cfg,
         config_path=args.config,
         pruning_ratio=args.pruning_ratio,
@@ -1433,7 +1400,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         plot_path=args.plot_out,
         resume=args.resume,
     )
-    return 0
+    return 2 if report.get("outcome") == "no_feasible_solution" else 0
 
 
 if __name__ == "__main__":
