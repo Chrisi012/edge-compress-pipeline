@@ -119,6 +119,13 @@ stages:
     checkpoint_name: quantized_qat.pth
     metrics_name: export_metrics.json
 
+optimization:
+  deployment: compact_trt_qdq
+  metric: accuracy
+  objectives: [macs, flash_bytes, sram_bytes]
+  require_measured: false
+  diagnostics: true
+
 benchmark:
   enabled: true
   warmup_runs: 20
