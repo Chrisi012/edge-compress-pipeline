@@ -18,8 +18,9 @@ Quantization Design Note:
 from __future__ import annotations
 
 import csv
+import hashlib
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -332,6 +333,44 @@ def _load_uci_har(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return _validate_real_imu_arrays(
         np.concatenate(features), np.concatenate(labels), np.concatenate(subjects)
     )
+
+
+def _load_uci_har_official_splits(
+    path: Path,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+]:
+    """Load official UCI-HAR train (21 subjects) and test (9 subjects) partitions separately."""
+    root = _uci_har_root(path)
+    feature_names = tuple(
+        f"body_{sensor}_{axis}"
+        for sensor in ("acc", "gyro")
+        for axis in ("x", "y", "z")
+    )
+    loaded: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for split in ("train", "test"):
+        split_dir = root / split
+        signal_dir = split_dir / "Inertial Signals"
+        channels = [
+            np.loadtxt(signal_dir / f"{name}_{split}.txt", dtype=np.float32)
+            for name in feature_names
+        ]
+        split_x = np.stack(channels, axis=1)
+        split_y = np.loadtxt(split_dir / f"y_{split}.txt", dtype=np.int64).reshape(-1) - 1
+        split_subjects = np.loadtxt(
+            split_dir / f"subject_{split}.txt", dtype=np.int64
+        ).reshape(-1)
+        loaded[split] = _validate_real_imu_arrays(split_x, split_y, split_subjects)
+
+    train_subjs = set(loaded["train"][2].tolist())
+    test_subjs = set(loaded["test"][2].tolist())
+    overlap = train_subjs & test_subjs
+    if overlap:
+        raise ValueError(
+            f"UCI-HAR official train/test partitions share subjects {sorted(overlap)}."
+        )
+    return loaded["train"], loaded["test"]
 
 
 def _load_subject_csv(
@@ -678,13 +717,14 @@ class SyntheticIMUGenerator:
 
 @dataclass
 class IMUDataBundle:
-    """Container holding split Datasets, DataLoaders, and normalization stats."""
+    """Container holding split Datasets, DataLoaders, normalization stats, and leakage audit."""
 
     datasets: dict[str, IMUWindowDataset]
     loaders: dict[str, DataLoader[tuple[torch.Tensor, torch.Tensor]]]
     standardizer: ChannelStandardizer | None
     class_names: tuple[str, ...]
     input_shape: tuple[int, int, int]
+    split_audit: dict[str, Any] = field(default_factory=dict)
 
     @property
     def train_loader(self) -> DataLoader[tuple[torch.Tensor, torch.Tensor]]:
@@ -707,13 +747,13 @@ def subject_wise_split(
     subject_ids: np.ndarray | Sequence[Any],
     split_sizes: dict[str, int],
     seed: int = 0,
+    split_names: tuple[str, ...] = ("train", "val", "calibration", "test"),
 ) -> dict[str, np.ndarray]:
     """Partition window indices by subject, never allowing a subject across splits.
 
     The configured split sizes determine target proportions; actual split sample
     counts depend on the number of windows per subject.
     """
-    split_names = ("train", "val", "calibration", "test")
     subjects = np.asarray(subject_ids)
     if subjects.ndim != 1 or subjects.size == 0:
         raise ValueError("subject_ids must be a non-empty one-dimensional array")
@@ -754,6 +794,81 @@ def subject_wise_split(
     }
 
 
+def verify_imu_split_integrity(
+    raw_splits: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]],
+    *,
+    num_classes: int,
+    split_policy: str,
+    check_exact_duplicates: bool = True,
+    standardizer_fit_split: str | None = "train",
+) -> dict[str, Any]:
+    """Enforce zero subject overlap and zero cross-split exact window leakage across IMU splits."""
+    split_order = ("train", "val", "calibration", "test")
+    subjects_by_split: dict[str, list[Any]] = {}
+    subject_sets: dict[str, set[Any]] = {}
+    samples_by_split: dict[str, int] = {}
+    classes_by_split: dict[str, list[int]] = {}
+
+    for name in split_order:
+        x_arr, y_arr, subj_arr = raw_splits[name]
+        samples_by_split[name] = int(len(y_arr))
+        classes_by_split[name] = sorted(int(c) for c in np.unique(y_arr).tolist())
+        if subj_arr is not None:
+            uniq = sorted({v.item() if hasattr(v, "item") else v for v in subj_arr})
+            subjects_by_split[name] = uniq
+            subject_sets[name] = set(uniq)
+
+    overlap_pairs: list[dict[str, Any]] = []
+    if subject_sets:
+        for i, name_a in enumerate(split_order):
+            for name_b in split_order[i + 1 :]:
+                if name_a in subject_sets and name_b in subject_sets:
+                    shared = sorted(subject_sets[name_a] & subject_sets[name_b])
+                    if shared:
+                        overlap_pairs.append(
+                            {"splits": [name_a, name_b], "shared_subjects": shared}
+                        )
+    if overlap_pairs:
+        raise ValueError(f"Subject-wise data leakage detected across splits: {overlap_pairs}")
+
+    cross_split_dups = 0
+    if check_exact_duplicates:
+        seen_hashes: dict[str, str] = {}
+        for name in split_order:
+            x_arr = np.ascontiguousarray(raw_splits[name][0], dtype=np.float32)
+            split_hashes: set[str] = set()
+            for idx in range(x_arr.shape[0]):
+                digest = hashlib.sha256(x_arr[idx].tobytes()).hexdigest()
+                if digest in seen_hashes and seen_hashes[digest] != name:
+                    cross_split_dups += 1
+                else:
+                    split_hashes.add(digest)
+            for digest in split_hashes:
+                seen_hashes.setdefault(digest, name)
+        if cross_split_dups > 0:
+            raise ValueError(
+                f"Cross-split exact IMU window leakage detected: {cross_split_dups} duplicate window(s) "
+                "appear in more than one split."
+            )
+
+    missing_classes = {
+        name: sorted(set(range(num_classes)) - set(classes_by_split[name]))
+        for name in split_order
+        if set(classes_by_split[name]) != set(range(num_classes))
+    }
+
+    return {
+        "split_policy": split_policy,
+        "standardizer_fit_split": standardizer_fit_split,
+        "samples_per_split": samples_by_split,
+        "subjects_per_split": subjects_by_split,
+        "subject_overlap_count": 0,
+        "cross_split_exact_duplicates": cross_split_dups,
+        "classes_per_split": classes_by_split,
+        "missing_classes": missing_classes,
+    }
+
+
 def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     """Build deterministic ``train``, ``val``, ``calibration``, and ``test`` DataLoaders.
 
@@ -761,7 +876,8 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
         cfg: Validated pipeline configuration dictionary.
 
     Returns:
-        ``IMUDataBundle`` containing datasets, loaders, and train-fitted standardizer.
+        ``IMUDataBundle`` containing datasets, loaders, train-fitted standardizer,
+        and split leakage audit metadata.
     """
     seed = int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]))
     order_seed = int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]))
@@ -773,8 +889,10 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     window_length = int(ds_cfg["window_length"])
     sample_rate_hz = float(ds_cfg.get("sample_rate_hz", 100.0))
     class_names = tuple(ds_cfg.get("class_names", DEFAULT_CLASS_NAMES))
+    num_classes = int(ds_cfg.get("num_classes", len(class_names)))
     splits_cfg: dict[str, int] = ds_cfg["splits"]
     normalize = bool(ds_cfg.get("normalize", True))
+    split_policy = str(ds_cfg.get("split_policy", "subject_wise")).lower()
 
     dl_cfg = ds_cfg.get("dataloader", {})
     batch_size = int(dl_cfg.get("batch_size", 64))
@@ -796,36 +914,87 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
                 seed=split_seed,
             )
             raw_splits[split_name] = (x_arr, y_arr, None)
+        split_audit = verify_imu_split_integrity(
+            raw_splits,
+            num_classes=num_classes,
+            split_policy="synthetic_independent_seeds",
+            check_exact_duplicates=False,
+            standardizer_fit_split="train" if normalize else None,
+        )
     elif source == "file":
         if not dataset_path:
             raise ValueError("data.dataset_path is required when data.source is 'file'")
-        x_arr, y_arr, subject_ids = RealIMUDatasetLoader(
-            dataset_path,
-            window_length=window_length,
-            stride=int(ds_cfg.get("stride", max(1, window_length // 2))),
-        ).load()
-        if x_arr.shape[1:] != (num_channels, window_length):
-            raise ValueError(
-                f"Real IMU windows must have shape (N, {num_channels}, {window_length}), "
-                f"got {x_arr.shape}"
+        ds_path = Path(dataset_path)
+        if split_policy == "official_subject_holdout":
+            if not ds_path.is_dir():
+                raise ValueError(
+                    "dataset.split_policy='official_subject_holdout' requires a UCI-HAR directory."
+                )
+            (tr_x, tr_y, tr_s), (te_x, te_y, te_s) = _load_uci_har_official_splits(ds_path)
+            for arr_x, arr_y in ((tr_x, tr_y), (te_x, te_y)):
+                if arr_x.shape[1:] != (num_channels, window_length):
+                    raise ValueError(
+                        f"Real IMU windows must have shape (N, {num_channels}, {window_length}), "
+                        f"got {arr_x.shape}"
+                    )
+                if int(arr_y.min()) < 0 or int(arr_y.max()) >= num_classes:
+                    raise ValueError(
+                        f"Real IMU labels must be in [0, {num_classes - 1}] to match "
+                        "dataset.num_classes"
+                    )
+            train_sub_splits = subject_wise_split(
+                tr_s,
+                split_sizes={
+                    name: int(splits_cfg[name]) for name in ("train", "val", "calibration")
+                },
+                seed=seed,
+                split_names=("train", "val", "calibration"),
             )
-        num_classes = int(ds_cfg["num_classes"])
-        if int(y_arr.min()) < 0 or int(y_arr.max()) >= num_classes:
-            raise ValueError(
-                f"Real IMU labels must be in [0, {num_classes - 1}] to match "
-                "dataset.num_classes"
+            raw_splits = {
+                name: (tr_x[indices], tr_y[indices], tr_s[indices])
+                for name, indices in train_sub_splits.items()
+            }
+            raw_splits["test"] = (te_x, te_y, te_s)
+        elif split_policy == "subject_wise":
+            x_arr, y_arr, subject_ids = RealIMUDatasetLoader(
+                dataset_path,
+                window_length=window_length,
+                stride=int(ds_cfg.get("stride", max(1, window_length // 2))),
+            ).load()
+            if x_arr.shape[1:] != (num_channels, window_length):
+                raise ValueError(
+                    f"Real IMU windows must have shape (N, {num_channels}, {window_length}), "
+                    f"got {x_arr.shape}"
+                )
+            if int(y_arr.min()) < 0 or int(y_arr.max()) >= num_classes:
+                raise ValueError(
+                    f"Real IMU labels must be in [0, {num_classes - 1}] to match "
+                    "dataset.num_classes"
+                )
+            split_indices = subject_wise_split(
+                subject_ids,
+                split_sizes={
+                    name: int(splits_cfg[name])
+                    for name in ("train", "val", "calibration", "test")
+                },
+                seed=seed,
             )
-        split_indices = subject_wise_split(
-            subject_ids,
-            split_sizes={name: int(splits_cfg[name]) for name in (
-                "train", "val", "calibration", "test"
-            )},
-            seed=seed,
+            raw_splits = {
+                name: (x_arr[indices], y_arr[indices], subject_ids[indices])
+                for name, indices in split_indices.items()
+            }
+        else:
+            raise ValueError(
+                f"Unsupported IMU dataset.split_policy '{split_policy}'; "
+                "expected 'subject_wise' or 'official_subject_holdout'"
+            )
+        split_audit = verify_imu_split_integrity(
+            raw_splits,
+            num_classes=num_classes,
+            split_policy=split_policy,
+            check_exact_duplicates=True,
+            standardizer_fit_split="train" if normalize else None,
         )
-        raw_splits = {
-            name: (x_arr[indices], y_arr[indices], subject_ids[indices])
-            for name, indices in split_indices.items()
-        }
     else:
         raise ValueError(
             f"Unsupported data.source '{source}'; expected 'synthetic' or 'file'"
@@ -861,4 +1030,5 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
         standardizer=standardizer,
         class_names=class_names,
         input_shape=(1, num_channels, window_length),
+        split_audit=split_audit,
     )

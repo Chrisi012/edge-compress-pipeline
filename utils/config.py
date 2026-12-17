@@ -45,6 +45,12 @@ VISION_DATASET_TYPES: frozenset[str] = frozenset(
 )
 IMU_DATASET_TYPES: frozenset[str] = frozenset({"synthetic_imu", "imu", "real_imu", "uci_har"})
 VALID_DATASET_TYPES: frozenset[str] = frozenset({*IMU_DATASET_TYPES, *VISION_DATASET_TYPES})
+VALID_IMU_SPLIT_POLICIES: frozenset[str] = frozenset(
+    {"subject_wise", "official_subject_holdout"}
+)
+VALID_VISION_SPLIT_POLICIES: frozenset[str] = frozenset(
+    {"stratified", "geographic_or_deduplicated", "geographic_strict"}
+)
 VALID_ARCHITECTURES: frozenset[str] = frozenset({"imu_1d_cnn", "edge_vision_2d_cnn"})
 REQUIRED_SPLITS: tuple[str, ...] = ("train", "val", "calibration", "test")
 _C_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -369,6 +375,36 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     if not isinstance(dataset.get("normalize", True), bool):
         raise ValueError("dataset.normalize must be a boolean")
+
+    if "split_policy" in dataset and dataset["split_policy"] is not None:
+        sp = dataset["split_policy"]
+        valid_sp = (
+            VALID_VISION_SPLIT_POLICIES
+            if ds_type in VISION_DATASET_TYPES
+            else VALID_IMU_SPLIT_POLICIES
+        )
+        if not isinstance(sp, str) or sp.lower() not in valid_sp:
+            raise ValueError(
+                f"dataset.split_policy must be one of {sorted(valid_sp)} for dataset.type "
+                f"'{ds_type}', got {sp!r}"
+            )
+    if "deduplicate" in dataset and not isinstance(dataset["deduplicate"], bool):
+        raise ValueError("dataset.deduplicate must be a boolean")
+    if "near_duplicate_hamming" in dataset:
+        ndh = dataset["near_duplicate_hamming"]
+        if not _is_strict_int(ndh) or not (0 <= ndh <= 7):
+            raise ValueError("dataset.near_duplicate_hamming must be an integer in [0, 7]")
+    if "geo_grid_deg" in dataset:
+        ggd = dataset["geo_grid_deg"]
+        if not _is_finite_number(ggd) or float(ggd) <= 0.0:
+            raise ValueError("dataset.geo_grid_deg must be a positive finite number")
+    geo_meta_path = data_source_cfg.get("geo_metadata_path")
+    if geo_meta_path is not None and (
+        not isinstance(geo_meta_path, (str, Path))
+        or not str(geo_meta_path).strip()
+        or "\x00" in str(geo_meta_path)
+    ):
+        raise ValueError("data.geo_metadata_path must be a valid non-empty path when provided")
 
     if "class_names" in dataset and dataset["class_names"] is not None:
         class_names = dataset["class_names"]
@@ -750,5 +786,27 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(
                 f"benchmark.{rep_key} '{rep_name}' collides with stage '{seen_metrics[rep_name]}' metrics_name"
             )
+
+    research = cfg.get("research")
+    if research is not None:
+        if not isinstance(research, dict):
+            raise ValueError("research must be a mapping when provided")
+        if "seeds" in research:
+            r_seeds = research["seeds"]
+            if (
+                not isinstance(r_seeds, list)
+                or len(r_seeds) == 0
+                or any(not _is_strict_int(s) or s < 0 for s in r_seeds)
+                or len(set(r_seeds)) != len(r_seeds)
+            ):
+                raise ValueError("research.seeds must be a non-empty list of unique non-negative integers")
+        if "include_compact_scratch" in research and not isinstance(
+            research["include_compact_scratch"], bool
+        ):
+            raise ValueError("research.include_compact_scratch must be a boolean")
+        if "pruning_ratio" in research:
+            pr = research["pruning_ratio"]
+            if not _is_finite_number(pr) or not (0.0 < float(pr) < 0.95):
+                raise ValueError("research.pruning_ratio must be in (0.0, 0.95)")
 
     _validate_analytical_shape_and_budgets(cfg)

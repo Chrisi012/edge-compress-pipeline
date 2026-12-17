@@ -476,7 +476,7 @@ def _normalized_dataset_and_data_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     data_cfg = {
         k: v
         for k, v in dict(cfg.get("data", {})).items()
-        if k != "dataset_path"
+        if k not in {"dataset_path", "geo_metadata_path"}
     }
     data_cfg.setdefault("source", "synthetic")
     return {"dataset": ds_cfg, "data": data_cfg}
