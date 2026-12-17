@@ -396,7 +396,8 @@ def test_stage4_firmware_headers_with_and_without_standardizer(tmp_path: Path) -
     sp_norm = exp_norm["sensor_params"]
     ts_norm = exp_norm["test_sample"]
     assert ts_norm["sample_index"] == 0
-    assert ts_norm["ground_truth_class"] == int(bundle_norm.datasets["test"][0][1])
+    assert ts_norm["split"] == "val"
+    assert ts_norm["ground_truth_class"] == int(bundle_norm.datasets["val"][0][1])
     assert {"sensor_params.h", "test_sample.h", "model_data.cc", "model_data.h"} <= set(
         exp_norm["artifact_sha256"]
     )

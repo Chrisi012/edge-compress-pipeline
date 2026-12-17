@@ -19,6 +19,8 @@ def evaluate_deployment(cfg: dict, directory: Path, export: dict, input_shape: t
     profile = profile_model(build_model(export["arch_config"]), input_shape)
     opt = cfg.get("optimization", {})
     resources = dict(
+        representation="deployment",
+        model_bytes=path.stat().st_size,
         filename=name,
         sha256=export["artifact_sha256"][name],
         artifact_bytes=path.stat().st_size,
@@ -34,6 +36,9 @@ def evaluate_checkpoint(cfg: dict, path: Path, profile) -> dict:
     """FP32 research control with structural estimates, no runtime graph."""
     peak = profile.peak_sram_bytes_fp32
     resources = dict(
+        representation="checkpoint",
+        checkpoint_bytes=path.stat().st_size,
+        model_bytes=None,
         filename=path.name,
         sha256=file_sha256(path),
         artifact_bytes=path.stat().st_size,
@@ -46,7 +51,11 @@ def evaluate_checkpoint(cfg: dict, path: Path, profile) -> dict:
             unknown_workspace_ops=["unexported"],
         ),
     )
-    return _assessment(cfg, resources)
+    # A training checkpoint cannot satisfy a runtime deployment gate.
+    return dict(resources=resources, target=cfg["target"], compliance=dict(
+        status="unverified", feasible=False, reason="unexported_checkpoint",
+        measured={}, checks={},
+    ))
 
 
 def _assessment(cfg: dict, resources: dict) -> dict:

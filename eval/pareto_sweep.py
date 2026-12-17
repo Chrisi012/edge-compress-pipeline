@@ -20,11 +20,7 @@ import matplotlib.pyplot as plt
 from tabulate import tabulate
 
 from data import build_dataloaders
-from eval.benchmark import (
-    evaluate_onnx_classifier,
-    evaluate_pytorch_classifier_diagnostics,
-    verify_tflite_litert,
-)
+from eval.runtime import score_export
 from models.liveness import deployment_memory
 from models.profiler import profile_model
 from utils.artifacts import StageArtifactManager, file_sha256
@@ -64,33 +60,6 @@ def _baseline(cfg, manager, bundle, root):
     )
 
 
-def _validation(cfg, manager, bundle, path):
-    n = cfg["dataset"]["num_classes"]
-    loader = bundle.val_loader
-    if path.suffix == ".onnx":
-        stats = evaluate_onnx_classifier(path, loader, num_classes=n)
-        runtime = "onnxruntime_cpu"
-    else:
-        lite = verify_tflite_litert(path, loader, n, bundle.class_names)
-        if lite["verified"]:
-            return dict(
-                accuracy=lite["accuracy_pct"] / 100,
-                macro_f1=lite["macro_f1_pct"] / 100,
-                samples=lite["num_samples"],
-                runtime="litert_cpu",
-            )
-        checkpoint = manager.load_checkpoint(cfg["stages"]["quantize_qat"]["checkpoint_name"])
-        eager = stage3.load_quantized_model_from_checkpoint(checkpoint)
-        stats = evaluate_pytorch_classifier_diagnostics(eager, loader, n)
-        runtime = "eager_int8_proxy"
-    return dict(
-        accuracy=stats["accuracy"],
-        macro_f1=stats["macro_f1"],
-        samples=int(stats["total_samples"]),
-        runtime=runtime,
-    )
-
-
 def _candidate(cfg, bundle, root, baseline, ratio, round_to, min_channels):
     # repr is round-trip unique, including ratios mapping to identical channel widths.
     key = f"ratio_{ratio!r}"
@@ -114,7 +83,7 @@ def _candidate(cfg, bundle, root, baseline, ratio, round_to, min_channels):
         run_dir=key,
         target_ratio=ratio,
         channels=pruned["after_channels"],
-        validation=_validation(cfg, manager, bundle, path),
+        validation=score_export(cfg, bundle, path, split="val", manager=manager),
         resources=resources,
         params=quant["total_params"],
         macs=resources["macs"],
@@ -261,6 +230,8 @@ def _finish(cfg, report, root, manager, plot_path):
         )
         selection["sha256"] = selected["resources"]["sha256"]
         selection["status"] = selected["compliance"]["status"]
+        selection["runtime"] = selected["validation"]["runtime"]
+        selection["provisional"] = selected["validation"]["provisional"]
     evidence = (
         "Includes device measurements"
         if any(p["compliance"]["measured"] for p in points)

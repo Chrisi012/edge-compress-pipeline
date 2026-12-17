@@ -250,5 +250,6 @@ def rank_candidates(points: list[dict], cfg: dict, measurements: dict) -> dict:
         metric=metric,
         minimize=objectives,
         fronts=fronts,
+        outcome="selected" if fronts else "no_feasible_solution",
         selected_id=fronts[0][0] if fronts else None,
     )

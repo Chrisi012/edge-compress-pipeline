@@ -136,17 +136,17 @@ def _resolve_fp32_folded_state(
     }
 
 
-def _collect_eval_inputs(data_bundle: Any, max_samples: int, split: str = "test") -> torch.Tensor | None:
+def _collect_eval_inputs(data_bundle: Any, max_samples: int, split: str = "val") -> torch.Tensor | None:
     """Collect up to ``max_samples`` real inputs from the requested split for ONNX/LiteRT export parity checks."""
     datasets = getattr(data_bundle, "datasets", None)
     if not isinstance(datasets, dict) or split not in datasets:
         return None
-    test_ds = datasets[split]
-    if len(test_ds) == 0:
+    validation_ds = datasets[split]
+    if len(validation_ds) == 0:
         return None
-    count = min(len(test_ds), max_samples)
+    count = min(len(validation_ds), max_samples)
     return torch.stack(
-        [test_ds[i][0].detach().cpu().to(torch.float32) for i in range(count)],
+        [validation_ds[i][0].detach().cpu().to(torch.float32) for i in range(count)],
         dim=0,
     )
 
@@ -177,7 +177,7 @@ def run(
     metrics_name = str(stage_cfg["metrics_name"])
     enabled = bool(stage_cfg.get("enabled", True))
 
-    sample_split = "val" if validation_only else "test"
+    sample_split = "val"
     if not enabled:
         data_bundle = data_bundle or build_dataloaders(cfg)
         metrics = verify_export_artifacts(cfg, artifact_mgr, data_bundle=data_bundle)
@@ -424,10 +424,10 @@ def run(
 
                 # Use only the verified split. A fabricated or cherry-picked window
                 # would invalidate the firmware reference.
-                test_ds = data_bundle.datasets[sample_split]
-                if not len(test_ds):
+                validation_ds = data_bundle.datasets[sample_split]
+                if not len(validation_ds):
                     raise ValueError("Firmware export requires a non-empty sample split")
-                golden_window, golden_label = test_ds[0]
+                golden_window, golden_label = validation_ds[0]
                 tmp_sensor_params = tmp_dir / "sensor_params.h"
                 tmp_test_sample = tmp_dir / "test_sample.h"
                 sensor_params_info = generate_sensor_params_header(
@@ -442,10 +442,10 @@ def run(
                 count = stage_cfg.get("golden_vectors", 4)
                 if type(count) is not int or not 1 <= count <= 32:
                     raise ValueError("golden_vectors must be an integer from 1 to 32")
-                indices = np.linspace(0, len(test_ds) - 1, min(count, len(test_ds)), dtype=int)
+                indices = np.linspace(0, len(validation_ds) - 1, min(count, len(validation_ds)), dtype=int)
                 extra_windows = []
                 for index in indices[1:]:
-                    window, label = test_ds[int(index)]
+                    window, label = validation_ds[int(index)]
                     extra_windows.append((window.detach().cpu().numpy(), int(label), int(index)))
                 test_sample_info = generate_test_sample_header(
                     additional_windows=extra_windows,
