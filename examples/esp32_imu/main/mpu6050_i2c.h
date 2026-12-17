@@ -7,6 +7,8 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
+#include "sensor_params.h"
+#include "freertos/task.h"
 
 #ifndef MPU6050_I2C_PORT
 #define MPU6050_I2C_PORT I2C_NUM_0
@@ -88,6 +90,13 @@ class Mpu6050I2c {
     if (err != ESP_OK) {
       return err;
     }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    // DLPF enabled: the internal gyroscope sample clock is 1 kHz.
+    static_assert(kSampleRateHz == 50 || kSampleRateHz == 100);
+    err = WriteReg(0x1A, kSampleRateHz == 50 ? 4 : 3);
+    if (err != ESP_OK) return err;
+    err = WriteReg(0x19, static_cast<uint8_t>(1000 / kSampleRateHz - 1));
+    if (err != ESP_OK) return err;
     err = WriteReg(kRegAccelConfig, 0x00);
     if (err != ESP_OK) {
       return err;
