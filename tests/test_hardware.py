@@ -211,6 +211,10 @@ def test_cold_sweep_never_iterates_test_and_can_rescore(tmp_path, monkeypatch):
     assert snapshot == source.read_bytes()
     assert replay["points"][0]["compliance"]["checks"]["latency_ms"]["source"] == "measured"
     stale = copy.deepcopy(cfg)
+    stale["stages"]["export_edge"]["parity"]["min_top1_agreement_pct"] = 100
+    with pytest.raises(ValueError, match="parity gates changed"):
+        sweep.run_pareto_sweep(stale, rescore=source)
+    stale = copy.deepcopy(cfg)
     stale["target"]["runtime"] = "other"
     stale["optimization"].pop("measurements")
     with pytest.raises(ValueError, match="runtime|identity"):

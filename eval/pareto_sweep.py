@@ -23,6 +23,7 @@ from data import build_dataloaders
 from eval.runtime import runtime_score, score_export
 from models.liveness import deployment_memory
 from models.profiler import profile_model
+from stages.export.integrity import resolve_parity_thresholds
 from stages.export.quality import ExportQualityError
 from utils.artifacts import StageArtifactManager, file_sha256, split_digest
 from utils.config import load_config, validate_config
@@ -366,6 +367,8 @@ def run_pareto_sweep(
             folder = Path(report["candidate_root"]) / p["run_dir"]
             saved = json.loads((folder / "candidate.json").read_text(encoding="utf-8"))
             config = json.loads((folder / "candidate_config.json").read_text(encoding="utf-8"))
+            if resolve_parity_thresholds(config) != resolve_parity_thresholds(cfg):
+                raise ValueError("Export parity gates changed. Re-export before rescoring.")
             if config["experiment"].get("order_seed", exp["seed"]) != exp.get(
                 "order_seed", exp["seed"]
             ) or any(config[key] != cfg[key] for key in ("dataset", "model")):
