@@ -439,6 +439,12 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(model, inplace=True)
+        # Initialize disposable observers before conversion. Strict loading below
+        # replaces every scale and zero point with the checkpoint values.
+        spatial = ((arch_config["window_length"],) if "window_length" in arch_config
+                   else (arch_config["image_size"],) * 2)
+        with torch.no_grad():
+            model(torch.zeros((1, arch_config["in_channels"], *spatial)))
         int8_model = convert(model, inplace=False)
         try:
             int8_model.load_state_dict(checkpoint["model_state_dict"], strict=True)

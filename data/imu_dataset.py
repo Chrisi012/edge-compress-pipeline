@@ -277,14 +277,14 @@ def _load_npz_imu(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             "subjects": ("subject_ids", "subject_id", "subjects", "subject"),
         }
         selected: dict[str, np.ndarray] = {}
-        for field, names in aliases.items():
+        for column, names in aliases.items():
             key = next((name for name in names if name in archive), None)
             if key is None:
                 raise ValueError(
-                    f"NumPy archive {path} must contain {field} "
+                    f"NumPy archive {path} must contain {column} "
                     f"(one of {', '.join(names)})"
                 )
-            selected[field] = archive[key]
+            selected[column] = archive[key]
     return _validate_real_imu_arrays(
         selected["features"], selected["labels"], selected["subjects"]
     )
