@@ -154,3 +154,18 @@ def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Pat
     assert loaded["validation_selection_summary"]["selection_split"] == "val"
     assert "Paired Statistical Comparisons" in md_text
     assert "Validation-Only Model Selection" in md_text
+
+    # Verify per-seed checkpoint files exist and --resume reproduces identical summary
+    assert (out_dir / "ablation_runs" / "seed_42" / "seed_result.json").is_file()
+    assert (out_dir / "ablation_runs" / "seed_123" / "seed_result.json").is_file()
+    resumed = run_ablation(
+        smoke_cfg,
+        config_path="configs/imu_esp32.yaml",
+        pruning_ratio=0.50,
+        seeds=[42, 123],
+        output_dir=out_dir,
+        include_compact_scratch=True,
+        resume=True,
+    )
+    assert resumed["summary"] == report["summary"]
+

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import importlib
 import json
 import shutil
@@ -1176,6 +1177,7 @@ def run_ablation(
     output_dir: str | Path | None = None,
     include_compact_scratch: bool | None = None,
     plot_path: str | Path | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Run controlled multi-seed compression ablation with paired stats and validation selection."""
     validate_config(cfg)
@@ -1216,23 +1218,79 @@ def run_ablation(
     resolved_out = Path(output_dir) if output_dir is not None else Path("artifacts") / exp_name
     resolved_out.mkdir(parents=True, exist_ok=True)
 
+    base_hash_cfg = copy.deepcopy(cfg)
+    base_hash_cfg["experiment"]["seed"] = 0
+    if isinstance(base_hash_cfg.get("data"), dict):
+        base_hash_cfg["data"].pop("dataset_path", None)
+        base_hash_cfg["data"].pop("geo_metadata_path", None)
+    ablation_cfg_hash = hashlib.sha256(
+        json.dumps(base_hash_cfg, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+
     per_seed_list: list[dict[str, Any]] = []
     per_seed_map: dict[str, Any] = {}
     shared_bundle: Any | None = None
+    cached_class_names: list[str] | None = None
+    cached_split_audit: dict[str, Any] | None = None
+
     for seed in effective_seeds:
-        seed_res, shared_bundle = _run_single_seed_ablation(
-            cfg=cfg,
-            pruning_ratio=effective_ratio,
-            seed=seed,
-            output_dir=resolved_out,
-            include_compact_scratch=use_compact_scratch,
-            shared_bundle=shared_bundle,
-        )
+        seed_cache_path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
+        reused = False
+        if resume and seed_cache_path.is_file():
+            try:
+                cached = json.loads(seed_cache_path.read_text(encoding="utf-8"))
+                if (
+                    cached.get("config_hash") == ablation_cfg_hash
+                    and abs(float(cached.get("pruning_ratio", -1.0)) - effective_ratio) < 1e-9
+                    and bool(cached.get("include_compact_scratch")) == use_compact_scratch
+                    and int(cached.get("seed", -1)) == seed
+                    and isinstance(cached.get("result"), dict)
+                ):
+                    seed_res = cached["result"]
+                    cached_class_names = list(cached.get("class_names", [])) or cached_class_names
+                    if isinstance(cached.get("split_audit"), dict):
+                        cached_split_audit = cached["split_audit"]
+                    reused = True
+            except (OSError, ValueError, KeyError, TypeError):
+                reused = False
+
+        if not reused:
+            seed_res, shared_bundle = _run_single_seed_ablation(
+                cfg=cfg,
+                pruning_ratio=effective_ratio,
+                seed=seed,
+                output_dir=resolved_out,
+                include_compact_scratch=use_compact_scratch,
+                shared_bundle=shared_bundle,
+            )
+            cached_class_names = list(shared_bundle.class_names)
+            cached_split_audit = getattr(shared_bundle, "split_audit", {})
+            atomic_write_json(
+                seed_cache_path,
+                {
+                    "config_hash": ablation_cfg_hash,
+                    "pruning_ratio": effective_ratio,
+                    "include_compact_scratch": use_compact_scratch,
+                    "seed": seed,
+                    "class_names": cached_class_names,
+                    "split_audit": cached_split_audit,
+                    "result": seed_res,
+                },
+            )
+
         per_seed_list.append(seed_res)
         per_seed_map[str(seed)] = seed_res
 
-    assert shared_bundle is not None
-    class_names = list(shared_bundle.class_names)
+    class_names = (
+        list(shared_bundle.class_names)
+        if shared_bundle is not None
+        else list(cached_class_names or cfg.get("dataset", {}).get("class_names", []))
+    )
+    split_audit = (
+        getattr(shared_bundle, "split_audit", {})
+        if shared_bundle is not None
+        else dict(cached_split_audit or {})
+    )
     _, non_minmax_label = _resolve_non_minmax_observer(cfg)
     summary, pooled_cms = _aggregate_ablation_rows(per_seed_list, class_names)
     paired_comps = _compute_paired_comparisons(per_seed_list, non_minmax_label)
@@ -1263,7 +1321,7 @@ def run_ablation(
         "include_compact_scratch": use_compact_scratch,
         "seeds": effective_seeds,
         "class_names": class_names,
-        "split_audit": getattr(shared_bundle, "split_audit", {}),
+        "split_audit": split_audit,
         "pruned_arch_config": per_seed_list[0]["pruned_arch_config"],
         "configurations": configurations,
         "per_seed": per_seed_map,
@@ -1328,6 +1386,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional PNG path to save a 2-panel ablation summary plot.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse validated per-seed seed_result.json checkpoints if present.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1343,6 +1406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output_dir,
         include_compact_scratch=args.include_compact_scratch,
         plot_path=args.plot_out,
+        resume=args.resume,
     )
     return 0
 
