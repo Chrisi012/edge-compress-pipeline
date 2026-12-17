@@ -359,7 +359,10 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
     cfg_resume = copy.deepcopy(cfg)
     for stage_key in cfg_resume["stages"]:
         cfg_resume["stages"][stage_key]["enabled"] = False
+    cfg_resume["target"]["arena_budget_kb"] = 2.0
     resume_summary = run_pipeline(cfg_resume, dry_run=False)
+    assert resume_summary["hardware"]["status"] == "infeasible"
+    assert resume_summary["hardware"]["checks"]["arena_bytes"]["value"] == 2112
 
     for stage_key in cfg_resume["stages"]:
         assert resume_summary["stages"][stage_key]["status"] == "skipped"
