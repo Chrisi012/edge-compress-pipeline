@@ -25,7 +25,8 @@ edge-compress-pipeline/
 │   ├── 1_prune.py             # Stage 1: physical structured channel pruning (torch-pruning DepGraph)
 │   ├── 2_retrain.py           # Stage 2: recovery fine-tuning + Knowledge Distillation from base_fp32.pth
 │   ├── 3_quantize_qat.py      # Stage 3: Conv+BN folding, MinMax/Histogram/Percentile PTQ, INT8 QAT
-│   └── 4_export_edge.py       # Stage 4: target-aware ONNX, INT8 TFLite FlatBuffer, and C byte-array export
+│   ├── 4_export_edge.py       # Stage 4: transactional orchestrator for ONNX, INT8 TFLite, and C++17 export
+│   └── export/                # Modular Stage 4 ONNX, TFLite FlatBuffer, firmware C++, and parity checks
 ├── eval/
 │   ├── benchmark.py           # Cross-stage accuracy, footprint, and PyTorch/ONNX Runtime latency report
 │   └── pareto_sweep.py        # Multi-target pruning & quantization sweep + Pareto frontier chart

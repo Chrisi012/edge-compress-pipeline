@@ -30,7 +30,8 @@ from tabulate import tabulate
 
 from data import build_dataloaders
 from models import build_model, profile_model
-from utils.artifacts import StageArtifactManager, file_sha256
+from stages.export import has_any_export_artifacts_on_disk, verify_export_artifacts
+from utils.artifacts import StageArtifactManager, atomic_write_text, file_sha256
 from utils.reproducibility import set_deterministic_seed
 from utils.training import load_model_from_checkpoint
 
@@ -505,17 +506,14 @@ def run(
     target_name = str(cfg.get("target", {}).get("name", "esp32"))
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
-    export_name = cfg["stages"]["export_edge"]["metrics_name"]
-    export = artifact_mgr.load_metrics(export_name) if artifact_mgr.metrics_exists(export_name) else {}
+    if has_any_export_artifacts_on_disk(cfg, artifact_mgr):
+        export = verify_export_artifacts(cfg, artifact_mgr, data_bundle=bundle)
+        artifact_mgr.bind_run(cfg, bundle)
+    else:
+        export = {}
 
     def verified_export(path: Path) -> bool:
-        if not path.is_file() or path.name not in export.get("artifact_sha256", {}):
-            return False
-        source = artifact_mgr.checkpoint_path(cfg["stages"]["quantize_qat"]["checkpoint_name"])
-        if (not source.is_file() or export.get("source_sha256") != file_sha256(source)
-                or export["artifact_sha256"][path.name] != file_sha256(path)):
-            raise ValueError(f"Export provenance mismatch for {path.name}. Rerun Stage 4.")
-        return True
+        return path.is_file() and path.name in export.get("artifact_sha256", {})
 
     num_classes = int(cfg["dataset"]["num_classes"])
     raw_names = tuple(
@@ -540,6 +538,7 @@ def run(
 
     records: list[dict[str, Any]] = []
     stages_cfg = cfg["stages"]
+    evaluated_ckpts: list[tuple[str, str]] = []
     last_arch_config: dict[str, Any] | None = None
     last_profile: Any | None = None
     references = None
@@ -553,6 +552,22 @@ def run(
 
         ckpt_path = artifact_mgr.checkpoint_path(ckpt_name)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
+        stage_metrics_name = str(stages_cfg[stage_key]["metrics_name"])
+        if artifact_mgr.metrics_exists(stage_metrics_name):
+            artifact_mgr.load_verified_stage_metrics(
+                stage_metrics_name,
+                stage=stage_key,
+                checkpoint_filename=ckpt_name,
+                checkpoint_payload=ckpt,
+            )
+        ckpt_parents = (ckpt.get("provenance") or {}).get("parents", {})
+        for prev_name, prev_sha in evaluated_ckpts:
+            if ckpt_parents.get(prev_name) != prev_sha:
+                raise ValueError(
+                    f"Checkpoint lineage mismatch in benchmark: '{ckpt_name}' does not descend "
+                    f"from verified upstream checkpoint '{prev_name}'."
+                )
+        evaluated_ckpts.append((ckpt_name, file_sha256(ckpt_path)))
         arch_config = ckpt.get("arch_config") or ckpt["model_config"]
 
         # Compute Params/MACs from structural FP32 model(arch_config) because
@@ -790,13 +805,13 @@ def run(
         )
     artifact_mgr.save_metrics(report_json_name, report)
 
-    md_path = artifact_mgr.experiment_dir / report_md_name
+    md_path = artifact_mgr.artifact_path(report_md_name)
     md_content = (
         f"# Compression Benchmark — `{exp_cfg['name']}` ({cfg['target']['name']})\n\n"
         f"{markdown_table}\n\n"
         f"{diagnostics_md}\n"
     )
-    md_path.write_text(md_content, encoding="utf-8")
+    atomic_write_text(md_path, md_content, encoding="utf-8")
 
     print(f"\n{markdown_table}\n")
     logger.info("[Benchmark] Saved %s and %s", report_json_name, report_md_name)

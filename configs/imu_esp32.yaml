@@ -115,6 +115,11 @@ stages:
     c_array_name: model_data
     c_header_name: model_data.h
     c_source_name: model_data.cc
+    parity:
+      onnx_qdq_max_diff_steps: 2.5
+      tflite_max_diff_steps: 20.0
+      tflite_max_mean_diff_steps: 4.0
+      eval_samples: 32
     checkpoint_name: quantized_qat.pth
     metrics_name: export_metrics.json
 

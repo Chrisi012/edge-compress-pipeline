@@ -18,7 +18,7 @@ Start a fresh run with all stages enabled. Older checkpoints lack the provenance
 
 - **ESP32.** The INT8 graph applies explicit zero padding before VALID convolutions to preserve PyTorch sample alignment. `benchmark_report.json` includes `litert_verification` with accuracy, macro-F1, paired logit errors and prediction changes when LiteRT is installed. Other hosts record why verification was skipped. The four main rows use PyTorch.
 - **Vision.** `model_int8_qdq.onnx` follows eager activation boundaries through clipping and pooling. The QDQ row in `benchmark_report.json` compares eager, the export wrapper and ONNX Runtime on the same images. With `export_tensorrt_qdq: true`, Stage 4 also checks a signed symmetric `model_int8_trt_qdq.onnx` candidate in ORT. Validate engine construction and accuracy on the intended TensorRT target before deployment.
-- **Quantization.** FBGEMM and x86 use the reduced weight range `[-64, 63]` (seven effective bits in INT8 storage) to avoid saturation in pairwise products. Other backends use `[-127, 127]`. Backend choice can change accuracy.
+- **Quantization.** FBGEMM, x86, and oneDNN use the reduced weight range `[-64, 63]` (seven effective bits in INT8 storage) to avoid saturation in pairwise products. Other backends use `[-127, 127]`. Backend choice can change accuracy.
 - **Experiments.** Both real profiles use `calibration_batches: 0` for the entire dedicated split. Inspect `calibration_coverage` in `quant_metrics.json`. Ablations keep `dataset.split_seed` fixed across seeds and replay the training order for paired variants. `experiment.order_seed` controls that order independently. The report includes per-seed KD minus CE differences.
 
 ### Host verification with seed 42
@@ -63,7 +63,8 @@ edge-compress-pipeline/
 │   ├── 1_prune.py              # Physical structured channel pruning (DepGraph)
 │   ├── 2_retrain.py            # Recovery fine-tuning + Knowledge Distillation
 │   ├── 3_quantize_qat.py       # BN folding, MinMax/Histogram/Percentile PTQ, INT8 QAT
-│   └── 4_export_edge.py        # FP32/FP16/QDQ ONNX, INT8 TFLite, and ESP32 C array export
+│   ├── 4_export_edge.py        # Transactional Stage 4 orchestrator
+│   └── export/                 # Modular ONNX, TFLite FlatBuffer, C++17 & parity modules
 ├── eval/
 │   ├── __init__.py
 │   ├── benchmark.py            # Accuracy, Macro-F1, Confusion Matrix & latency benchmark

@@ -116,6 +116,11 @@ stages:
     onnx_opset: 17
     export_tflite_int8: false
     generate_c_array: false
+    parity:
+      onnx_fp32_max_abs_diff: 0.0001
+      onnx_fp16_max_abs_diff: 0.025
+      onnx_qdq_max_diff_steps: 2.5
+      eval_samples: 32
     checkpoint_name: quantized_qat.pth
     metrics_name: export_metrics.json
 

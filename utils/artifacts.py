@@ -515,6 +515,20 @@ def _normalized_stage_cfg(stage: str, settings: dict[str, Any], cfg: dict[str, A
             base.setdefault("c_array_name", "model_data")
             base.setdefault("c_header_name", "model_data.h")
             base.setdefault("c_source_name", "model_data.cc")
+        raw_parity = dict(base.get("parity") or {})
+        base["parity"] = {
+            "onnx_fp32_max_abs_diff": float(raw_parity.get("onnx_fp32_max_abs_diff", 1e-4)),
+            "onnx_fp16_max_abs_diff": float(raw_parity.get("onnx_fp16_max_abs_diff", 2.5e-2)),
+            "onnx_qdq_max_diff_steps": float(raw_parity.get("onnx_qdq_max_diff_steps", 2.5)),
+            "tflite_max_diff_steps": float(raw_parity.get("tflite_max_diff_steps", 20.0)),
+            "tflite_max_mean_diff_steps": float(raw_parity.get("tflite_max_mean_diff_steps", 4.0)),
+            "min_top1_agreement_pct": (
+                float(raw_parity["min_top1_agreement_pct"])
+                if raw_parity.get("min_top1_agreement_pct") is not None
+                else None
+            ),
+            "eval_samples": int(raw_parity.get("eval_samples", 32)),
+        }
     return base
 
 
