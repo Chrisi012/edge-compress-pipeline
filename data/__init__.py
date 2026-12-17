@@ -15,6 +15,7 @@ from data.imu_dataset import (
     build_imu_dataloaders,
     load_imu_from_csv_or_npz,
     subject_wise_split,
+    verify_imu_split_integrity,
 )
 from data.vision_dataset import (
     DEFAULT_VISION_CLASS_NAMES,
@@ -26,7 +27,12 @@ from data.vision_dataset import (
     VisionDataBundle,
     VisionTensorDataset,
     build_vision_dataloaders,
+    compute_dhash64,
+    detect_vision_duplicates,
+    group_stratified_vision_split,
     load_vision_from_npz_or_folder,
+    load_vision_geo_groups,
+    merge_group_labels,
     stratified_vision_split,
 )
 
@@ -69,8 +75,14 @@ __all__ = [
     "build_dataloaders",
     "build_imu_dataloaders",
     "build_vision_dataloaders",
+    "compute_dhash64",
+    "detect_vision_duplicates",
+    "group_stratified_vision_split",
     "load_imu_from_csv_or_npz",
     "load_vision_from_npz_or_folder",
+    "load_vision_geo_groups",
+    "merge_group_labels",
     "stratified_vision_split",
     "subject_wise_split",
+    "verify_imu_split_integrity",
 ]

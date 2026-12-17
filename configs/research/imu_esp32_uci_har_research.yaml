@@ -1,0 +1,141 @@
+# Full 5-Seed Research Protocol: UCI-HAR 6-Axis Smartphone IMU on ESP32 (TFLM / ESP-DL)
+# Official 9-subject test holdout + subject-disjoint train/val/calibration + 5 seeds + Compact Scratch.
+# Download dataset first: python scripts/download_uci_har.py
+# Run full ablation: python -m eval.run_ablation --config configs/research/imu_esp32_uci_har_research.yaml
+
+experiment:
+  name: imu_esp32_uci_har_research_v1
+  seed: 42
+  deterministic: true
+  device: cpu
+  artifacts_dir: artifacts
+
+target:
+  name: esp32
+  runtime: tflm
+  sram_budget_kb: 256.0
+  arena_budget_kb: 64.0
+  flash_budget_kb: 256.0
+  dtype_bytes_fp32: 4
+  dtype_bytes_int8: 1
+
+data:
+  source: "file"
+  dataset_path: "data/raw/UCI HAR Dataset"
+
+dataset:
+  type: uci_har
+  split_policy: official_subject_holdout  # Locks 9 official test subjects strictly into held-out test
+  split_seed: 42
+  num_channels: 6
+  window_length: 128
+  sample_rate_hz: 50.0
+  sensor_axes: [1, 2, 3]
+  num_classes: 6
+  class_names:
+    - walking
+    - walking_upstairs
+    - walking_downstairs
+    - sitting
+    - standing
+    - laying
+  splits:
+    train: 5600              # Targets across 21 official train subjects (7,352 windows)
+    val: 1050
+    calibration: 700
+    test: 2947               # Fixed 9 official test subjects (2,947 windows)
+  normalize: true            # Fit strictly on train split only
+  dataloader:
+    batch_size: 64
+    num_workers: 0
+
+model:
+  architecture: imu_1d_cnn
+  in_channels: 6
+  num_classes: 6
+  window_length: 128
+  conv_channels: [32, 64, 96]
+  kernel_sizes: [7, 5, 3]
+  strides: [2, 2, 2]
+  dropout: 0.15
+  use_relu6: true
+
+stages:
+  train_base:
+    enabled: true
+    epochs: 30
+    lr: 0.0015
+    weight_decay: 0.0001
+    checkpoint_name: base_fp32.pth
+    metrics_name: base_metrics.json
+
+  prune:
+    enabled: true
+    method: structured_l1
+    target_ratio: 0.50
+    iterative_steps: 2
+    round_to: 4
+    min_channels: 4
+    protect_input_channels: true
+    protect_output_logits: true
+    checkpoint_name: pruned_model.pth
+    metrics_name: prune_metrics.json
+
+  retrain:
+    enabled: true
+    epochs: 20
+    lr: 0.0008
+    weight_decay: 0.0001
+    distillation:
+      enabled: true
+      alpha: 0.5
+      temperature: 4.0
+    checkpoint_name: retrained_model.pth
+    metrics_name: retrain_metrics.json
+
+  quantize_qat:
+    enabled: true
+    backend: qnnpack
+    fold_bn: true
+    ptq:
+      observer: histogram
+      calibration_batches: 0
+    qat:
+      enabled: true
+      epochs: 12
+      lr: 0.0002
+      weight_decay: 0.0001
+      freeze_bn_after_epoch: 6
+      freeze_observer_after_epoch: 8
+    checkpoint_name: quantized_qat.pth
+    metrics_name: quant_metrics.json
+
+  export_edge:
+    enabled: true
+    export_onnx: true
+    onnx_opset: 17
+    export_tflite_int8: true
+    generate_c_array: true
+    c_array_name: model_data
+    c_header_name: model_data.h
+    c_source_name: model_data.cc
+    parity:
+      onnx_qdq_max_diff_steps: 2.5
+      tflite_max_diff_steps: 20.0
+      tflite_max_mean_diff_steps: 4.0
+      eval_samples: 32
+    checkpoint_name: quantized_qat.pth
+    metrics_name: export_metrics.json
+
+benchmark:
+  enabled: true
+  warmup_runs: 20
+  timed_runs: 200
+  batch_size: 1
+  report_json: benchmark_report.json
+  report_markdown: benchmark_table.md
+
+research:
+  seeds: [42, 123, 456, 789, 999]
+  include_compact_scratch: true
+  pruning_ratio: 0.50

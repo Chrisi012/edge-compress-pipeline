@@ -1,0 +1,133 @@
+# Experimental Benchmark Protocol
+
+This document defines the standardized experimental protocol for `edge-compress-pipeline`, separating fast continuous-integration smoke checks from full 5-seed scientific benchmarks.
+
+---
+
+## 1. Configuration Tiers: CI Smoke vs. Full Research
+
+| Tier | Config File | Dataset | Seeds | Purpose | Expected CPU Wall Time |
+|---|---|---|---|---|---|
+| **CI Smoke (MCU)** | `configs/ci/imu_esp32_ci.yaml` | Synthetic 6-axis IMU (240 train / 60 test) | 1 (`42`) | Verify Stages 0–4, LiteRT INT8, C++17 export, benchmark | ~10 s |
+| **CI Smoke (GPU/SBC)** | `configs/ci/gpu_sbc_ci.yaml` | Synthetic 32x32 RGB (240 train / 60 test) | 1 (`42`) | Verify Stages 0–4, FP32/FP16/QDQ ONNX, ORT parity | ~10 s |
+| **Standard Single-Run** | `configs/imu_esp32.yaml`, `configs/gpu_sbc.yaml` | Synthetic IMU / Vision | 1 (`42`) | Local development & Pareto stress tests | ~15–25 s |
+| **Standard Real-Data** | `configs/imu_esp32_uci_har.yaml`, `configs/gpu_sbc_eurosat.yaml` | UCI-HAR / EuroSAT RGB | 1 (`42`) | Fast single-seed real-data pipeline verification | ~1–4 min |
+| **Research (UCI-HAR)** | `configs/research/imu_esp32_uci_har_research.yaml` | Real UCI-HAR (30 subjects, 10,299 windows) | **5** (`42, 123, 456, 789, 999`) | Full 8-arm ablation, paired stats, robustness | ~6–8 min |
+| **Research (EuroSAT)** | `configs/research/gpu_sbc_eurosat_research.yaml` | Real EuroSAT RGB (27,000 64x64 patches) | **5** (`42, 123, 456, 789, 999`) | Full 8-arm ablation, paired stats, robustness | ~30–40 min |
+
+---
+
+## 2. Data Splitting & Leakage-Prevention Protocol
+
+### 2.1 UCI-HAR (`imu_esp32_uci_har_research.yaml`)
+- **Dataset Source**: Official UCI Human Activity Recognition Using Smartphones dataset (6-axis body acceleration + gyroscope at 50 Hz, window length $T = 128$, 6 classes), downloaded and SHA-256 verified via `scripts/download_uci_har.py`.
+- **Split Policy**: `dataset.split_policy: official_subject_holdout`.
+  - **Held-out Test (`test`)**: Strictly locked to the 9 official UCI-HAR test subjects (`[2, 4, 9, 10, 12, 13, 18, 20, 24]`, 2,947 windows). Never used for training, early stopping, calibration, or model selection.
+  - **Train / Val / Calibration**: The 21 official training subjects (7,352 windows) are partitioned into strictly disjoint subject groups (`split_seed: 42`).
+- **Automated Runtime Integrity Gate**: `verify_imu_split_integrity()` asserts:
+  1. Zero subject ID overlap between any pair of splits.
+  2. Zero cross-split exact window SHA-256 duplicates.
+  3. All 6 activity classes represented in train/val/test.
+- **Standardization**: Per-channel mean and standard deviation are computed strictly on `train` and applied read-only to `val`, `calibration`, and `test`.
+
+### 2.2 EuroSAT RGB (`gpu_sbc_eurosat_research.yaml`)
+- **Dataset Source**: Official EuroSAT RGB Sentinel-2 64x64 dataset (27,000 patches, 10 land-use classes), downloaded and MD5/SHA-256 verified via `scripts/download_eurosat.py`.
+- **Split Policy**: `dataset.split_policy: geographic_or_deduplicated` (`deduplicate: true`, `near_duplicate_hamming: 2`, `geo_grid_deg: 0.05`, `split_seed: 42`).
+  - **Duplicate Grouping**: Exact SHA-256 hashes and 64-bit perceptual `dHash` connected components ($d_H \le 2$) are computed before splitting so exact and near-duplicate patches can never span across splits.
+  - **Geographic Metadata Rule**: When spatial metadata (`tile_id`, `geo_group`, `region_id`, `utm_zone`, or `lat`/`lon`) is present in the `.npz` or via `data.geo_metadata_path`, spatial groups are enforced across splits (`geographic_strict` fails fast if absent). Because the public Zenodo `EuroSAT_RGB.zip` JPEG archive strips GeoTIFF coordinates, the loader transparently logs `geo_metadata_available: false` and `geo_split_status: "deduplicated_stratified_fallback"` in `split_audit` rather than claiming geographic separation.
+- **Standardization**: Pixel values scaled to $[0, 1]$ and standardized channel-wise using strictly `train`-only statistics.
+
+---
+
+## 3. Controlled 8-Arm Ablation Protocol (`eval/run_ablation.py`)
+
+For each of the 5 training seeds (`[42, 123, 456, 789, 999]`), data splits remain identical while model initialization, DataLoader shuffling, and dropout RNG states vary by seed. Every seed executes 8 controlled configurations sharing the exact same Stage 0 baseline and Stage 1 pruned geometry:
+
+1. **`Baseline FP32`**: Unpruned `IMUNet` / `EdgeVisionNet` trained from scratch (Stage 0).
+2. **`+ Structured Pruning (50%)`**: Physical L1 `DepGraph` channel removal from `Baseline FP32` before recovery (Stage 1).
+3. **`Compact From Scratch (FP32)`**: Randomly initialized network matching the exact pruned `arch_config`, trained from scratch with the full Stage 0 budget.
+4. **`+ Retrain (CE only)`**: Stage 2 recovery from the Stage 1 pruned checkpoint with Cross-Entropy only (`distillation.enabled: false`).
+5. **`+ Retrain (CE + KD)`**: Stage 2 recovery from the **same** Stage 1 pruned checkpoint with Knowledge Distillation (`alpha=0.5, T=4.0`) from the seed's frozen `Baseline FP32` teacher.
+6. **`+ PTQ INT8 (MinMax)`**: Post-Training Quantization on the `+ Retrain (CE + KD)` model using `MinMaxObserver` calibrated strictly on `calibration`.
+7. **`+ PTQ INT8 (Histogram/Percentile)`**: Post-Training Quantization on the `+ Retrain (CE + KD)` model using outlier-robust `HistogramObserver` (`esp32`) or `Percentile` (`gpu_sbc`).
+8. **`+ QAT INT8`**: Full Quantization-Aware Training on `+ Retrain (CE + KD)`, followed by Stage 4 edge export and runtime parity verification (`ai-edge-litert` on `esp32`; `onnxruntime` FP32/FP16/INT8-QDQ on `gpu_sbc`).
+
+### Validation-Only Model Selection Rule
+- Within every training stage (`0`, `2`, `3`, and `Compact From Scratch`), the checkpoint saved for downstream use is selected strictly by maximum **validation accuracy** (`val_loader`).
+- Across the compressed deployment candidates (`Compact From Scratch`, `Retrain CE`, `Retrain CE+KD`, `PTQ MinMax`, `PTQ Hist/Perc`, `QAT INT8`), `select_best_candidate_on_validation()` picks the winning configuration strictly on **mean validation Macro-F1** (tie-broken by validation accuracy) and reports the independent held-out **test** metrics separately.
+
+---
+
+## 4. Statistical Reporting Rules (`eval/statistics.py`)
+
+- Report `mean ± std` ($\text{ddof}=1$) and two-sided **95% Student-$t$ confidence intervals** across all $n \ge 5$ seeds for both Accuracy (%) and Macro-F1 (%), plus pooled held-out confusion matrices and cumulative training cost (wall-clock seconds, epochs, estimated training GFLOPs).
+- Run **paired comparisons** (`paired Student-t` and `Wilcoxon signed-rank`) on 7 pre-specified methodological pairs:
+  1. `+ Retrain (CE + KD)` vs. `+ Retrain (CE only)`
+  2. `+ Retrain (CE + KD)` vs. `Compact From Scratch (FP32)`
+  3. `+ Retrain (CE only)` vs. `Compact From Scratch (FP32)`
+  4. `+ PTQ INT8 (Hist/Perc)` vs. `+ PTQ INT8 (MinMax)`
+  5. `+ QAT INT8` vs. `+ PTQ INT8 (Hist/Perc)`
+  6. `+ QAT INT8` vs. `+ Retrain (CE + KD)`
+  7. `+ QAT INT8` vs. `Baseline FP32`
+- **No Unfounded Superiority Claims**: Superiority is stated only when $n \ge 5$, the paired 95% CI excludes $0$, and two-sided $p < 0.05$. Otherwise differences are reported explicitly as statistically inconclusive.
+
+---
+
+## 5. Robustness Perturbation Schedules (`eval/robustness.py`)
+
+Perturbations are injected into raw unstandardized held-out test inputs prior to frozen train-split standardization, averaged across all 5 seeds:
+
+### IMU Sensor Perturbations (`esp32`)
+| Perturbation | Physical Mechanism | Severities |
+|---|---|---|
+| `gaussian_noise` | MEMS thermal/white noise ($\sigma \times \text{std}_c$) | `0.10`, `0.25`, `0.50` |
+| `bias_drift` | Zero-g / zero-rate offset + linear thermal ramp ($\times \text{std}_c$) | `0.15`, `0.35`, `0.60` |
+| `axis_scale` | Cross-axis sensitivity gain error ($\pm \epsilon$) | `0.10`, `0.20`, `0.35` |
+| `mounting_rotation` | SO(3) 3D mounting misalignment (degrees) | `5.0°`, `15.0°`, `30.0°` |
+| `transient_spikes` | Mechanical shock / impact impulses (spikes/window) | `1.0`, `3.0`, `6.0` |
+| `sample_dropout` | Dropped I2C/SPI telemetry packets (fraction) | `0.05`, `0.15`, `0.30` |
+
+### Vision Radiometric Perturbations (`gpu_sbc`)
+| Perturbation | Physical Mechanism | Severities |
+|---|---|---|
+| `brightness_shift` | Solar irradiance / exposure offset | `0.05`, `0.12`, `0.22` |
+| `contrast_haze` | Atmospheric scattering / haze attenuation | `0.15`, `0.35`, `0.55` |
+| `gamma_shift` | Sensor tone-curve nonlinearity ($\gamma$) | `0.70`, `1.40`, `1.90` |
+| `radiometric_noise` | Optical readout / shot Gaussian noise ($\sigma$) | `0.02`, `0.05`, `0.10` |
+| `channel_gain` | Spectral band white-balance gain mismatch ($\pm \epsilon$) | `0.08`, `0.18`, `0.30` |
+| `hot_pixels` | Defective / cosmic-ray impulse pixels (fraction) | `0.002`, `0.010`, `0.025` |
+
+---
+
+## 6. Reproducing All Research Runs
+
+```bash
+# 1. Download verified real datasets (never committed to git)
+.venv/bin/python scripts/download_uci_har.py
+.venv/bin/python scripts/download_eurosat.py
+
+# 2. UCI-HAR 5-seed ablation + robustness (resumable per-seed)
+.venv/bin/python -m eval.run_ablation \
+  --config configs/research/imu_esp32_uci_har_research.yaml \
+  --resume \
+  --plot-out docs/assets/ablation_uci_har.png
+
+.venv/bin/python -m eval.robustness \
+  --config configs/research/imu_esp32_uci_har_research.yaml \
+  --experiment-dirs artifacts/imu_esp32_uci_har_research_v1/ablation_runs/seed_{42,123,456,789,999} \
+  --output-dir artifacts/imu_esp32_uci_har_research_v1 \
+  --plot-out docs/assets/robustness_uci_har.png
+
+# 3. EuroSAT RGB 5-seed ablation + robustness (resumable per-seed; uses CUDA automatically when available)
+.venv/bin/python -m eval.run_ablation \
+  --config configs/research/gpu_sbc_eurosat_research.yaml \
+  --resume \
+  --plot-out docs/assets/ablation_eurosat.png
+
+.venv/bin/python -m eval.robustness \
+  --config configs/research/gpu_sbc_eurosat_research.yaml \
+  --experiment-dirs artifacts/gpu_sbc_eurosat_research_v1/ablation_runs/seed_{42,123,456,789,999} \
+  --output-dir artifacts/gpu_sbc_eurosat_research_v1 \
+  --max-samples 1000 \
+  --plot-out docs/assets/robustness_eurosat.png
+```

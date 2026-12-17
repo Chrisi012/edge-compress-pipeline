@@ -1,0 +1,138 @@
+# Lightweight CI Smoke Profile: 6-Axis Synthetic IMU on ESP32 (TFLM / ESP-DL)
+# Designed for rapid deterministic CI validation; NOT for research reporting.
+
+experiment:
+  name: imu_esp32_ci
+  seed: 42
+  deterministic: true
+  device: cpu
+  artifacts_dir: artifacts
+
+target:
+  name: esp32
+  runtime: tflm
+  sram_budget_kb: 256.0
+  arena_budget_kb: 64.0
+  flash_budget_kb: 256.0
+  dtype_bytes_fp32: 4
+  dtype_bytes_int8: 1
+
+dataset:
+  type: synthetic_imu
+  num_channels: 6
+  window_length: 128
+  sample_rate_hz: 100.0
+  num_classes: 5
+  class_names:
+    - idle
+    - walk
+    - run
+    - tap_shake
+    - circular_gesture
+  splits:
+    train: 160
+    val: 40
+    calibration: 32
+    test: 60
+  noise:
+    accel_noise_std: 0.08
+    gyro_noise_std: 4.0
+    bias_drift_std: 0.05
+    spike_prob: 0.15
+    spike_amplitude_accel: 6.5
+    spike_amplitude_gyro: 220.0
+    max_spikes_per_window: 3
+  normalize: true
+  dataloader:
+    batch_size: 32
+    num_workers: 0
+
+model:
+  architecture: imu_1d_cnn
+  in_channels: 6
+  num_classes: 5
+  window_length: 128
+  conv_channels: [16, 32, 48]
+  kernel_sizes: [7, 5, 3]
+  strides: [2, 2, 2]
+  dropout: 0.10
+  use_relu6: true
+
+stages:
+  train_base:
+    enabled: true
+    epochs: 2
+    lr: 0.002
+    weight_decay: 0.0001
+    checkpoint_name: base_fp32.pth
+    metrics_name: base_metrics.json
+
+  prune:
+    enabled: true
+    method: structured_l1
+    target_ratio: 0.50
+    iterative_steps: 1
+    round_to: 4
+    min_channels: 4
+    protect_input_channels: true
+    protect_output_logits: true
+    checkpoint_name: pruned_model.pth
+    metrics_name: prune_metrics.json
+
+  retrain:
+    enabled: true
+    epochs: 2
+    lr: 0.001
+    weight_decay: 0.0001
+    distillation:
+      enabled: true
+      alpha: 0.5
+      temperature: 4.0
+    checkpoint_name: retrained_model.pth
+    metrics_name: retrain_metrics.json
+
+  quantize_qat:
+    enabled: true
+    backend: qnnpack
+    fold_bn: true
+    ptq:
+      observer: histogram
+      calibration_batches: 0
+    qat:
+      enabled: true
+      epochs: 2
+      lr: 0.0002
+      freeze_bn_after_epoch: 1
+      freeze_observer_after_epoch: 2
+    checkpoint_name: quantized_qat.pth
+    metrics_name: quant_metrics.json
+
+  export_edge:
+    enabled: true
+    export_onnx: true
+    onnx_opset: 17
+    export_tflite_int8: true
+    generate_c_array: true
+    c_array_name: model_data
+    c_header_name: model_data.h
+    c_source_name: model_data.cc
+    parity:
+      onnx_qdq_max_diff_steps: 2.5
+      tflite_max_diff_steps: 20.0
+      tflite_max_mean_diff_steps: 4.0
+      eval_samples: 16
+    checkpoint_name: quantized_qat.pth
+    metrics_name: export_metrics.json
+
+benchmark:
+  enabled: true
+  warmup_runs: 2
+  timed_runs: 10
+  batch_size: 1
+  report_json: benchmark_report.json
+  report_markdown: benchmark_table.md
+
+research:
+  seeds: [42]
+  include_compact_scratch: true
+  pruning_ratio: 0.50

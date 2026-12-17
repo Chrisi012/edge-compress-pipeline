@@ -1,0 +1,186 @@
+"""Unit tests for UCI-HAR subject-wise holdout and EuroSAT duplicate/geographic splitting."""
+
+from __future__ import annotations
+
+import copy
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from data import (
+    EUROSAT_CLASS_NAMES,
+    build_dataloaders,
+    detect_vision_duplicates,
+    group_stratified_vision_split,
+    load_vision_geo_groups,
+    merge_group_labels,
+    verify_imu_split_integrity,
+)
+from tests.test_ablation import _write_mock_uci_har_tree
+from utils import load_config, validate_config
+
+
+def test_uci_har_official_subject_holdout_and_leakage_guards(tmp_path: Path) -> None:
+    """Official holdout locks official test subjects into test and catches any leakage."""
+    dataset_dir = _write_mock_uci_har_tree(tmp_path, window_length=128)
+    cfg = load_config("configs/imu_esp32_uci_har.yaml")
+    cfg["data"]["dataset_path"] = str(dataset_dir)
+    cfg["dataset"]["split_policy"] = "official_subject_holdout"
+    cfg["dataset"]["splits"] = {"train": 18, "val": 6, "calibration": 6, "test": 18}
+    validate_config(cfg)
+
+    bundle = build_dataloaders(cfg)
+    audit = bundle.split_audit
+    assert audit["split_policy"] == "official_subject_holdout"
+    assert audit["subject_overlap_count"] == 0
+    assert audit["cross_split_exact_duplicates"] == 0
+    assert audit["standardizer_fit_split"] == "train"
+    # Official mock test subjects are [2, 4, 24]; train subjects are [1, 3, 5, 7, 8].
+    assert sorted(audit["subjects_per_split"]["test"]) == [2, 4, 24]
+    non_test_subjects = (
+        set(audit["subjects_per_split"]["train"])
+        | set(audit["subjects_per_split"]["val"])
+        | set(audit["subjects_per_split"]["calibration"])
+    )
+    assert non_test_subjects == {1, 3, 5, 7, 8}
+    assert non_test_subjects.isdisjoint({2, 4, 24})
+
+    # Direct leakage detector must fail loudly if a subject appears in two splits.
+    rng = np.random.default_rng(1)
+    bad_subj_splits = {
+        "train": (rng.normal(size=(6, 6, 16)).astype(np.float32), np.arange(6), np.array([1, 1, 2, 2, 3, 3])),
+        "val": (rng.normal(size=(6, 6, 16)).astype(np.float32), np.arange(6), np.array([4, 4, 4, 4, 4, 4])),
+        "calibration": (rng.normal(size=(6, 6, 16)).astype(np.float32), np.arange(6), np.array([5, 5, 5, 5, 5, 5])),
+        "test": (rng.normal(size=(6, 6, 16)).astype(np.float32), np.arange(6), np.array([3, 6, 6, 6, 6, 6])),
+    }
+    with pytest.raises(ValueError, match="Subject-wise data leakage detected"):
+        verify_imu_split_integrity(bad_subj_splits, num_classes=6, split_policy="subject_wise")
+
+    # Direct leakage detector must also reject an exact window copied across disjoint subjects.
+    shared_win = rng.normal(size=(6, 16)).astype(np.float32)
+    dup_splits = copy.deepcopy(bad_subj_splits)
+    dup_splits["test"][2][0] = 6  # fix subject overlap
+    dup_splits["train"][0][0] = shared_win
+    dup_splits["test"][0][0] = shared_win.copy()
+    with pytest.raises(ValueError, match="Cross-split exact IMU window leakage"):
+        verify_imu_split_integrity(dup_splits, num_classes=6, split_policy="subject_wise")
+
+
+def test_vision_exact_and_near_duplicate_detection_and_isolation() -> None:
+    """Exact and 1-bit dHash near-duplicates must be grouped and never cross split boundaries."""
+    rng = np.random.default_rng(123)
+    base_imgs = rng.integers(0, 256, size=(40, 3, 32, 32), dtype=np.uint8)
+    # Create an exact duplicate of index 0 and a slight radiometric perturbation of index 1.
+    exact_dup = base_imgs[0:1].copy()
+    near_dup = np.clip(base_imgs[1:2].astype(np.int16) + 1, 0, 255).astype(np.uint8)
+    x = np.concatenate([base_imgs, exact_dup, near_dup], axis=0).astype(np.float32) / 255.0
+    y = np.arange(len(x), dtype=np.int64) % 5
+
+    dup_report = detect_vision_duplicates(x, max_hamming=2)
+    groups = dup_report["group_ids"]
+    assert dup_report["exact_duplicate_samples"] >= 1
+    assert groups[0] == groups[40]
+    assert groups[1] == groups[41]
+
+    splits, group_splits = group_stratified_vision_split(
+        x,
+        y,
+        groups=groups,
+        split_counts={"train": 24, "val": 6, "calibration": 4, "test": 8},
+        seed=42,
+    )
+    # Exact and near-duplicate groups must appear in strictly one split.
+    for g_id in (int(groups[0]), int(groups[1])):
+        containing = [name for name, g_arr in group_splits.items() if g_id in set(g_arr.tolist())]
+        assert len(containing) == 1
+    assert sum(len(v[1]) for v in splits.values()) == len(x)
+
+
+def test_eurosat_geographic_group_split_and_honest_fallback(tmp_path: Path) -> None:
+    """Verify NPZ tile_ids, CSV lat/lon geographic splitting, fallback, and strict failure."""
+    rng = np.random.default_rng(99)
+    n = 80
+    x = rng.integers(0, 256, size=(n, 3, 64, 64), dtype=np.uint8)
+    y = np.arange(n, dtype=np.int64) % 10
+    # 16 geographic tiles (5 samples per tile)
+    tile_ids = np.asarray([f"T32TQM_{i // 5:02d}" for i in range(n)])
+
+    # 1. NPZ with embedded tile_ids
+    npz_geo = tmp_path / "eurosat_geo.npz"
+    np.savez(npz_geo, X=x, y=y, class_names=np.asarray(EUROSAT_CLASS_NAMES), tile_ids=tile_ids)
+
+    cfg = load_config("configs/gpu_sbc_eurosat.yaml")
+    cfg["data"]["dataset_path"] = str(npz_geo)
+    cfg["dataset"]["split_policy"] = "geographic_strict"
+    cfg["dataset"]["splits"] = {"train": 50, "val": 10, "calibration": 8, "test": 12}
+    validate_config(cfg)
+
+    bundle_geo = build_dataloaders(cfg)
+    assert bundle_geo.split_audit["geo_metadata_available"] is True
+    assert bundle_geo.split_audit["geo_split_status"] == "geographic_group"
+    assert bundle_geo.split_audit["cross_split_group_overlaps"] == 0
+    assert sum(bundle_geo.split_audit["unique_groups_per_split"].values()) == 16
+
+    # 2. Sidecar CSV lat/lon metadata with NPZ lacking geo arrays
+    npz_plain = tmp_path / "eurosat_plain.npz"
+    np.savez(npz_plain, X=x, y=y, class_names=np.asarray(EUROSAT_CLASS_NAMES))
+    meta_csv = tmp_path / "geo.csv"
+    with meta_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["index", "lat", "lon"])
+        writer.writeheader()
+        for i in range(n):
+            cell = i // 5
+            writer.writerow({"index": i, "lat": 45.0 + 0.1 * cell, "lon": 9.0 + 0.1 * (cell % 4)})
+
+    groups_csv, info_csv = load_vision_geo_groups(
+        npz_plain, num_samples=n, geo_metadata_path=meta_csv, geo_grid_deg=0.05
+    )
+    assert groups_csv is not None and info_csv["geo_metadata_available"] is True
+    assert info_csv["unique_geo_groups"] == 16
+
+    # Sidecar JSON also supported
+    meta_json = tmp_path / "geo.json"
+    meta_json.write_text(json.dumps({"region_ids": tile_ids.tolist()}), encoding="utf-8")
+    groups_json, info_json = load_vision_geo_groups(
+        npz_plain, num_samples=n, geo_metadata_path=meta_json
+    )
+    assert groups_json is not None and info_json["unique_geo_groups"] == 16
+
+    # Union-Find merge keeps cross-linked duplicate + geographic groups unified
+    merged = merge_group_labels(np.array([0, 1, 2, 0]), np.array([10, 10, 11, 12]))
+    assert merged[0] == merged[1] == merged[3]
+    assert merged[2] != merged[0]
+
+    # 3. Missing geo metadata: geographic_strict must fail, geographic_or_deduplicated falls back
+    cfg_plain_strict = copy.deepcopy(cfg)
+    cfg_plain_strict["data"]["dataset_path"] = str(npz_plain)
+    with pytest.raises(ValueError, match="geographic_strict"):
+        build_dataloaders(cfg_plain_strict)
+
+    cfg_plain_fallback = copy.deepcopy(cfg_plain_strict)
+    cfg_plain_fallback["dataset"]["split_policy"] = "geographic_or_deduplicated"
+    bundle_fb = build_dataloaders(cfg_plain_fallback)
+    assert bundle_fb.split_audit["geo_metadata_available"] is False
+    assert bundle_fb.split_audit["geo_split_status"] == "deduplicated_stratified_fallback"
+    assert bundle_fb.split_audit["cross_split_group_overlaps"] == 0
+
+
+def test_validate_config_split_policy_and_research_validation() -> None:
+    """Validate new split_policy, near_duplicate_hamming, and research config rules."""
+    cfg_imu = load_config("configs/imu_esp32_uci_har.yaml")
+    cfg_imu["dataset"]["split_policy"] = "geographic_strict"
+    with pytest.raises(ValueError, match="dataset.split_policy"):
+        validate_config(cfg_imu)
+
+    cfg_vis = load_config("configs/gpu_sbc_eurosat.yaml")
+    cfg_vis["dataset"]["near_duplicate_hamming"] = 99
+    with pytest.raises(ValueError, match="near_duplicate_hamming"):
+        validate_config(cfg_vis)
+
+    cfg_vis_ok = load_config("configs/gpu_sbc_eurosat.yaml")
+    cfg_vis_ok["research"] = {"seeds": [42, 42]}
+    with pytest.raises(ValueError, match="research.seeds"):
+        validate_config(cfg_vis_ok)
