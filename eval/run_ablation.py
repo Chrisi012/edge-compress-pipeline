@@ -1035,6 +1035,14 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
     return output_path
 
 
+def _mean_sd(mean, sd):
+    return f"{mean:.2f} ± {sd:.2f}" if sd is not None else f"{mean:.2f}"
+
+
+def _interval(low, high):
+    return f"[{low:+.3g}, {high:+.3g}]" if low is not None else "n/a"
+
+
 def format_ablation_markdown(report: dict[str, Any]) -> str:
     """Format an ablation report dictionary into a publication-ready Markdown report."""
     seeds = report["seeds"]
@@ -1119,12 +1127,8 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
         ]
     )
     for row in report["summary"]:
-        if multi_seed and row.get("accuracy_pct_ci95_low") is not None:
-            acc_ci = f"[{row['accuracy_pct_ci95_low']:.2f}, {row['accuracy_pct_ci95_high']:.2f}]"
-            f1_ci = f"[{row['macro_f1_pct_ci95_low']:.2f}, {row['macro_f1_pct_ci95_high']:.2f}]"
-        else:
-            acc_ci = "n/a (n=1)"
-            f1_ci = "n/a (n=1)"
+        acc_ci = _interval(row["accuracy_pct_ci95_low"], row["accuracy_pct_ci95_high"])
+        f1_ci = _interval(row["macro_f1_pct_ci95_low"], row["macro_f1_pct_ci95_high"])
         lines.append(
             f"| {row['configuration']} | {row['val_macro_f1_pct_mean']:.2f} | {acc_ci} | {f1_ci} | "
             f"{int(round(row['cumulative_train_epochs_mean']))} | "
@@ -1153,7 +1157,7 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
             )
             pval_txt = f"{acc_p['t_pvalue']:.4f}" if acc_p["t_pvalue"] is not None else "n/a"
             lines.append(
-                f"| {label} | {acc_p['mean_delta']:+.2f} ± {acc_p['std_delta']:.2f} | "
+                f"| {label} | {_mean_sd(acc_p['mean_delta'], acc_p['std_delta'])} | "
                 f"{ci_txt} | {pval_txt} | {f1_p['mean_delta']:+.2f} | `{acc_p['evidence']}` |"
             )
 
@@ -1168,9 +1172,9 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 f"- **Provisional host selection**: {val_sel['provisional']}",
                 f"- **Selected per seed**: `{val_sel['selected_counts']}`",
                 f"- **Held-out Test Accuracy of validation-selected winners**: "
-                f"`{val_sel['held_out_test_accuracy_pct']['mean']:.2f} ± {val_sel['held_out_test_accuracy_pct']['std']:.2f}%`",
+                f"`{_mean_sd(val_sel['held_out_test_accuracy_pct']['mean'], val_sel['held_out_test_accuracy_pct']['std'])}%`",
                 f"- **Held-out Test Macro-F1 of validation-selected winners**: "
-                f"`{val_sel['held_out_test_macro_f1_pct']['mean']:.2f} ± {val_sel['held_out_test_macro_f1_pct']['std']:.2f}%`",
+                f"`{_mean_sd(val_sel['held_out_test_macro_f1_pct']['mean'], val_sel['held_out_test_macro_f1_pct']['std'])}%`",
             ]
         )
 

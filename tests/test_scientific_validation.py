@@ -38,7 +38,7 @@ def test_statistics_student_t_ci_paired_tests_and_confusion_pooling() -> None:
 
     # Single seed must not fabricate confidence intervals.
     s1 = summarize_metric([91.2])
-    assert s1["ci_low"] is None and s1["ci_high"] is None and s1["std"] == 0.0
+    assert s1["ci_low"] is None and s1["ci_high"] is None and s1["std"] is None
 
     # Clear 5-seed paired gain should detect difference; inconclusive pair must not claim superiority.
     clear = paired_comparison([92.0, 91.5, 92.5, 91.8, 92.2], [89.0, 88.7, 89.3, 88.9, 89.1])
