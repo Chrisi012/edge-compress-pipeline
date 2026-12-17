@@ -86,14 +86,10 @@ def test_vision_radiometric_perturbations_bounds_and_determinism() -> None:
 def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
     """Smoke test full robustness suite JSON, Markdown, and plot generation for both targets."""
     # 1. ESP32 target
-    cfg_esp = load_config("configs/imu_esp32.yaml")
+    # Exercise robustness on the same gated model as the CI deployment.
+    # A one-batch fit with only ten calibration windows can fail ONNX parity.
+    cfg_esp = load_config("configs/ci/imu_esp32_ci.yaml")
     cfg_esp["experiment"].update(name="rob_esp", artifacts_dir=str(tmp_path))
-    cfg_esp["dataset"]["splits"] = {"train": 32, "val": 10, "calibration": 10, "test": 16}
-    cfg_esp["stages"]["train_base"]["epochs"] = 1
-    cfg_esp["stages"]["retrain"]["epochs"] = 1
-    cfg_esp["stages"]["quantize_qat"]["qat"]["epochs"] = 1
-    cfg_esp["stages"]["quantize_qat"]["qat"]["freeze_bn_after_epoch"] = 0
-    cfg_esp["stages"]["quantize_qat"]["qat"]["freeze_observer_after_epoch"] = 1
     cfg_esp["benchmark"]["enabled"] = False
     run_pipeline(cfg_esp)
 
