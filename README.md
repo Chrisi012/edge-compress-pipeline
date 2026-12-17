@@ -10,6 +10,12 @@ A modular, reproducible PyTorch repository implementing an end-to-end Edge AI mo
 
 Set `enabled: false` to reuse a stage checkpoint. Keep the original data available for resume, export and evaluation. Use `--dry-run` to inspect the plan without loading data.
 
+## Statistical reporting for new studies
+
+The [prospective protocol](docs/BENCHMARK_PROTOCOL.md#prospective-analysis-and-evidence) defines two primary accuracy comparisons before evaluation. The report separates these from exploratory endpoints, reports raw and Holm-adjusted probabilities, and gives paired effects with confidence intervals. UCI-HAR also reports uncertainty across held-out subjects separately from training-seed variability. Equivalence and non-inferiority require prespecified margins.
+
+Use a new output directory. Review `analysis_plan.json` and `research_summary.json` alongside the full ablation report. **Corrected five-seed results and historical subject intervals are pending.** Existing tables use the original unadjusted protocol.
+
 ## v1.0.0-rc1 Scientific Validation & Release Candidate
 
 > **Historical evidence.** The tables and plots below retain the original protocol. Export checks used held-out probes and the former selector mixed checkpoint and deployable file sizes. The five-seed selections and deployment claims are pending revalidation. See [current gates and the EuroSAT validation replay](docs/INTEGRITY_GATES.md). Historical Flash columns describe file sizes and peak SRAM columns are analytical estimates.
@@ -35,7 +41,7 @@ Executed with `configs/research/imu_esp32_uci_har_research.yaml` across 5 traini
 | + PTQ INT8 (Histogram) | 8,326 | 198,944 | 13.85 | 2.00 | 88.58 ± 2.05 | 88.84 ± 1.98 | [86.03, 91.12] | 45.2 | 993.73 |
 | + QAT INT8 | 8,326 | 198,944 | 13.85 | 2.00 | 88.25 ± 1.08 | 88.52 ± 1.02 | [86.90, 89.59] | 120.9 | 1072.86 |
 
-#### Paired Statistical Comparisons (UCI-HAR, $n = 5$ Seeds)
+#### Historical paired comparisons (UCI-HAR, $n = 5$ seeds, unadjusted)
 
 | Comparison (Candidate − Reference) | Δ Acc Mean ± SD (pp) | Δ Acc 95% CI (pp) | Paired $t$ $p$ | Wilcoxon $p$ | Evidence ($\alpha = 0.05$) |
 |---|---:|---:|---:|---:|---|
@@ -49,7 +55,7 @@ Executed with `configs/research/imu_esp32_uci_har_research.yaml` across 5 traini
 
 - **Validation-Only Selection**: Selecting strictly on `val` Macro-F1 (within Flash/arena budgets) picked `+ Retrain (CE + KD)` on 4/5 seeds and `+ Retrain (CE only)` on 1/5 seeds, achieving **90.67 ± 1.28% Test Accuracy** (**90.84 ± 1.22% Macro-F1**) on the independent 9-subject test set.
 - **5-Seed LiteRT (`.tflite` INT8) Host Parity**: Across all 5 seeds (`2,947` held-out windows each, `14,184` bytes FlatBuffer), LiteRT INT8 achieved **99.49%–99.73%** Top-1 prediction agreement with PyTorch eager INT8 (`86.90%–89.62%` accuracy, `87.27%–89.84%` Macro-F1).
-- **Honest Statistical Takeaways**: 50% physical pruning + INT8 quantization cuts parameters by **73.1%**, MACs by **71.9%**, Flash by **89.6%** (`133.80 -> 13.85 KB`), and analytical peak SRAM by **87.5%** (`16.00 -> 2.00 KB`) at a statistically verified `-2.29 ± 0.38 pp` accuracy trade-off ($p = 0.0002$). On this task/budget, neither KD over CE-only retraining ($p = 0.5821$) nor QAT over Histogram PTQ ($p = 0.6045$, though QAT halves cross-seed SD from `2.05%` to `1.08%`) shows statistically significant mean accuracy superiority at $n = 5$.
+- The historical UCI-HAR paired accuracy change from baseline to QAT INT8 was `−2.29 ± 0.38 pp` (raw *p* = 0.0002). KD versus CE-only recovery (raw *p* = 0.5821) and QAT versus Histogram PTQ (raw *p* = 0.6045) were inconclusive. Neither comparison establishes equivalence.
 
 ### Verified 5-Seed UCI-HAR Physical Perturbation Robustness
 
@@ -89,7 +95,7 @@ The baseline has 391,466 parameters and 15,043,072 MACs. Every compact arm uses 
 
 ![EuroSAT test accuracy and Macro-F1 with confidence intervals, footprint and training time](docs/assets/ablation_eurosat.png)
 
-**Distillation reduced accuracy on all five seeds.** With `alpha=0.5`, `T=4.0` and eight recovery epochs, the paired accuracy difference (CE + KD minus CE only) was **−0.54 ± 0.25 pp** (*p* = 0.0080). Relative to Compact From Scratch, pruning with CE-only retraining gained **+1.96 pp** (*p* = 0.0089) and QAT INT8 gained **+1.74 pp** (*p* = 0.0192). Both gains were significant under the paired *t* rule. Training budgets differed across those arms. The QAT–baseline comparison was inconclusive.
+**Distillation reduced accuracy on all five seeds.** With `alpha=0.5`, `T=4.0` and eight recovery epochs, the paired accuracy difference (CE + KD minus CE only) was **−0.54 ± 0.25 pp** (*p* = 0.0080). Relative to Compact From Scratch, pruning with CE-only retraining gained **+1.96 pp** (*p* = 0.0089) and QAT INT8 gained **+1.74 pp** (*p* = 0.0192). These historical probabilities are unadjusted. Training budgets differed across those arms. The QAT–baseline comparison was inconclusive.
 
 <details>
 <summary>All seven paired accuracy comparisons</summary>
@@ -192,7 +198,7 @@ edge-compress-pipeline/
 │   ├── pareto_sweep.py                 # Automated pruning & quantization Pareto stress-test
 │   ├── robustness.py                   # Physical IMU sensor-noise & vision radiometric robustness
 │   ├── run_ablation.py                 # Resumable 5-seed controlled ablation + paired stats + plots
-│   └── statistics.py                   # Student-t CIs, paired t-test, Wilcoxon & pooled CMs
+│   └── statistics.py                   # Paired effects, Holm adjustment and practical margins
 ├── examples/
 │   └── esp32_imu/                      # Standalone ESP-IDF TFLM firmware for ESP32 / ESP32-C3
 ├── utils/

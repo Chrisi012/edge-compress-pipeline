@@ -8,6 +8,17 @@ The [integration addendum](RC1_INTEGRATION.md) tracks work after the audited rel
 
 ---
 
+## Statistical reporting addendum
+
+The [new protocol](BENCHMARK_PROTOCOL.md#prospective-analysis-and-evidence) applies to future evaluations. R2 below records historical completion under the original unadjusted rule. The new primary family was chosen after those results were known. No five-seed study was repeated. Corrected numerical results and subject-clustered intervals are pending. The historical reports lack the per-subject prediction counts needed to reproduce those intervals.
+
+| Requirement | Implementation | Regression evidence |
+| --- | --- | --- |
+| Planned families and multiplicity | `eval/research.py` and `analysis_plan.json` bind the seed panel and endpoint lists before evaluation | `test_scientific_validation.py` checks family sizes and rejects changed margins on resume |
+| Paired effect sizes, bounds and practical tests | `eval/statistics.py` reports raw and adjusted probabilities, paired differences, Cohen's dz and predefined margin tests | `test_research_statistics.py` checks ties, nulls, directional bounds and Holm decisions |
+| UCI-HAR subject uncertainty | `eval/subject_bootstrap.py` resamples whole subjects across arms and seeds | `test_subject_bootstrap.py` and `test_ablation.py` check paired draws and recomputed scores on mock data |
+| Portable research evidence | `research_summary.json` reuses verified per-seed SHA-256 inventories | `test_selection_integrity.py` checks relocation, class counts, artifacts and blocked selection |
+
 ## 1. Repository-Wide Correctness, Maintainability & Reproducibility Audit
 
 ### 1.1 Correctness & Leakage Controls

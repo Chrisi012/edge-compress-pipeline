@@ -10,54 +10,76 @@ import numpy as np
 from scipy import stats
 
 
-def summarize_metric(
-    values: Sequence[float],
-    *,
-    confidence: float = 0.95,
-) -> dict[str, Any]:
-    """Compute sample mean, sample std (``ddof=1``), and Student-t confidence interval.
+def summarize_metric(values: Sequence[float], *, confidence: float = 0.95) -> dict[str, Any]:
+    """Describe seed variability, without inventing precision for a singleton."""
+    arr = np.asarray(values, dtype=float)
+    if not 0 < confidence < 1:
+        raise ValueError("confidence must lie in (0, 1)")
+    if arr.ndim != 1 or not arr.size or not np.isfinite(arr).all():
+        raise ValueError("Expected a non-empty vector of finite metrics")
+    n = len(arr)
+    mean = float(arr.mean())
+    sd = float(arr.std(ddof=1)) if n > 1 else None
+    half = None
+    if sd and np.ptp(arr) > 0:
+        half = float(stats.t.ppf((1 + confidence) / 2, n - 1) * sd / math.sqrt(n))
+    return dict(
+        n=n,
+        mean=mean,
+        std=sd,
+        ci_level=confidence,
+        ci_low=mean - half if half is not None else None,
+        ci_high=mean + half if half is not None else None,
+        ci_half_width=half,
+        min=float(arr.min()),
+        max=float(arr.max()),
+    )
 
-    For ``n == 1``, ``std`` is ``0.0`` and CI bounds are ``None`` (insufficient degrees
-    of freedom for interval estimation).
-    """
-    if not (0.0 < confidence < 1.0):
-        raise ValueError(f"confidence must lie in (0, 1), got {confidence}")
-    arr = np.asarray([float(v) for v in values], dtype=np.float64)
-    if arr.size == 0:
-        raise ValueError("Cannot summarize an empty sequence of metric values.")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError("Metric values must be finite.")
 
-    n = int(arr.size)
-    mean = float(np.mean(arr))
-    if n == 1:
-        return {
-            "n": 1,
-            "mean": round(mean, 4),
-            "std": 0.0,
-            "ci_level": confidence,
-            "ci_low": None,
-            "ci_high": None,
-            "ci_half_width": None,
-            "min": round(mean, 4),
-            "max": round(mean, 4),
-        }
+def holm_adjust(pvalues: Sequence[float | None]) -> list[float | None]:
+    """Step down over the full planned family, retaining undefined slots."""
+    adjusted = [None] * len(pvalues)
+    ordered = []
+    for i, p in enumerate(pvalues):
+        if p is not None:
+            if not 0 <= p <= 1:
+                raise ValueError("Invalid p-value")
+            ordered.append((p, i))
+    previous = 0.0
+    for rank, (p, i) in enumerate(sorted(ordered)):
+        previous = max(previous, min(1.0, float(p) * (len(pvalues) - rank)))
+        adjusted[i] = previous
+    return adjusted
 
-    std = float(np.std(arr, ddof=1))
-    sem = std / math.sqrt(n)
-    t_crit = float(stats.t.ppf(0.5 + confidence / 2.0, df=n - 1))
-    half_width = t_crit * sem
-    return {
-        "n": n,
-        "mean": round(mean, 4),
-        "std": round(std, 4),
-        "ci_level": confidence,
-        "ci_low": round(mean - half_width, 4),
-        "ci_high": round(mean + half_width, 4),
-        "ci_half_width": round(half_width, 4),
-        "min": round(float(np.min(arr)), 4),
-        "max": round(float(np.max(arr)), 4),
-    }
+
+def _dz_interval(t, n, confidence):
+    """Invert the noncentral t CDF for the paired standardized mean."""
+    from scipy.optimize import brentq
+
+    # Reflect negative statistics to avoid cancellation in the lower tail.
+    if t < 0:
+        low, high = _dz_interval(-t, n, confidence)
+        return (-high, -low) if low is not None else (None, None)
+    tail = (1 - confidence) / 2
+    limit = 10 * (1 + abs(t))
+    bounds = []
+    for q in (1 - tail, tail):
+        try:
+            nc = brentq(lambda x, q=q: stats.nct.cdf(t, n - 1, x) - q, -limit, limit)
+        except (ValueError, RuntimeError):
+            return None, None
+        bounds.append(nc / math.sqrt(n))
+    return tuple(bounds)
+
+
+def _decision(result, alpha):
+    if result["n"] < 5:
+        return "insufficient_seeds_for_inference"
+    if result["t_pvalue_adjusted"] is None:
+        return "inconclusive_undefined_paired_t"
+    if result["ci_excludes_zero"] and result["t_pvalue_adjusted"] < alpha:
+        return "paired_difference_detected"
+    return "inconclusive_ci_crosses_zero_or_p_ge_alpha"
 
 
 def paired_comparison(
@@ -67,75 +89,114 @@ def paired_comparison(
     confidence: float = 0.95,
     alpha: float = 0.05,
 ) -> dict[str, Any]:
-    """Compute paired differences (``candidate - reference``), 95% Student-t CI, and p-values.
-
-    Follows conservative reporting discipline: never claims statistical superiority
-    when ``n < 5``, when the confidence interval includes zero, or when ``p >= alpha``.
-    """
-    cand = np.asarray([float(v) for v in candidate], dtype=np.float64)
-    ref = np.asarray([float(v) for v in reference], dtype=np.float64)
-    if cand.ndim != 1 or ref.ndim != 1 or cand.shape != ref.shape or cand.size == 0:
-        raise ValueError(
-            f"Paired comparison requires non-empty 1D arrays of equal length; "
-            f"got {cand.shape} and {ref.shape}"
-        )
-    if not (np.all(np.isfinite(cand)) and np.all(np.isfinite(ref))):
-        raise ValueError("Paired comparison inputs must contain finite values.")
-
+    """One prespecified comparison. Apply family corrections before reporting a study."""
+    cand, ref = (np.asarray(x, dtype=float) for x in (candidate, reference))
+    if cand.ndim != 1 or cand.shape != ref.shape or not cand.size:
+        raise ValueError("Expected aligned, non-empty paired observations")
+    if not 0 < alpha <= 0.05 or not 0.95 <= confidence < 1:
+        raise ValueError("Require alpha <= 0.05 and confidence >= 0.95")
     deltas = cand - ref
-    n = int(deltas.size)
-    summary = summarize_metric(deltas.tolist(), confidence=confidence)
-
-    t_stat: float | None = None
-    t_pvalue: float | None = None
-    wilcoxon_pvalue: float | None = None
-    ci_excludes_zero: bool | None = None
-
-    if n >= 2:
-        ci_low = float(summary["ci_low"])
-        ci_high = float(summary["ci_high"])
-        ci_excludes_zero = (ci_low > 0.0) or (ci_high < 0.0)
-        # Constant differences have no estimable standard error. Allow only
-        # subtraction roundoff so small, real between-seed variation survives.
-        scale = max(float(np.max(np.abs(cand))), float(np.max(np.abs(ref))))
-        if np.ptp(deltas) > 4 * np.finfo(float).eps * scale:
-            res = stats.ttest_rel(cand, ref, alternative="two-sided")
-            t_stat = round(float(res.statistic), 6) if math.isfinite(float(res.statistic)) else None
-            t_pvalue = round(float(res.pvalue), 6) if math.isfinite(float(res.pvalue)) else None
-
-        non_zero = deltas[np.abs(deltas) > 1e-12]
-        if n >= 5 and non_zero.size > 0:
-            try:
-                w_res = stats.wilcoxon(deltas, zero_method="wilcox", alternative="two-sided")
-                if math.isfinite(float(w_res.pvalue)):
-                    wilcoxon_pvalue = round(float(w_res.pvalue), 6)
-            except ValueError:
-                wilcoxon_pvalue = None
-
-    if n < 5:
-        evidence = "insufficient_seeds_for_inference"
-    elif t_pvalue is None:
-        evidence = "inconclusive_undefined_paired_t"
-    elif ci_excludes_zero and t_pvalue < alpha:
-        evidence = "paired_difference_detected"
+    summary = summarize_metric(deltas, confidence=confidence)
+    n = len(deltas)
+    # Differences between two large scores can contain subtraction roundoff.
+    scale = max(np.abs(cand).max(), np.abs(ref).max())
+    varied = np.ptp(deltas) > 4 * np.finfo(float).eps * scale
+    t = p = dz = dz_lo = dz_hi = excludes = wilcoxon = None
+    if varied and summary["std"]:
+        dz = summary["mean"] / summary["std"]
+        t = dz * math.sqrt(n)
+        p = float(2 * stats.t.sf(abs(t), n - 1))
+        dz_lo, dz_hi = _dz_interval(t, n, confidence)
+        excludes = summary["ci_low"] > 0 or summary["ci_high"] < 0
     else:
-        evidence = "inconclusive_ci_crosses_zero_or_p_ge_alpha"
+        summary.update(ci_low=None, ci_high=None, ci_half_width=None)
+        if n > 1:
+            summary.update(std=0.0, mean=round(summary["mean"], 12))
+    if n >= 5 and np.count_nonzero(deltas) >= 5:
+        wilcoxon = float(stats.wilcoxon(deltas, zero_method="wilcox").pvalue)
+    result = dict(
+        n=n,
+        deltas=deltas.tolist(),
+        mean_delta=summary["mean"],
+        std_delta=summary["std"],
+        ci_level=confidence,
+        ci_low=summary["ci_low"],
+        ci_high=summary["ci_high"],
+        ci_half_width=summary["ci_half_width"],
+        ci_excludes_zero=excludes,
+        cohen_dz=dz,
+        cohen_dz_ci_low=dz_lo,
+        cohen_dz_ci_high=dz_hi,
+        t_stat=t,
+        t_pvalue=p,
+        t_pvalue_adjusted=p,
+        wilcoxon_pvalue=wilcoxon,
+        wilcoxon_pvalue_adjusted=wilcoxon,
+    )
+    result["evidence"] = _decision(result, alpha)
+    return result
 
-    return {
-        "n": n,
-        "deltas": [round(float(d), 4) for d in deltas.tolist()],
-        "mean_delta": summary["mean"],
-        "std_delta": summary["std"],
-        "ci_level": confidence,
-        "ci_low": summary["ci_low"],
-        "ci_high": summary["ci_high"],
-        "ci_half_width": summary["ci_half_width"],
-        "t_stat": t_stat,
-        "t_pvalue": t_pvalue,
-        "wilcoxon_pvalue": wilcoxon_pvalue,
-        "ci_excludes_zero": ci_excludes_zero,
-        "evidence": evidence,
-    }
+
+def adjust_comparisons(family):
+    """Correct t tests and sensitivity tests separately, then update decisions."""
+    for key in ("t_pvalue", "wilcoxon_pvalue"):
+        adjusted = holm_adjust([r[key] for r in family])
+        for r, p in zip(family, adjusted, strict=True):
+            r[key + "_adjusted"] = p
+    for r in family:
+        r["evidence"] = _decision(r, 0.05)
+
+
+def validate_margin(margin_pp):
+    if type(margin_pp) not in (int, float) or not 0 < margin_pp <= 100:
+        raise ValueError("A predefined practical margin in (0, 100] pp is required")
+
+
+def paired_margin_test(comparison, *, kind, margin_pp):
+    """Higher is better. Use TOST or a one-sided lower bound at alpha 0.05."""
+    validate_margin(margin_pp)
+    if kind not in ("equivalence", "non_inferiority"):
+        raise ValueError("Unknown margin test")
+    n, sd = comparison["n"], comparison["std_delta"]
+    result = dict(
+        kind=kind,
+        margin_pp=margin_pp,
+        n=n,
+        lower_95=None,
+        upper_95=None,
+        p_lower=None,
+        p_upper=None,
+        pvalue=None,
+        pvalue_adjusted=None,
+        established=False,
+    )
+    if not sd:
+        return result
+    mean = comparison["mean_delta"]
+    se = sd / math.sqrt(n)
+    half = float(stats.t.ppf(0.95, n - 1) * se)
+    p = float(stats.t.sf((mean + margin_pp) / se, n - 1))
+    result.update(p_lower=p, lower_95=mean - half)
+    if kind == "equivalence":
+        upper = float(stats.t.cdf((mean - margin_pp) / se, n - 1))
+        result.update(p_upper=upper, upper_95=mean + half)
+        p = max(p, upper)
+    result["pvalue"] = p
+    adjust_margin_tests([result])
+    return result
+
+
+def adjust_margin_tests(tests):
+    adjusted = holm_adjust([r["pvalue"] for r in tests])
+    for r, p in zip(tests, adjusted, strict=True):
+        r["pvalue_adjusted"] = p
+        r["established"] = (
+            r["n"] >= 5
+            and p is not None
+            and p < 0.05
+            and r["lower_95"] > -r["margin_pp"]
+            and (r["upper_95"] is None or r["upper_95"] < r["margin_pp"])
+        )
 
 
 def aggregate_confusion_matrices(

@@ -265,6 +265,16 @@ def test_run_ablation_multi_seed_and_file_source_cli(tmp_path: Path) -> None:
     md_text = md_path.read_text(encoding="utf-8")
 
     assert report["seeds"] == [42, 123]
+    cluster = report["subject_bootstrap"]
+    assert cluster["status"] == "computed" and cluster["subjects"] >= 2
+    assert "Held-out subject uncertainty" in md_text
+    for name, scores in cluster["arms_pct"].items():
+        rows = [next(r for r in seed["rows"] if r["configuration"] == name)
+                for seed in report["per_seed"].values()]
+        for metric in ("accuracy", "macro_f1"):
+            assert scores[metric]["estimate"] == pytest.approx(
+                np.mean([r[f"{metric}_pct"] for r in rows])
+            )
     assert set(report["per_seed"].keys()) == {"42", "123"}
     assert report["pruned_arch_config"]["conv_channels"] == [16, 32, 48]
 

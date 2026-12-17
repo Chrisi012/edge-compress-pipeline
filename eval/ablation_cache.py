@@ -12,7 +12,7 @@ from stages.export.integrity import expected_export_filenames
 from utils.artifacts import _digest, _run_manifest, atomic_write_json, file_sha256
 from utils.training import resolve_device
 
-SCHEMA = 3
+SCHEMA = 4
 
 
 def _versions():
@@ -68,6 +68,7 @@ def cache_identity(cfg, bundle, ratio, scratch):
         versions=_versions(),
         quantization_backend=stage3.resolve_quantization_backend(requested, warn=False),
         training_device=str(device),
+        os=platform.system(),
         machine=platform.machine(),
         cuda=torch.version.cuda if device.type == "cuda" else None,
         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
@@ -100,6 +101,7 @@ def _files(root, cfg):
 def save_seed(path, cfg, identity, result):
     payload = dict(identity=identity, artifacts=_files(path.parent, cfg), result=result)
     atomic_write_json(path, {**payload, "payload_sha256": _digest(payload)})
+    return payload["artifacts"]
 
 
 def load_seed(path, cfg, identity):
@@ -117,7 +119,7 @@ def load_seed(path, cfg, identity):
             or payload["artifacts"] != _files(path.parent, cfg)
         ):
             raise ValueError("incomplete or modified seed artifacts")
-        return result
+        return result, payload["artifacts"]
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(
             f"Invalid ablation cache {path}: {exc}. Use a fresh output directory."

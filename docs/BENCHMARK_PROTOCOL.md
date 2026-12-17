@@ -92,7 +92,7 @@ The [ablation plot](assets/ablation_eurosat.png) shows held-out metrics and foot
 ## 4. Statistical Reporting Rules (`eval/statistics.py`)
 
 - Report `mean ± std` ($\text{ddof}=1$) and two-sided **95% Student-$t$ confidence intervals** across all $n \ge 5$ seeds for both Accuracy (%) and Macro-F1 (%), plus pooled held-out confusion matrices and cumulative training cost (wall-clock seconds, epochs, estimated training GFLOPs).
-- Run **paired comparisons** (`paired Student-t` and `Wilcoxon signed-rank`) on 7 pre-specified methodological pairs:
+- The eight-arm study uses the following seven planned contrasts.
   1. `+ Retrain (CE + KD)` vs. `+ Retrain (CE only)`
   2. `+ Retrain (CE + KD)` vs. `Compact From Scratch (FP32)`
   3. `+ Retrain (CE only)` vs. `Compact From Scratch (FP32)`
@@ -100,7 +100,29 @@ The [ablation plot](assets/ablation_eurosat.png) shows held-out metrics and foot
   5. `+ QAT INT8` vs. `+ PTQ INT8 (Hist/Perc)`
   6. `+ QAT INT8` vs. `Compact From Scratch (FP32)`
   7. `+ QAT INT8` vs. `Baseline FP32`
-- **No Unfounded Superiority Claims**: Superiority is stated only when $n \ge 5$, the paired 95% CI excludes $0$, and two-sided $p < 0.05$. Otherwise differences are reported explicitly as statistically inconclusive.
+
+### Prospective analysis and evidence
+
+Use a fresh output directory for each study. Before training, archive the configuration, seed panel and rationale for any practical margins. The runner writes `analysis_plan.json` before loading data. The analysis plan and per-seed evidence are checked on resume. Archive the plan externally if independent evidence of registration time is needed.
+
+Accuracy contrasts 1 and 5 above form the primary family. Other accuracy endpoints and all Macro-F1 endpoints form one exploratory family. Omitting scratch training removes contrasts 2, 3 and 6 before evaluation. Each family uses Holm-adjusted paired *t* tests at 0.05 and separately adjusted Wilcoxon sensitivity tests. A detected difference also requires at least five seeds and a paired 95% interval excluding zero. Only the primary tests support planned claims. See [inference and subject resampling](METHODOLOGY.md#62-paired-inference-on-a-fixed-split).
+
+Leave `research.margins_pp` absent unless a practical limit is justified in advance. The following example illustrates syntax only. Its values carry no recommendation or empirical claim.
+
+```yaml
+research:
+  margins_pp:
+    equivalence:
+      kd_vs_ce.accuracy_pp: 0.5
+    non_inferiority:
+      qat_vs_ptq_configured.macro_f1_pp: 1.0
+```
+
+Each key uses a contrast ID from [the analysis plan](../eval/research.py) followed by `.accuracy_pp` or `.macro_f1_pp`. Margins must be finite and in (0, 100] pp. Changing a margin, family or seed panel invalidates resume. Never infer equivalence from an ordinary difference test.
+
+Read `research_summary.json` (schema `research-summary-v1`) alongside `ablation_table.md` and the detailed `ablation_table.json`. The summary records the plan, split SHA-256 fingerprints, class counts in `class_names` order, per-seed validation and final arm metrics, training costs, runtime identities, environment, seed-relative artifact digests, paired tests and subject intervals. The scientific arms use eager CPU scoring. The selected deployment's host result and provisional status are separate. A blocked study omits pooled inference and withholds test counts. Undefined statistics use JSON null.
+
+Historical five-seed summaries predate these rules. Corrected numerical results and UCI-HAR subject intervals remain pending. A historical pooled confusion matrix cannot be split back into subject contributions.
 
 ---
 
@@ -148,7 +170,9 @@ The local evidence directory `artifacts/gpu_sbc_eurosat_research_v1/` contains `
 
 ---
 
-## 6. Reproducing All Research Runs
+## 6. Running the prospective protocol
+
+Use separate directories for the corrected studies to preserve the original reports and plots. Run robustness only after successful ablation and export checks.
 
 ```bash
 # 1. Download verified real datasets (never committed to git)
@@ -158,25 +182,25 @@ The local evidence directory `artifacts/gpu_sbc_eurosat_research_v1/` contains `
 # 2. UCI-HAR 5-seed ablation + robustness (resumable per-seed)
 .venv/bin/python -m eval.run_ablation \
   --config configs/research/imu_esp32_uci_har_research.yaml \
-  --resume \
-  --plot-out docs/assets/ablation_uci_har.png
+  --output-dir artifacts/uci_har_paired_v1 --resume \
+  --plot-out artifacts/uci_har_paired_v1/ablation.png
 
 .venv/bin/python -m eval.robustness \
   --config configs/research/imu_esp32_uci_har_research.yaml \
-  --experiment-dirs artifacts/imu_esp32_uci_har_research_v1/ablation_runs/seed_{42,123,456,789,999} \
-  --output-dir artifacts/imu_esp32_uci_har_research_v1 \
-  --plot-out docs/assets/robustness_uci_har.png
+  --experiment-dirs artifacts/uci_har_paired_v1/ablation_runs/seed_{42,123,456,789,999} \
+  --output-dir artifacts/uci_har_paired_v1 \
+  --plot-out artifacts/uci_har_paired_v1/robustness.png
 
 # 3. EuroSAT RGB 5-seed ablation + robustness (resumable per-seed; uses CUDA automatically when available)
 .venv/bin/python -m eval.run_ablation \
   --config configs/research/gpu_sbc_eurosat_research.yaml \
-  --resume \
-  --plot-out docs/assets/ablation_eurosat.png
+  --output-dir artifacts/eurosat_paired_v1 --resume \
+  --plot-out artifacts/eurosat_paired_v1/ablation.png
 
 .venv/bin/python -m eval.robustness \
   --config configs/research/gpu_sbc_eurosat_research.yaml \
-  --experiment-dirs artifacts/gpu_sbc_eurosat_research_v1/ablation_runs/seed_{42,123,456,789,999} \
-  --output-dir artifacts/gpu_sbc_eurosat_research_v1 \
+  --experiment-dirs artifacts/eurosat_paired_v1/ablation_runs/seed_{42,123,456,789,999} \
+  --output-dir artifacts/eurosat_paired_v1 \
   --max-samples 1000 \
-  --plot-out docs/assets/robustness_eurosat.png
+  --plot-out artifacts/eurosat_paired_v1/robustness.png
 ```
