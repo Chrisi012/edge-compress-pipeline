@@ -13,6 +13,7 @@ import torch.nn as nn
 
 from models.imu_net import compute_conv1d_output_length
 from stages.export.integrity import ParityThresholds
+from stages.export.quality import ExportQualityError, enforce_quality, paired_quality
 
 
 def _fb_create_int32_vec(builder: flatbuffers.Builder, values: list[int]) -> int:
@@ -578,6 +579,7 @@ def verify_tflite_int8_parity(
     int8_model: nn.Module,
     *,
     eval_inputs: torch.Tensor | None = None,
+    eval_labels: np.ndarray | None = None,
     thresholds: ParityThresholds | None = None,
 ) -> dict[str, Any]:
     """Check FlatBuffer structure and LiteRT numerical parity before persisting ``.tflite``."""
@@ -629,6 +631,10 @@ def verify_tflite_int8_parity(
     if not np.isfinite(litert_arr).all() or not np.isfinite(eager_logits).all():
         raise ValueError("Non-finite output encountered during LiteRT export parity verification.")
 
+    quality = {}
+    if eval_labels is not None:
+        quality = paired_quality(eager_logits, litert_arr, eval_labels, step=float(out_s))
+        enforce_quality(quality, thr)
     diff = np.abs(eager_logits - litert_arr)
     max_abs_diff = float(diff.max())
     mean_abs_diff = float(diff.mean())
@@ -639,21 +645,22 @@ def verify_tflite_int8_parity(
     )
 
     if max_diff_steps > thr.tflite_max_diff_steps:
-        raise ValueError(
+        raise ExportQualityError(
             f"TFLite INT8 parity failure: max_diff_steps={max_diff_steps:.3f} exceeds limit {thr.tflite_max_diff_steps:.3f}"
         )
     if mean_diff_steps > thr.tflite_max_mean_diff_steps:
-        raise ValueError(
+        raise ExportQualityError(
             f"TFLite INT8 parity failure: mean_diff_steps={mean_diff_steps:.3f} exceeds limit {thr.tflite_max_mean_diff_steps:.3f}"
         )
     if thr.min_top1_agreement_pct is not None and agreement_pct < thr.min_top1_agreement_pct:
-        raise ValueError(
+        raise ExportQualityError(
             f"TFLite INT8 parity failure: top-1 agreement {agreement_pct:.2f}% below {thr.min_top1_agreement_pct:.2f}%"
         )
 
     return {
         **fb_structure,
         "litert_checked": True,
+        "validation_quality": quality,
         "litert_eval_samples": int(sample_x.shape[0]),
         "litert_max_abs_diff": max_abs_diff,
         "litert_max_diff_steps": max_diff_steps,

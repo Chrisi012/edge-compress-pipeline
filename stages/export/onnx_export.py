@@ -17,6 +17,7 @@ from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
 from models.imu_net import compute_conv1d_output_length
 from stages.export.integrity import ParityThresholds
+from stages.export.quality import ExportQualityError, enforce_quality, paired_quality
 from utils.artifacts import atomic_output_path
 from utils.reproducibility import make_torch_generator
 
@@ -457,7 +458,7 @@ def _build_probe_batch(
     if eval_inputs is None or len(eval_inputs) == 0:
         return probe
     real_slice = eval_inputs[:max_samples].detach().cpu().to(torch.float32)
-    return torch.cat([real_slice, probe], dim=0)
+    return torch.cat([real_slice, torch.zeros_like(probe), probe], dim=0)
 
 
 def _evaluate_ort_parity(
@@ -469,9 +470,14 @@ def _evaluate_ort_parity(
     num_classes: int,
     fp16_input: bool = False,
     basic_opt: bool = False,
-) -> tuple[float, tuple[int, ...], np.dtype[Any]]:
+    eval_labels: np.ndarray | None,
+    thresholds: ParityThresholds,
+    step: float | None = None,
+) -> tuple[float, tuple[int, ...], np.dtype[Any], dict]:
     """Run ORT sample-by-sample against ``ref_model`` and return max abs diff."""
     sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = 1
+    references, outputs = [], []
     sess_opts.graph_optimization_level = (
         ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         if basic_opt
@@ -501,12 +507,21 @@ def _evaluate_ort_parity(
             ref_out = ref_model(sample_fp32).numpy()
             if not np.isfinite(ref_out).all():
                 raise ValueError(f"Non-finite PyTorch reference output detected for {onnx_path}")
+            references.append(ref_out)
+            outputs.append(ort_out)
             diff = float(np.max(np.abs(ort_out.astype(np.float32) - ref_out)))
             if not math.isfinite(diff):
                 raise ValueError(f"Non-finite ONNX output delta at {onnx_path}")
             max_abs_diff = max(max_abs_diff, diff)
 
-    return max_abs_diff, out_shape, out_dtype
+    quality = {}
+    if eval_labels is not None:
+        n = len(eval_labels)
+        quality = paired_quality(
+            np.concatenate(references[:n]), np.concatenate(outputs[:n]), eval_labels, step=step
+        )
+        enforce_quality(quality, thresholds, floating=step is None)
+    return max_abs_diff, out_shape, out_dtype, quality
 
 
 def export_onnx_qdq(
@@ -517,6 +532,7 @@ def export_onnx_qdq(
     opset_version: int = 17,
     *,
     eval_inputs: torch.Tensor | None = None,
+    eval_labels: np.ndarray | None = None,
     seed: int = 0,
     thresholds: ParityThresholds | None = None,
 ) -> dict[str, Any]:
@@ -560,19 +576,22 @@ def export_onnx_qdq(
             qdq_model,
             unsigned_activations=True,
         )
-        max_abs_diff, out_shape, _ = _evaluate_ort_parity(
+        max_abs_diff, out_shape, _, quality = _evaluate_ort_parity(
             tmp_onnx,
             input_name="imu_window",
             ref_model=qdq_model,
             probes=probes,
+            eval_labels=eval_labels,
+            thresholds=thr,
             num_classes=num_classes,
             fp16_input=False,
             basic_opt=basic_opt,
+            step=float(qdq_model.cls_out_fq.scale.item()),
         )
         output_step = float(qdq_model.cls_out_fq.scale.item())
         max_diff_steps = max_abs_diff / max(output_step, 1e-12)
         if max_diff_steps > thr.onnx_qdq_max_diff_steps:
-            raise ValueError(
+            raise ExportQualityError(
                 f"1D ONNX QDQ parity failure for {onnx_path.name}: "
                 f"max_diff_steps={max_diff_steps:.4f} exceeds limit {thr.onnx_qdq_max_diff_steps:.4f}"
             )
@@ -587,6 +606,7 @@ def export_onnx_qdq(
         "op_types": op_types,
         "ort_output_shape": list(out_shape),
         "ort_max_abs_diff": max_abs_diff,
+        "validation_quality": quality,
         "ort_graph_optimization": "ORT_ENABLE_BASIC" if basic_opt else "ORT_ENABLE_ALL",
         "eval_probes": int(probes.shape[0]),
         "checker_passed": True,
@@ -601,6 +621,7 @@ def export_vision_fp_onnx(
     opset_version: int = 17,
     *,
     eval_inputs: torch.Tensor | None = None,
+    eval_labels: np.ndarray | None = None,
     seed: int = 0,
     thresholds: ParityThresholds | None = None,
 ) -> dict[str, Any]:
@@ -645,18 +666,20 @@ def export_vision_fp_onnx(
         if "BatchNormalization" in op_types:
             raise RuntimeError(f"Unfolded BatchNormalization found in {onnx_path}")
 
-        max_abs_diff, out_shape, out_dtype = _evaluate_ort_parity(
+        max_abs_diff, out_shape, out_dtype, quality = _evaluate_ort_parity(
             tmp_onnx,
             input_name="image",
             ref_model=ref_model,
             probes=probes,
+            eval_labels=eval_labels,
+            thresholds=thr,
             num_classes=num_classes,
             fp16_input=fp16,
         )
         limit = thr.onnx_fp16_max_abs_diff if fp16 else thr.onnx_fp32_max_abs_diff
         if max_abs_diff > limit:
             precision_lbl = "FP16" if fp16 else "FP32"
-            raise ValueError(
+            raise ExportQualityError(
                 f"2D ONNX {precision_lbl} parity failure for {onnx_path.name}: "
                 f"max_abs_diff={max_abs_diff:.6g} exceeds limit {limit:.6g}"
             )
@@ -671,6 +694,7 @@ def export_vision_fp_onnx(
         "ort_output_dtype": str(out_dtype),
         "ort_output_shape": list(out_shape),
         "ort_max_abs_diff": max_abs_diff,
+        "validation_quality": quality,
         "eval_probes": int(probes.shape[0]),
         "checker_passed": True,
     }
@@ -685,6 +709,7 @@ def export_vision_qdq_onnx(
     *,
     tensorrt: bool = False,
     eval_inputs: torch.Tensor | None = None,
+    eval_labels: np.ndarray | None = None,
     seed: int = 0,
     thresholds: ParityThresholds | None = None,
 ) -> dict[str, Any]:
@@ -738,19 +763,22 @@ def export_vision_qdq_onnx(
             qdq_model,
             unsigned_activations=not tensorrt,
         )
-        max_abs_diff, out_shape, out_dtype = _evaluate_ort_parity(
+        max_abs_diff, out_shape, out_dtype, quality = _evaluate_ort_parity(
             tmp_onnx,
             input_name="image",
             ref_model=qdq_model,
             probes=probes,
+            eval_labels=eval_labels,
+            thresholds=thr,
             num_classes=num_classes,
             fp16_input=False,
             basic_opt=basic_opt,
+            step=float(qdq_model.cls_out_fq.scale.item()),
         )
         output_step = float(qdq_model.cls_out_fq.scale.item())
         max_diff_steps = max_abs_diff / max(output_step, 1e-12)
         if max_diff_steps > thr.onnx_qdq_max_diff_steps:
-            raise ValueError(
+            raise ExportQualityError(
                 f"2D ONNX QDQ parity failure for {onnx_path.name}: "
                 f"max_diff_steps={max_diff_steps:.4f} exceeds limit {thr.onnx_qdq_max_diff_steps:.4f}"
             )
@@ -769,6 +797,7 @@ def export_vision_qdq_onnx(
         "ort_output_dtype": str(out_dtype),
         "ort_output_shape": list(out_shape),
         "ort_max_abs_diff": max_abs_diff,
+        "validation_quality": quality,
         "ort_graph_optimization": "ORT_ENABLE_BASIC" if basic_opt else "ORT_ENABLE_ALL",
         "eval_probes": int(probes.shape[0]),
         "checker_passed": True,

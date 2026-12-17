@@ -211,20 +211,9 @@ def measure_cpu_latency_ms(
 
 
 def _paired_logits(reference: np.ndarray, candidate: np.ndarray, labels: np.ndarray) -> dict[str, Any]:
-    """Quantify drift and prediction changes on the exact same ordered inputs."""
-    if reference.shape != candidate.shape or not np.isfinite(candidate).all() or not np.isfinite(reference).all():
-        raise ValueError("Invalid paired logits")
-    diff = np.abs(reference - candidate)
-    a, b = reference.argmax(1), candidate.argmax(1)
-    return {
-        "samples": len(labels),
-        "max_abs_diff": float(diff.max()),
-        "mean_abs_diff": float(diff.mean()),
-        "top1_agreement_pct": float(100 * np.mean(a == b)),
-        "disagreements": int(np.count_nonzero(a != b)),
-        "reference_only_correct": int(np.sum((a == labels) & (b != labels))),
-        "candidate_only_correct": int(np.sum((b == labels) & (a != labels))),
-    }
+    from stages.export.quality import paired_quality
+
+    return paired_quality(reference, candidate, labels)
 
 
 @torch.inference_mode()

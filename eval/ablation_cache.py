@@ -86,7 +86,9 @@ def _files(root, cfg):
             raise ValueError("Symlinked ablation directory")
         names = {path.name for path in folder.glob("*.pth")}
         if folder.name.startswith(("04_", "05_", "06_")):
-            names.update(required | {metrics, "quantized_qat.pth", "retrained_model.pth"})
+            names.update({"quantized_qat.pth", "retrained_model.pth"})
+            if (folder / metrics).is_file():
+                names.update(required | {metrics})
         for name in sorted(names):
             path = folder / name
             if path.is_symlink() or not path.is_file():

@@ -48,6 +48,7 @@ from eval.statistics import (
 from models import build_model
 from models.deployment import evaluate_checkpoint
 from models.profiler import profile_model
+from stages.export.quality import ExportQualityError
 from utils.artifacts import (
     StageArtifactManager,
     atomic_output_path,
@@ -634,9 +635,9 @@ def _run_single_seed_ablation(
     non_minmax_obs, non_minmax_label = _resolve_non_minmax_observer(seed_cfg)
 
     quant_variants = [
-        ("04_ptq_minmax", "+ PTQ INT8 (MinMax)", "minmax", False, False),
-        (f"05_ptq_{non_minmax_obs}", non_minmax_label, non_minmax_obs, False, False),
-        ("06_qat_int8", "+ QAT INT8", None, True, target == "esp32"),
+        ("04_ptq_minmax", "+ PTQ INT8 (MinMax)", "minmax", False),
+        (f"05_ptq_{non_minmax_obs}", non_minmax_label, non_minmax_obs, False),
+        ("06_qat_int8", "+ QAT INT8", None, True),
     ]
 
     litert_verification: dict[str, Any] = {
@@ -644,7 +645,7 @@ def _run_single_seed_ablation(
         "reason": f"skipped for target={target}",
     }
 
-    for subdir, label, observer, run_qat, should_verify_litert in quant_variants:
+    for subdir, label, observer, run_qat in quant_variants:
         q_mgr = StageArtifactManager(experiment_name=subdir, artifacts_root=seed_work_dir)
         shutil.copy2(retrained_src, q_mgr.checkpoint_path("retrained_model.pth"))
         q_cfg = _configure_stage3_quant(retrain_kd_cfg, observer=observer, run_qat=run_qat)
@@ -675,11 +676,24 @@ def _run_single_seed_ablation(
         export_cfg.setdefault("stages", {}).setdefault("export_edge", {})["enabled"] = True
         set_deterministic_seed(seed, deterministic=deterministic)
         t_exp0 = time.perf_counter()
-        export_metrics = STAGE4_MOD.run(export_cfg, q_mgr, data_bundle=data_bundle, validation_only=True)
+        try:
+            export_metrics = STAGE4_MOD.run(
+                export_cfg, q_mgr, data_bundle=data_bundle, validation_only=True
+            )
+        except ExportQualityError as exc:
+            hardware = evaluate_checkpoint(seed_cfg, q_mgr.checkpoint_path("quantized_qat.pth"), q_profile)
+            hardware["compliance"].update(status="infeasible", reason=str(exc))
+            q_val_diag, _, _ = _evaluate_model_with_preds(
+                q_model, data_bundle.val_loader, num_classes, class_names
+            )
+            q_val_diag = dict(accuracy=q_val_diag["accuracy"], macro_f1=q_val_diag["macro_f1"],
+                              runtime="eager_int8_proxy", provisional=True)
+        else:
+            hardware = export_metrics["hardware"]
+            path = q_mgr.experiment_dir / hardware["resources"]["filename"]
+            exports[label] = path
+            q_val_diag = score_export(seed_cfg, data_bundle, path, split="val", eager=q_model)
         t_exp = time.perf_counter() - t_exp0
-        path = q_mgr.experiment_dir / export_metrics["hardware"]["resources"]["filename"]
-        exports[label] = path
-        q_val_diag = score_export(seed_cfg, data_bundle, path, split="val", eager=q_model)
         q_gflops = _estimate_train_gflops(q_profile.total_macs, train_samples, q_epochs)
 
         rows.append(
@@ -687,7 +701,7 @@ def _run_single_seed_ablation(
                 configuration=label,
                 params=q_profile.total_params,
                 macs=q_profile.total_macs,
-                hardware=export_metrics["hardware"],
+                hardware=hardware,
                 peak_sram_kb=q_profile.peak_sram_kb_int8,
                 val_diag=q_val_diag,
                 train_time_sec=t_q + t_exp,
@@ -700,8 +714,6 @@ def _run_single_seed_ablation(
         )
 
         rows[-1]["validation_runtime"] = q_val_diag
-        if should_verify_litert:
-            tflite_path = path
 
     # Validation-only model selection (never inspects held-out test metrics)
     val_only_records = [
@@ -740,9 +752,9 @@ def _run_single_seed_ablation(
                 delta_macro_f1_pct=round(f1 - baseline_f1, 4),
                 per_class=diag["per_class"], confusion_matrix=diag["confusion_matrix"],
             )
-            if row["configuration"] == "+ QAT INT8" and target == "esp32":
+            if row["configuration"] == "+ QAT INT8" and target == "esp32" and "+ QAT INT8" in exports:
                 litert_verification = verify_tflite_litert(
-                    tflite_path, data_bundle.test_loader, num_classes, class_names,
+                    exports["+ QAT INT8"], data_bundle.test_loader, num_classes, class_names,
                     reference_preds=predictions,
                 )
             if row["configuration"] == winner:

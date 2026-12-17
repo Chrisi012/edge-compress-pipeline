@@ -23,6 +23,7 @@ from data import build_dataloaders
 from eval.runtime import score_export
 from models.liveness import deployment_memory
 from models.profiler import profile_model
+from stages.export.quality import ExportQualityError
 from utils.artifacts import StageArtifactManager, file_sha256
 from utils.config import load_config, validate_config
 from utils.hardware import BUDGETS, deployment_name, rank_candidates, read_measurements
@@ -288,16 +289,19 @@ def _finish(cfg, report, root, manager, plot_path):
         )
     table = tabulate(rows, headers=headers, tablefmt="github", floatfmt=".3f")
     selected_label = selection["selected_id"] or "none eligible"
+    runtime = ", ".join(sorted({p["validation"]["runtime"] for p in points})) or "none"
     md = (
         f"# {report['target']} optimization\n\nSelected **{selected_label}** by validation "
         f"{selection['metric']} with costs {', '.join(selection['minimize'])}. "
         f"{evidence}. KB denotes 1024 bytes.\n\n"
         f"0% (FP32 Base) validation accuracy {report['baseline_fp32']['validation_accuracy_pct']:.2f}%. "
-        f"Candidate runtime {points[0]['validation']['runtime']}.\n\n{table}\n"
+        f"Candidate runtime {runtime}.\n\n{table}\n"
     )
+    for rejected in report.get("rejected_exports", []):
+        md += f"\nRejected ratio {rejected['target_ratio']} — {rejected['reason']}\n"
     report["markdown_table"] = table
-    report["plot_path"] = str(plot_pareto_frontier(report, root / "frontier.png"))
-    if plot_path:
+    report["plot_path"] = str(plot_pareto_frontier(report, root / "frontier.png")) if points else None
+    if plot_path and points:
         dest = Path(plot_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.resolve() != Path(report["plot_path"]).resolve():
@@ -388,7 +392,12 @@ def run_pareto_sweep(
     set_deterministic_seed(exp["seed"], exp.get("deterministic", True))
     bundle = build_dataloaders(cfg)
     baseline, info = _baseline(cfg, manager, bundle, root)
-    points = [_candidate(cfg, bundle, root, baseline, r, round_to, min_channels) for r in ratios]
+    points, failures = [], []
+    for ratio in ratios:
+        try:
+            points.append(_candidate(cfg, bundle, root, baseline, ratio, round_to, min_channels))
+        except ExportQualityError as exc:
+            failures.append(dict(target_ratio=ratio, status="infeasible", reason=str(exc)))
     report = dict(
         experiment=exp["name"],
         target=target,
@@ -396,6 +405,7 @@ def run_pareto_sweep(
         round_to=round_to,
         min_channels=min_channels,
         candidate_root=str(root),
+        rejected_exports=failures,
         baseline_fp32=info,
         points=points,
         seed=exp["seed"],

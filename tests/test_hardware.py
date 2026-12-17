@@ -156,7 +156,8 @@ def test_cold_sweep_never_iterates_test_and_can_rescore(tmp_path, monkeypatch):
     cfg["experiment"].update(name="cold", artifacts_dir=str(tmp_path))
     cfg["dataset"]["splits"] = dict(train=64, val=24, calibration=16, test=19)
     for name in ("train_base", "retrain"):
-        cfg["stages"][name]["epochs"] = 1
+        # Train beyond the near-tied one-epoch logits so the real export gate applies.
+        cfg["stages"][name]["epochs"] = 5
     cfg["stages"]["quantize_qat"]["qat"].update(
         epochs=1, freeze_bn_after_epoch=1, freeze_observer_after_epoch=1
     )

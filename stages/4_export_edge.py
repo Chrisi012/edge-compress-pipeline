@@ -136,19 +136,32 @@ def _resolve_fp32_folded_state(
     }
 
 
-def _collect_eval_inputs(data_bundle: Any, max_samples: int, split: str = "val") -> torch.Tensor | None:
-    """Collect up to ``max_samples`` real inputs from the requested split for ONNX/LiteRT export parity checks."""
-    datasets = getattr(data_bundle, "datasets", None)
-    if not isinstance(datasets, dict) or split not in datasets:
-        return None
-    validation_ds = datasets[split]
-    if len(validation_ds) == 0:
-        return None
-    count = min(len(validation_ds), max_samples)
-    return torch.stack(
-        [validation_ds[i][0].detach().cpu().to(torch.float32) for i in range(count)],
-        dim=0,
-    )
+def _validation_probes(bundle, limit):
+    """Cover every available class, starting with its low/high-amplitude examples."""
+    dataset = bundle.datasets["val"]
+    if not len(dataset):
+        raise ValueError("Export requires validation data")
+    groups = {}
+    for i, (x, y) in enumerate(zip(dataset.x, dataset.y, strict=True)):
+        groups.setdefault(int(y), []).append((float(x.abs().max()), i))
+    if limit < len(groups):
+        raise ValueError("eval_samples must cover every validation class")
+    if limit >= len(dataset):
+        indices = list(range(len(dataset)))
+    else:
+        counts = dict.fromkeys(groups, 0)
+        remaining = limit
+        while remaining:
+            for label, group in groups.items():
+                if remaining and counts[label] < len(group):
+                    counts[label] += 1
+                    remaining -= 1
+        indices = []
+        for label, group in groups.items():
+            ordered = sorted(group)
+            for position in np.linspace(0, len(group) - 1, counts[label], dtype=int):
+                indices.append(ordered[position][1])
+    return dataset.x[indices].float().cpu(), dataset.y[indices].cpu().numpy(), indices
 
 
 def _rewrite_promoted_paths(
@@ -206,7 +219,7 @@ def run(
     extra = ckpt.get("extra", {})
 
     thresholds = resolve_parity_thresholds(cfg)
-    eval_inputs = _collect_eval_inputs(data_bundle, thresholds.eval_samples, sample_split)
+    eval_inputs, eval_labels, probe_indices = _validation_probes(data_bundle, thresholds.eval_samples)
     seed = int(cfg["experiment"]["seed"])
     flash_budget_kb = float(cfg["target"]["flash_budget_kb"])
     arena_budget_kb = float(cfg["target"]["arena_budget_kb"])
@@ -228,6 +241,7 @@ def run(
         "arch_config": arch_config,
         "parity_thresholds": thresholds.to_dict(),
         "evaluation_split": sample_split,
+        "validation_indices": probe_indices,
     }
 
     expected_files = expected_export_filenames(cfg)
@@ -255,6 +269,7 @@ def run(
                     fp16=False,
                     opset_version=opset,
                     eval_inputs=eval_inputs,
+                    eval_labels=eval_labels,
                     seed=seed,
                     thresholds=thresholds,
                 )
@@ -269,6 +284,7 @@ def run(
                         fp16=True,
                         opset_version=opset,
                         eval_inputs=eval_inputs,
+                        eval_labels=eval_labels,
                         seed=seed,
                         thresholds=thresholds,
                     )
@@ -282,6 +298,7 @@ def run(
                     onnx_path=tmp_qdq,
                     opset_version=opset,
                     eval_inputs=eval_inputs,
+                    eval_labels=eval_labels,
                     seed=seed,
                     thresholds=thresholds,
                 )
@@ -297,6 +314,7 @@ def run(
                         opset_version=opset,
                         tensorrt=True,
                         eval_inputs=eval_inputs,
+                        eval_labels=eval_labels,
                         seed=seed,
                         thresholds=thresholds,
                     )
@@ -309,7 +327,11 @@ def run(
                     if filename not in expected_files:
                         continue
                     dest = tmp_dir / filename
-                    info = compact_qdq(tmp_dir / f"model_int8_{mode}.onnx", dest)
+                    info = compact_qdq(
+                        tmp_dir / f"model_int8_{mode}.onnx", dest, eval_inputs.numpy()
+                    )
+                    original = "onnx_tensorrt_qdq" if mode == "trt_qdq" else "onnx_int8_qdq"
+                    info["validation_quality"] = export_metrics[original]["validation_quality"]
                     if mode == "trt_qdq":
                         _check_signed_qdq(onnx.load(dest))
                     export_metrics[f"onnx_compact_{mode}"] = info
@@ -331,6 +353,7 @@ def run(
                     onnx_path=tmp_onnx,
                     opset_version=int(stage_cfg.get("onnx_opset", 17)),
                     eval_inputs=eval_inputs,
+                    eval_labels=eval_labels,
                     seed=seed,
                     thresholds=thresholds,
                 )
@@ -364,6 +387,7 @@ def run(
                     tflite_bytes,
                     int8_model,
                     eval_inputs=eval_inputs,
+                    eval_labels=eval_labels,
                     thresholds=thresholds,
                 )
                 tflite_kb = len(tflite_bytes) / 1024.0
@@ -396,6 +420,7 @@ def run(
                     "litert_checked": bool(tfl_parity.get("litert_checked", False)),
                 }
                 for key in (
+                    "validation_quality",
                     "litert_eval_samples",
                     "litert_max_abs_diff",
                     "litert_max_diff_steps",

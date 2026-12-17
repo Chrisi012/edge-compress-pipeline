@@ -38,6 +38,8 @@ VALID_PARITY_KEYS: frozenset[str] = frozenset(
         "tflite_max_diff_steps",
         "tflite_max_mean_diff_steps",
         "min_top1_agreement_pct",
+        "min_fp_top1_agreement_pct",
+        "max_metric_drop_pp",
         "eval_samples",
     }
 )
@@ -754,14 +756,13 @@ def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
                 tv = parity_cfg[tol_key]
                 if not _is_finite_number(tv) or float(tv) <= 0.0:
                     raise ValueError(f"stages.export_edge.parity.{tol_key} must be finite > 0.0")
-        if "min_top1_agreement_pct" in parity_cfg and parity_cfg["min_top1_agreement_pct"] is not None:
-            agr = parity_cfg["min_top1_agreement_pct"]
-            if not _is_finite_number(agr) or not (0.0 <= float(agr) <= 100.0):
-                raise ValueError("stages.export_edge.parity.min_top1_agreement_pct must be in [0.0, 100.0]")
         if "eval_samples" in parity_cfg:
             es = parity_cfg["eval_samples"]
             if not _is_strict_int(es) or es < 1:
                 raise ValueError("stages.export_edge.parity.eval_samples must be an integer >= 1")
+    from stages.export.integrity import resolve_parity_thresholds
+
+    resolve_parity_thresholds(cfg)
     validate_hardware(cfg)
 
     bench = cfg["benchmark"]
