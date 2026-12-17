@@ -80,6 +80,14 @@ Running `configs/gpu_sbc_eurosat.yaml` or `configs/research/gpu_sbc_eurosat_rese
 
 *(ESP32 `.tflite` and C-array generation are cleanly skipped on `gpu_sbc`.)*
 
+### EuroSAT FP16 parity
+
+Only the [EuroSAT research profile](../configs/research/gpu_sbc_eurosat_research.yaml) raises `stages.export_edge.parity.onnx_fp16_max_abs_diff` from `0.025` to `0.15`. A separate local comparison on 128 real inputs found trained logits with magnitudes up to about 19.0, a mean absolute logit difference of **0.0053** and identical top-1 predictions on **128/128 inputs (100%)**. The threshold limits the largest absolute logit difference between ONNX FP16 and the folded PyTorch FP32 reference. Agreement on that sample does not guarantee agreement on every input.
+
+The automated Stage 4 check still uses `eval_samples: 32` plus one seeded synthetic probe. Across the five `06_qat_int8/export_metrics.json` files, the FP16 maximum absolute differences ranged from 0.02208 to 0.06474. Four of the five exceeded the previous limit. All five passed the revised limit.
+
+The [radiometric study](BENCHMARK_PROTOCOL.md#eurosat-robustness-results) separately compares PyTorch INT8 QAT with the affine `model_int8_qdq.onnx` graph on the ONNX Runtime CPU provider. Their mean perturbed Macro-F1 scores were 48.64% and 48.65%, respectively. Jetson engine accuracy, precision and latency still require on-device checks.
+
 ### 2.2 Run Pipeline & Export ONNX Artifacts
 ```bash
 # 1. Download and verify EuroSAT RGB (MD5 + SHA-256 + zip-slip protection)
