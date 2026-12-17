@@ -142,6 +142,11 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
             "result": stage_result,
         }
 
+    deployment = summary["stages"]["export_edge"].get("result", {}).get("hardware")
+    if deployment:
+        summary["hardware"] = deployment["compliance"]
+        logger.info("Hardware compliance: %s", summary["hardware"]["status"])
+
     benchmark_cfg = cfg.get("benchmark", {})
     if benchmark_cfg.get("enabled", False):
         if dry_run:
@@ -168,8 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.experiment_name:
         cfg["experiment"]["name"] = args.experiment_name
     validate_config(cfg)
-    run_pipeline(cfg, dry_run=args.dry_run)
-    return 0
+    summary = run_pipeline(cfg, dry_run=args.dry_run)
+    return 0 if summary.get("hardware", {}).get("feasible", True) else 2
 
 
 if __name__ == "__main__":

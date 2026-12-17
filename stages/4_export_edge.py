@@ -36,6 +36,7 @@ import torch.nn as nn
 from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
 from data import build_dataloaders
+from models.deployment import evaluate_deployment
 from models.imu_net import compute_conv1d_output_length
 from utils.artifacts import StageArtifactManager, file_sha256
 from utils.training import load_model_from_checkpoint
@@ -1775,5 +1776,9 @@ def run(
             "sensor_params_header_path", "test_sample_header_path",
         ) if key in item
     }
+    if any(key in export_metrics for key in ("onnx_int8_qdq", "tflite")):
+        hardware = evaluate_deployment(cfg, exp_dir, export_metrics, data_bundle.input_shape)
+        export_metrics["hardware"] = hardware
+        artifact_mgr.save_metrics("hardware_report.json", hardware)
     artifact_mgr.save_metrics(metrics_name, export_metrics)
     return export_metrics

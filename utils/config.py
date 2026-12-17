@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from stages import STAGE_ORDER
+from utils.hardware import validate_hardware
 
 REQUIRED_TOP_SECTIONS: tuple[str, ...] = (
     "experiment",
@@ -232,6 +233,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
             f"stages.quantize_qat.ptq.observer must be one of "
             f"{sorted(VALID_PTQ_OBSERVERS)}, got '{observer}'"
         )
+
+    validate_hardware(cfg)
 
     bench = cfg["benchmark"]
     if not isinstance(bench.get("enabled"), bool):
