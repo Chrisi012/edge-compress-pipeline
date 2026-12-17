@@ -20,9 +20,18 @@ def precision_report(layers, requested):
     compute = []
     for layer in layers:
         kind = str(layer.get("LayerType", "")) + " " + str(layer.get("ParameterType", ""))
-        if not re.search(
-            "convolution|gemm|matmul|matrixmultiply|fullyconnected|foreignnode", kind, re.I
-        ):
+        # TensorRT can emit the classifier as a kgen kernel with only ONNX metadata.
+        # Leave explicit Q/DQ and reformat boundaries out of compute coverage.
+        metadata = str(layer.get("Metadata", ""))
+        identified = re.search(
+            "convolution|gemm|matmul|matrixmultiply|fullyconnected|pool|foreignnode",
+            kind + " " + metadata,
+            re.I,
+        )
+        opaque = (
+            not identified and "kgen" in kind.lower() and "quantizelinear" not in metadata.lower()
+        )
+        if not identified and not opaque:
             continue
         inputs = layer.get("Inputs") or []
         fmt = inputs[0].get("Format/Datatype", "") if inputs and isinstance(inputs[0], dict) else ""
@@ -44,11 +53,18 @@ def precision_report(layers, requested):
             "fallback"
             if observed - {requested}
             else "unknown"
-            if not types[0] or "foreignnode" in kind.lower()
+            if not types[0] or opaque or "foreignnode" in kind.lower()
             else "matched"
         )
         compute.append(
-            dict(name=layer.get("Name"), input_format=fmt, weight_type=weight_type, status=status)
+            dict(
+                name=layer.get("Name"),
+                operation=kind.strip(),
+                metadata=metadata,
+                input_format=fmt,
+                weight_type=weight_type,
+                status=status,
+            )
         )
     return dict(
         layers=compute,

@@ -245,6 +245,26 @@ def test_precision_fallback_and_parity_require_evidence():
         parity(a, a * np.nan, 0.02, 0.0)
 
 
+def test_inspector_distinguishes_pooling_and_fused_gemm_from_qdq():
+    def layer(kind, name, dtype, metadata=""):
+        return dict(
+            LayerType=kind, Name=name, Metadata=metadata, Inputs=[{"Format/Datatype": dtype}]
+        )
+
+    layers = [
+        layer("CaskConvolution", "conv", "Int8"),
+        layer("CaskPooling", "avg", "Float"),
+        layer("kgen", "quant", "Float", "[ONNX Layer: /act_fq/QuantizeLinear]"),
+        layer("kgen", "classifier", "Half", "[ONNX Layer: /classifier/Gemm]"),
+    ]
+    report = precision_report(layers, "int8")
+    assert report["fallback"] == ["avg", "classifier"]
+    assert not report["verified_formats"]
+    assert precision_report(layers[-1:], "fp16")["verified_formats"]
+    hidden = layer("kgen", "unspecified", "Int8")
+    assert not precision_report([layers[0], hidden], "int8")["verified_formats"]
+
+
 def test_preparation_layout_and_normalization():
     meta = dict(
         input_shape=[1, 3, 2, 2],
