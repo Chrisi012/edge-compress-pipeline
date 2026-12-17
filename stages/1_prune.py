@@ -148,6 +148,8 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 1 physical structured channel pruning."""
     exp_cfg = cfg["experiment"]
@@ -192,6 +194,7 @@ def run(
         )
         return metrics
 
+    score_split = "val" if validation_only else "test"
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
@@ -230,7 +233,10 @@ def run(
     after_arch = pruned_model.export_architecture_config()
     after_profile = profile_model(pruned_model, input_shape=bundle.input_shape)
     val_eval = evaluate_classifier(pruned_model, bundle.val_loader, device=device)
-    test_eval = evaluate_classifier(pruned_model, bundle.test_loader, device=device)
+    score = val_eval if validation_only else evaluate_classifier(pruned_model, bundle.test_loader, device=device)
+    held_out = {} if validation_only else {
+        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
+    }
 
     param_reduction_pct = 100.0 * (
         1.0 - after_profile.total_params / max(before_profile.total_params, 1)
@@ -246,8 +252,7 @@ def run(
         "target_ratio": target_ratio,
         "val_accuracy": float(val_eval["accuracy"]),
         "val_loss": float(val_eval["loss"]),
-        "test_accuracy": float(test_eval["accuracy"]),
-        "test_loss": float(test_eval["loss"]),
+        **held_out,
         "total_params": after_profile.total_params,
         "total_macs": after_profile.total_macs,
         "peak_sram_kb_fp32": after_profile.peak_sram_kb_fp32,
@@ -308,15 +313,14 @@ def run(
         "weight_kb_int8_est": after_profile.weight_kb_int8_est,
         "val_accuracy": float(val_eval["accuracy"]),
         "val_loss": float(val_eval["loss"]),
-        "test_accuracy": float(test_eval["accuracy"]),
-        "test_loss": float(test_eval["loss"]),
+        **held_out,
         "disk_size_kb": disk_size_kb,
         "checkpoint_path": str(ckpt_path),
     }
     artifact_mgr.save_metrics(metrics_name, full_metrics)
 
     logger.info(
-        "[Stage 1] Pruned %s -> %s (ratio=%.2f) | params=%d (-%.1f%%) | MACs=%d (-%.1f%%) | SRAM=%.2f KB (-%.1f%%) | test_acc=%.2f%%",
+        "[Stage 1] Pruned %s -> %s (ratio=%.2f) | params=%d (-%.1f%%) | MACs=%d (-%.1f%%) | SRAM=%.2f KB (-%.1f%%) | %s_acc=%.2f%%",
         before_arch["conv_channels"],
         after_arch["conv_channels"],
         target_ratio,
@@ -326,6 +330,7 @@ def run(
         mac_reduction_pct,
         after_profile.peak_sram_kb_fp32,
         sram_reduction_pct,
-        100.0 * full_metrics["test_accuracy"],
+        score_split,
+        100.0 * float(score["accuracy"]),
     )
     return full_metrics

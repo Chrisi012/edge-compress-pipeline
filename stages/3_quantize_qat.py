@@ -356,6 +356,8 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 3 Conv+BN folding, PTQ comparison, and INT8 QAT."""
     exp_cfg = cfg["experiment"]
@@ -400,6 +402,7 @@ def run(
         )
         return metrics
 
+    score_split = "val" if validation_only else "test"
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
@@ -434,7 +437,7 @@ def run(
         backend=backend,
         fold_bn=fold_bn,
     )
-    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.test_loader, device="cpu")
+    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.val_loader if validation_only else bundle.test_loader, device="cpu")
     minmax_input_scale = float(ptq_minmax.quant.scale.item())
 
     if observer_type == "minmax":
@@ -449,15 +452,15 @@ def run(
             backend=backend,
             fold_bn=fold_bn,
         )
-        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.test_loader, device="cpu")
+        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.val_loader if validation_only else bundle.test_loader, device="cpu")
     conf_input_scale = float(ptq_configured.quant.scale.item())
 
     ptq_comparison = {
         "minmax_input_scale": minmax_input_scale,
-        "minmax_test_accuracy": float(ptq_minmax_eval["accuracy"]),
+        f"minmax_{score_split}_accuracy": float(ptq_minmax_eval["accuracy"]),
         "configured_observer": observer_type,
         "configured_input_scale": conf_input_scale,
-        "configured_test_accuracy": float(ptq_conf_eval["accuracy"]),
+        f"configured_{score_split}_accuracy": float(ptq_conf_eval["accuracy"]),
         "scale_inflation_ratio": minmax_input_scale / max(conf_input_scale, 1e-12),
     }
 
@@ -553,7 +556,10 @@ def run(
         final_int8_model = ptq_configured
 
     val_final = evaluate_classifier(final_int8_model, bundle.val_loader, device="cpu")
-    test_final = evaluate_classifier(final_int8_model, bundle.test_loader, device="cpu")
+    score = val_final if validation_only else evaluate_classifier(final_int8_model, bundle.test_loader, device="cpu")
+    held_out = {} if validation_only else {
+        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
+    }
     quant_params = extract_quant_params(final_int8_model)
     folded_fp32_sd = extract_folded_fp32_state_dict(final_int8_model)
 
@@ -561,8 +567,7 @@ def run(
         "best_epoch": best_epoch,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
-        "test_accuracy": float(test_final["accuracy"]),
-        "test_loss": float(test_final["loss"]),
+        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
@@ -616,8 +621,7 @@ def run(
         "calibration_coverage": coverage,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
-        "test_accuracy": float(test_final["accuracy"]),
-        "test_loss": float(test_final["loss"]),
+        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "weight_kb_int8_est": profile.weight_kb_int8_est,
@@ -629,15 +633,16 @@ def run(
     artifact_mgr.save_metrics(metrics_name, full_metrics)
 
     logger.info(
-        "[Stage 3] PTQ(minmax=%.2f%%, S=%.4f | %s=%.2f%%, S=%.4f, inflation=%.2fx) | Final INT8%s test_acc=%.2f%% | SRAM=%.2f KB",
-        100.0 * ptq_comparison["minmax_test_accuracy"],
+        "[Stage 3] PTQ(minmax=%.2f%%, S=%.4f | %s=%.2f%%, S=%.4f, inflation=%.2fx) | Final INT8%s %s_acc=%.2f%% | SRAM=%.2f KB",
+        100.0 * ptq_comparison[f"minmax_{score_split}_accuracy"],
         minmax_input_scale,
         observer_type,
-        100.0 * ptq_comparison["configured_test_accuracy"],
+        100.0 * ptq_comparison[f"configured_{score_split}_accuracy"],
         conf_input_scale,
         ptq_comparison["scale_inflation_ratio"],
         "+QAT" if qat_enabled else "",
-        100.0 * full_metrics["test_accuracy"],
+        score_split,
+        100.0 * float(score["accuracy"]),
         profile.peak_sram_kb_int8,
     )
     return full_metrics

@@ -1562,6 +1562,8 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 4 target-aware edge export (TFLM for ESP32 or ONNX for GPU SBC)."""
     stage_cfg = cfg["stages"]["export_edge"]
@@ -1731,9 +1733,10 @@ def run(
 
             # Use only the verified split. A fabricated or cherry-picked window
             # would invalidate the firmware reference.
-            test_ds = data_bundle.datasets["test"]
+            sample_split = "val" if validation_only else "test"
+            test_ds = data_bundle.datasets[sample_split]
             if not len(test_ds):
-                raise ValueError("Firmware export requires a non-empty test split")
+                raise ValueError("Firmware export requires a non-empty sample split")
             golden_window, golden_label = test_ds[0]
             sensor_params_info = generate_sensor_params_header(
                 header_path=exp_dir / "sensor_params.h",
@@ -1754,6 +1757,7 @@ def run(
                 quant_params=quant_params,
             )
             export_metrics["sensor_params"] = sensor_params_info
+            test_sample_info["split"] = sample_split
             export_metrics["test_sample"] = test_sample_info
 
         logger.info(
