@@ -10,14 +10,15 @@ import numpy as np
 
 from data import build_dataloaders
 from deployment.inference import sha, verify
+from stages.export import verify_export_artifacts
 from utils.artifacts import StageArtifactManager
 from utils.config import load_config, validate_config
 
 HERE = Path(__file__).resolve().parent
 
 
-def package(cfg, output: Path, samples=16):
-    validate_config(cfg)
+def package(cfg, output: Path, samples=16, *, for_measurement=False):
+    validate_config(cfg, search=True)
     if output.exists():
         raise FileExistsError(output)
     if not 1 <= samples <= 1024:
@@ -25,17 +26,21 @@ def package(cfg, output: Path, samples=16):
     exp = cfg["experiment"]
     mgr = StageArtifactManager(exp["name"], exp.get("artifacts_dir", "artifacts"))
     stage = cfg["stages"]["export_edge"]
-    export = mgr.load_metrics(stage["metrics_name"])
     bundle = build_dataloaders(cfg)
-    mgr.bind_run(cfg, bundle)
+    try:
+        export = verify_export_artifacts(cfg, mgr, bundle)
+    except ValueError as exc:
+        raise ValueError(f"Stale export: {exc}") from exc
     ckpt = mgr.load_checkpoint(stage["checkpoint_name"])
-    if export["source_sha256"] != sha(mgr.checkpoint_path(stage["checkpoint_name"])):
-        raise ValueError("Export checkpoint mismatch")
     target = cfg["target"]["name"]
-    if target != export["target"] or ckpt["arch_config"] != export["arch_config"]:
-        raise ValueError("Export geometry mismatch")
     esp = target == "esp32"
-    models = (
+    hardware = export.get("hardware")
+    if hardware is None:
+        raise ValueError("Enable deployment export in Stage 4")
+    if not hardware["compliance"]["feasible"] and not for_measurement:
+        raise ValueError("No feasible deployment. Use --for-measurement to collect evidence.")
+    selected = hardware["resources"]["filename"]
+    variants = (
         {"tflite": "model_int8.tflite"}
         if esp
         else {
@@ -43,13 +48,19 @@ def package(cfg, output: Path, samples=16):
             "fp16": "model_fp16.onnx",
             "int8": "model_int8_trt_qdq.onnx",
             "affine": "model_int8_qdq.onnx",
+            "compact_int8": "model_int8_compact_trt_qdq.onnx",
+            "compact_affine": "model_int8_compact_qdq.onnx",
         }
     )
+    models = {k: v for k, v in variants.items() if v in export["artifact_sha256"]}
+    default = next(k for k, v in models.items() if v == selected)
     meta = dict(
         target=target,
         input_shape=list(bundle.input_shape),
         models=models,
-        default="tflite" if esp else "fp16",
+        default=default,
+        hardware=hardware,
+        measurement_only=for_measurement,
         layout="CT" if esp else "CHW RGB",
         standardizer=ckpt["extra"].get("standardizer"),
         dataset=cfg["dataset"]["type"],
@@ -83,7 +94,8 @@ def package(cfg, output: Path, samples=16):
             files[name] = "firmware/main/" + name
         scripts.extend(["recording.py", "telemetry.py"])
     else:
-        meta["output_step"] = export["onnx_tensorrt_qdq"]["output_step"]
+        if "int8" in models:
+            meta["output_step"] = export["onnx_tensorrt_qdq"]["output_step"]
         scripts.append("tensorrt_runner.py")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -153,11 +165,12 @@ def main():
     parser.add_argument("--experiment-name")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=16)
+    parser.add_argument("--for-measurement", action="store_true")
     args = parser.parse_args()
     cfg = load_config(args.config)
     if args.experiment_name:
         cfg["experiment"]["name"] = args.experiment_name
-    print(package(cfg, args.output, args.samples))
+    print(package(cfg, args.output, args.samples, for_measurement=args.for_measurement))
 
 
 if __name__ == "__main__":

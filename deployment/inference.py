@@ -27,6 +27,11 @@ def verify(root):
     meta = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
     if not set(meta["models"].values()) <= files.keys():
         raise ValueError("Unverified model")
+    if "hardware" in meta:
+        selected = meta["models"][meta["default"]]
+        resources = meta["hardware"]["resources"]
+        if selected != resources["filename"] or files[selected] != resources["sha256"]:
+            raise ValueError("Selected model does not match the hardware report")
     return meta
 
 

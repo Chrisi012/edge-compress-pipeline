@@ -11,12 +11,14 @@ import pytest
 
 from data.imu_dataset import load_imu_from_csv_or_npz
 from deployment.inference import predict, prepare, sha, verify
+from deployment.measurements import campaign
 from deployment.package import package
 from deployment.recording import read_capture, replay
 from deployment.telemetry import energy_per_inference, parse_log
 from deployment.tensorrt_runner import parity, precision_report
 from run_pipeline import run_pipeline
 from utils.config import load_config
+from utils.hardware import read_measurements
 
 
 @pytest.fixture(params=["imu_esp32", "gpu_sbc"])
@@ -82,6 +84,17 @@ def test_portable_bundle_and_replay(trained, tmp_path):
     package(cfg, root, samples=4)
     meta = verify(root)
     assert meta["sample_split"] == "val"
+    assert meta["hardware"] == json.loads((src / "hardware_report.json").read_text())
+    assert meta["hardware"]["resources"]["sha256"] == sha(root / meta["models"][meta["default"]])
+    if not esp:
+        assert meta["default"] == "compact_int8"
+        assert {"int8", "affine", "compact_affine", "compact_int8"} <= meta["models"].keys()
+    cfg.setdefault("optimization", {})["require_measured"] = True
+    with pytest.raises(ValueError, match="No feasible"):
+        package(cfg, tmp_path / "strict")
+    measurement = package(cfg, tmp_path / "measurement", for_measurement=True)
+    assert verify(measurement)["measurement_only"]
+    cfg["optimization"]["require_measured"] = False
     assert len(json.loads((root / "labels.json").read_text())) == cfg["dataset"]["num_classes"]
     with pytest.raises(FileExistsError):
         package(cfg, root)
@@ -215,6 +228,14 @@ def test_telemetry_rejects_stale_incomplete_or_unverified():
         )
 
     assert parse()["internal_heap_high_water_bytes"] == 1000
+    report = dict(
+        device_id="board", runtime="tflm", target="esp32", batch_size=1, benchmark=parse()
+    )
+    assert campaign([report])["records"] == [
+        dict(artifact_sha256="a" * 64, latency_ms=0.16, arena_bytes=1000, flash_bytes=5000)
+    ]
+    with pytest.raises(ValueError, match="Mixed"):
+        campaign([report, {**report, "device_id": "other"}])
     for change in (
         dict(numerical_parity=False),
         dict(vectors=1),
@@ -277,3 +298,31 @@ def test_preparation_layout_and_normalization():
     assert x[:, 0, 0].tolist() == [1, 0.5, 0]
     with pytest.raises(ValueError):
         prepare(x.transpose(1, 2, 0), meta)
+
+
+def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
+    report = dict(
+        device_id="test",
+        device="fixture",
+        tensorrt="10",
+        target="gpu_sbc",
+        runtime="tensorrt",
+        batch_size=1,
+        mode="int8",
+        model_sha256="b" * 64,
+        plan_bytes=1000,
+        context_bytes=12,
+        latency={"p95_ms": 1.2},
+        parity={"passed": True},
+        precision={"verified_formats": True},
+    )
+    path = tmp_path / "measurements.json"
+    path.write_text(json.dumps(campaign([report])))
+    cfg = load_config("configs/gpu_sbc.yaml")
+    cfg["optimization"].update(device_id="test", measurements=str(path))
+    assert read_measurements(cfg) == {"b" * 64: {"flash_bytes": 1000, "latency_ms": 1.2}}
+    for change in (dict(precision={"verified_formats": False}), dict(parity={"passed": False})):
+        with pytest.raises(ValueError, match="Verified"):
+            campaign([{**report, **change}])
+    with pytest.raises(ValueError, match="duplicate"):
+        campaign([report, report])

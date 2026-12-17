@@ -173,9 +173,12 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib):
     except ImportError:
         from cuda import cudart as runtime
 
-    model = root / meta["models"][mode]
+    key = "compact_int8" if mode == "int8" and meta["default"] == "compact_int8" else mode
+    if key not in meta["models"]:
+        raise ValueError(f"Enable the {mode} export in Stage 4 before building this engine")
+    model = root / meta["models"][key]
     samples = np.load(root / "samples.npy", allow_pickle=False)
-    reference = np.stack(list(predict(root, meta, mode, samples)))
+    reference = np.stack(list(predict(root, meta, key, samples)))
     props = cuda(runtime.cudaGetDeviceProperties(cuda(runtime.cudaGetDevice())))
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -232,6 +235,7 @@ def main():
     parser.add_argument("--mode", choices=["fp16", "int8", "both"], default="both")
     parser.add_argument("--runs", type=int, default=100)
     parser.add_argument("--workspace-mib", type=int, default=512)
+    parser.add_argument("--device-id", help="Unique device identifier for optimization records")
     parser.add_argument("--strict-precision", action="store_true")
     args = parser.parse_args()
     if args.runs < 1 or args.workspace_mib < 1:
@@ -242,6 +246,7 @@ def main():
     success = True
     for mode in ["fp16", "int8"] if args.mode == "both" else [args.mode]:
         report = build_and_run(root, meta, mode, args.output, args.runs, args.workspace_mib)
+        report.update(device_id=args.device_id, runtime="tensorrt", target="gpu_sbc")
         payload = json.dumps(report, indent=2, allow_nan=False)
         (args.output / f"{mode}.json").write_text(payload, encoding="utf-8")
         print(payload)
