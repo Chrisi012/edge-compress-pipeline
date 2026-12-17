@@ -607,13 +607,22 @@ def plot_robustness_results(report: dict[str, Any], output_path: Path) -> Path:
         extra_ax.set_visible(False)
 
     handles, labels = axes_flat[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=min(len(models), 4), fontsize=8.5, frameon=True)
     fig.suptitle(
         f"{report['experiment']} — Perturbation Robustness ({report['num_seeds_evaluated']} seed(s))",
-        y=1.02,
-        fontsize=11.5,
+        y=0.995,
+        fontsize=12.0,
+        fontweight="semibold",
     )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.955),
+        ncol=min(len(models), 4),
+        fontsize=8.8,
+        frameon=True,
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
     with atomic_output_path(output_path) as tmp_png:
         fig.savefig(tmp_png, dpi=180, bbox_inches="tight")
     plt.close(fig)

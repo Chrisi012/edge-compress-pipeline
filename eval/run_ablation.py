@@ -982,15 +982,57 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
         for n in names
     ]
     sizes = 90.0 + 260.0 * (cum_times / max(float(np.max(cum_times)), 1e-6))
-    ax2.scatter(flash_kbs, f1_means, s=sizes, c=colors, alpha=0.88, edgecolors="#0f172a", linewidth=0.9)
-    for idx, name in enumerate(names):
-        short_lbl = name.replace(" (CE only, KD disabled)", " (CE)").replace(" (FP32)", "")
+    ax2.scatter(flash_kbs, f1_means, s=sizes, c=colors, alpha=0.88, edgecolors="#0f172a", linewidth=0.9, zorder=3)
+
+    # Sort points by (x, y) to assign deterministic non-overlapping annotation offsets
+    order = sorted(range(len(names)), key=lambda i: (round(float(flash_kbs[i]), 1), float(f1_means[i])))
+    x_span = max(float(np.max(flash_kbs) - np.min(flash_kbs)), 1.0)
+    y_min = max(0.0, float(np.min(f1_means)) - 10.0)
+    y_max = min(105.0, float(np.max(f1_means)) + 9.0)
+    ax2.set_xlim(max(0.0, float(np.min(flash_kbs)) - 0.12 * x_span), float(np.max(flash_kbs)) + 0.30 * x_span)
+    ax2.set_ylim(y_min, y_max)
+
+    cluster_counts: dict[int, int] = {}
+    for idx in order:
+        name = names[idx]
+        short_lbl = (
+            name.replace(" (CE only, KD disabled)", " (CE)")
+            .replace(" (FP32)", "")
+            .replace("+ PTQ INT8 ", "PTQ ")
+            .replace("+ Retrain ", "Retrain ")
+            .replace("+ QAT INT8", "QAT INT8")
+            .replace("+ Structured Pruning", "Pruned")
+        )
+        bucket = int(round(float(flash_kbs[idx]) / max(x_span * 0.08, 1.0)))
+        rank = cluster_counts.get(bucket, 0)
+        cluster_counts[bucket] = rank + 1
+
+        if float(flash_kbs[idx]) >= float(np.max(flash_kbs)) - 0.05 * x_span:
+            offset = (-12, -24)
+            ha = "right"
+        elif "Pruned" in short_lbl:
+            offset = (12, 4)
+            ha = "left"
+        elif float(flash_kbs[idx]) <= float(np.min(flash_kbs)) + 0.08 * x_span:
+            left_slots = [(8, -56), (10, -28), (12, 16), (12, 36)]
+            offset = left_slots[rank % len(left_slots)]
+            ha = "left"
+        else:
+            mid_slots = [(20, -34), (24, -10), (16, 16), (18, 36)]
+            offset = mid_slots[rank % len(mid_slots)]
+            ha = "left"
+
         ax2.annotate(
-            f"{short_lbl}\n({f1_means[idx]:.1f}%, {cum_times[idx]:.0f}s)",
+            f"{short_lbl} ({f1_means[idx]:.1f}%, {cum_times[idx]:.0f}s)",
             (flash_kbs[idx], f1_means[idx]),
             textcoords="offset points",
-            xytext=(6, 4 if idx % 2 == 0 else -14),
+            xytext=offset,
+            ha=ha,
+            va="center",
             fontsize=7.5,
+            arrowprops={"arrowstyle": "-", "color": "#94a3b8", "lw": 0.7, "shrinkA": 0, "shrinkB": 4},
+            bbox={"boxstyle": "round,pad=0.18", "fc": "white", "ec": "none", "alpha": 0.85},
+            zorder=4,
         )
     ax2.set_xlabel("Deployed / Checkpoint Footprint (KB)")
     ax2.set_ylabel("Held-Out Test Macro-F1 (%)")
