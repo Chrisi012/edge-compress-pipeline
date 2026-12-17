@@ -63,6 +63,21 @@ def test_statistics_student_t_ci_paired_tests_and_confusion_pooling() -> None:
     assert pooled["pooled_macro_f1_pct"] == pytest.approx(85.0, abs=1e-4)
 
 
+@pytest.mark.parametrize("delta", [-1.0, 0.0, 0.1])
+def test_constant_paired_differences_are_json_safe_and_inconclusive(delta: float) -> None:
+    scores = [80.0, 85.5, 95.0, 91.0, 89.0]
+    for n in (2, 5):
+        result = paired_comparison([s + delta for s in scores[:n]], scores[:n])
+        assert json.loads(json.dumps(result, allow_nan=False)) == result
+        assert result["mean_delta"] == delta
+        assert result["t_stat"] is None and result["t_pvalue"] is None
+        assert result["evidence"] == (
+            "insufficient_seeds_for_inference" if n < 5 else "inconclusive_undefined_paired_t"
+        )
+    varied = paired_comparison([1, 1, 1, 1, 1.000001], [0] * 5)
+    assert varied["t_stat"] is not None
+
+
 def test_validation_only_selection_ignores_test_metrics_and_enforces_budgets() -> None:
     """Model selection must use validation metrics + hardware budgets and never read test data."""
 
@@ -110,6 +125,17 @@ def test_validation_only_selection_ignores_test_metrics_and_enforces_budgets() -
     assert sel["selection_split"] == "val"
     assert sel["selected_configuration"] == "+ QAT INT8"
     assert sel["selected_within_budgets"] is True
+    candidates[-1]["hardware"] = {
+        "compliance": {"feasible": False, "checks": {"flash_bytes": {"value": 14000}}}
+    }
+    selected = select_best_candidate_on_validation(
+        candidates, flash_budget_kb=256, arena_budget_kb=64
+    )
+    assert selected["selected_configuration"] == "Compact From Scratch (FP32)"
+    with pytest.raises(ValueError, match="No feasible"):
+        select_best_candidate_on_validation(
+            candidates[-1:], flash_budget_kb=256, arena_budget_kb=64
+        )
 
 
 def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Path) -> None:

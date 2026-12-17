@@ -12,6 +12,7 @@ import yaml
 
 from stages import STAGE_ORDER
 from utils.artifacts import validate_artifact_filename, validate_experiment_subpath
+from utils.hardware import validate_hardware
 
 REQUIRED_TOP_SECTIONS: tuple[str, ...] = (
     "experiment",
@@ -155,7 +156,7 @@ def _compute_expected_deployed_channels(
     return deployed
 
 
-def _validate_analytical_shape_and_budgets(cfg: dict[str, Any]) -> None:
+def _validate_analytical_shape_and_budgets(cfg: dict[str, Any], *, search: bool = False) -> None:
     """Reject collapsing receptive fields and models exceeding target hardware budgets."""
     model = cfg["model"]
     target = cfg["target"]
@@ -224,6 +225,9 @@ def _validate_analytical_shape_and_budgets(cfg: dict[str, Any]) -> None:
     arena_budget = float(target["arena_budget_kb"])
     flash_budget = float(target["flash_budget_kb"])
 
+    if search:
+        # A pruned candidate may fit even if the full-width training model doesn't.
+        return
     if deployed_arena_kb > arena_budget:
         raise ValueError(
             f"Configured deployed activation footprint ({deployed_arena_kb:.2f} KB) "
@@ -250,7 +254,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     return data
 
 
-def validate_config(cfg: dict[str, Any]) -> None:
+def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
     """Validate required sections, stage flags, compatibility, budgets, and ranges."""
     if not isinstance(cfg, dict):
         raise ValueError(f"Config root must be a mapping, got {type(cfg).__name__}")
@@ -758,6 +762,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
             es = parity_cfg["eval_samples"]
             if not _is_strict_int(es) or es < 1:
                 raise ValueError("stages.export_edge.parity.eval_samples must be an integer >= 1")
+    validate_hardware(cfg)
 
     bench = cfg["benchmark"]
     if not isinstance(bench.get("enabled"), bool):
@@ -809,4 +814,4 @@ def validate_config(cfg: dict[str, Any]) -> None:
             if not _is_finite_number(pr) or not (0.0 < float(pr) < 0.95):
                 raise ValueError("research.pruning_ratio must be in (0.0, 0.95)")
 
-    _validate_analytical_shape_and_budgets(cfg)
+    _validate_analytical_shape_and_budgets(cfg, search=search)

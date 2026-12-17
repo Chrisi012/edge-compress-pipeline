@@ -99,6 +99,10 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
     reversed_run = run_pareto_sweep(cfg=cfg, ratios=(0.85, 0.50), round_to=2,
                                    min_channels=4, plot_path=None)
     assert reversed_run["points"] == [p85, p50]
+    assert reversed_run["candidate_root"] != report["candidate_root"]
+    assert reversed_run["selection"]["fronts"] == report["selection"]["fronts"]
+    assert reversed_run["selection"]["selected_id"] == report["selection"]["selected_id"]
+    assert Path(report["selection"]["artifact"]).is_file()
 
     required_keys = {
         "target_ratio",

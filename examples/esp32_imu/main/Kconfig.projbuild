@@ -1,0 +1,29 @@
+menu "Edge deployment validation"
+config EDGE_ARENA_BYTES
+    int "Tensor arena capacity in bytes"
+    range 4096 131072
+    default 16384
+config EDGE_BENCH_RUNS
+    int "Timed invocations"
+    range 10 1000
+    default 100
+config EDGE_LOGIT_TOLERANCE
+    int "Maximum absolute LiteRT logit error in INT8 steps"
+    range 0 8
+    default 1
+config EDGE_LIVE_IMU
+    bool "Start the MPU-6050 acquisition and inference tasks after self-test"
+    default n
+config EDGE_WINDOW_HOP
+    int "Samples between overlapping windows"
+    range 1 128
+    default 64
+config EDGE_QUEUE_DEPTH
+    int "Sample queue slots"
+    range 4 256
+    default 64
+config EDGE_RECORD_IMU
+    bool "Emit timestamped raw IMU samples on the consumer task"
+    depends on EDGE_LIVE_IMU
+    default n
+endmenu

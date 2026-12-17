@@ -1,21 +1,14 @@
-"""Automated Pruning & Quantization Pareto Stress-Test Sweep.
-
-Sweeps physical structured channel pruning across aggressive ratios (default
-``[0.50, 0.70, 0.80, 0.85]``) with a ``min_channels`` guard, executes
-Stages 1 -> 2 (KD Retrain) -> 3 (PTQ + INT8 QAT) -> 4 (Edge Export) while
-reusing the existing ``base_fp32.pth`` checkpoint, and emits:
-    * ``artifacts/<experiment_name>/pareto_sweep.json``
-    * ``artifacts/<experiment_name>/pareto_table.md``
-    * ``docs/assets/pareto_frontier.png`` (2-panel Matplotlib Pareto chart)
-"""
+"""Validation-only, constrained multi-objective search over structured pruning."""
 
 from __future__ import annotations
 
 import argparse
 import copy
 import importlib
+import json
 import logging
 import shutil
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -27,601 +20,454 @@ import matplotlib.pyplot as plt
 from tabulate import tabulate
 
 from data import build_dataloaders
-from models.profiler import profile_model
-from utils.artifacts import StageArtifactManager, atomic_output_path, atomic_write_text
-from utils.config import load_config, validate_config
-from utils.reproducibility import set_deterministic_seed
-from utils.training import (
-    evaluate_classifier,
-    load_model_from_checkpoint,
-    resolve_device,
+from eval.benchmark import (
+    evaluate_onnx_classifier,
+    evaluate_pytorch_classifier_diagnostics,
+    verify_tflite_litert,
 )
+from models.liveness import deployment_memory
+from models.profiler import profile_model
+from utils.artifacts import StageArtifactManager, file_sha256
+from utils.config import load_config, validate_config
+from utils.hardware import BUDGETS, deployment_name, rank_candidates, read_measurements
+from utils.reproducibility import set_deterministic_seed
+from utils.training import evaluate_classifier, load_model_from_checkpoint
 
 stage0 = importlib.import_module("stages.0_train_base")
 stage1 = importlib.import_module("stages.1_prune")
 stage2 = importlib.import_module("stages.2_retrain")
 stage3 = importlib.import_module("stages.3_quantize_qat")
 stage4 = importlib.import_module("stages.4_export_edge")
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger("edge_compress.pareto_sweep")
-
-DEFAULT_SWEEP_RATIOS: tuple[float, ...] = (0.50, 0.70, 0.80, 0.85)
+DEFAULT_SWEEP_RATIOS = (0.50, 0.70, 0.80, 0.85)
 
 
-def _ensure_baseline_checkpoint(
-    cfg: dict[str, Any],
-    base_mgr: StageArtifactManager,
-    data_bundle: Any,
-) -> dict[str, Any]:
-    """Reuse existing ``base_fp32.pth`` if available, else train Stage 0 once."""
-    base_cfg = cfg["stages"]["train_base"]
-    base_ckpt_name = str(base_cfg["checkpoint_name"])
-    base_metrics_name = str(base_cfg["metrics_name"])
-    device = resolve_device(cfg["experiment"].get("device", "cpu"))
+def _baseline(cfg, manager, bundle, root):
+    name = cfg["stages"]["train_base"]["checkpoint_name"]
+    if not manager.checkpoint_exists(name):
+        # A cold sweep owns its baseline. Concurrent jobs never share a writer.
+        if not cfg["stages"]["train_base"]["enabled"]:
+            raise FileNotFoundError(manager.checkpoint_path(name))
+        manager = StageArtifactManager("baseline", root)
+        stage0.run(cfg, manager, bundle, validation_only=True)
+    manager.bind_run(cfg, bundle)
+    checkpoint = manager.load_checkpoint(name)
+    model = load_model_from_checkpoint(checkpoint, device="cpu")
+    profile = profile_model(model, bundle.input_shape)
+    val = evaluate_classifier(model, bundle.val_loader, device="cpu")
+    path = manager.checkpoint_path(name)
+    return path, dict(
+        channels=list(checkpoint["arch_config"]["conv_channels"]),
+        params=profile.total_params,
+        macs=profile.total_macs,
+        validation_accuracy_pct=100 * val["accuracy"],
+        sha256=file_sha256(path),
+    )
 
-    if base_mgr.checkpoint_exists(base_ckpt_name):
-        logger.info(
-            "[Pareto] Reusing existing FP32 baseline checkpoint: %s",
-            base_mgr.checkpoint_path(base_ckpt_name),
-        )
-        ckpt = base_mgr.load_checkpoint(base_ckpt_name, map_location=device)
-        model = load_model_from_checkpoint(ckpt, device=device)
-        profile = profile_model(model, input_shape=data_bundle.input_shape)
-        if base_mgr.metrics_exists(base_metrics_name):
-            metrics = base_mgr.load_verified_stage_metrics(
-                base_metrics_name,
-                stage="train_base",
-                checkpoint_filename=base_ckpt_name,
-                checkpoint_payload=ckpt,
+
+def _validation(cfg, manager, bundle, path):
+    n = cfg["dataset"]["num_classes"]
+    loader = bundle.val_loader
+    if path.suffix == ".onnx":
+        stats = evaluate_onnx_classifier(path, loader, num_classes=n)
+        runtime = "onnxruntime_cpu"
+    else:
+        lite = verify_tflite_litert(path, loader, n, bundle.class_names)
+        if lite["verified"]:
+            return dict(
+                accuracy=lite["accuracy_pct"] / 100,
+                macro_f1=lite["macro_f1_pct"] / 100,
+                samples=lite["num_samples"],
+                runtime="litert_cpu",
             )
-        else:
-            test_eval = evaluate_classifier(model, data_bundle.test_loader, device=device)
-            metrics = {
-                "stage": "train_base",
-                "arch_config": model.export_architecture_config(),
-                "test_accuracy": float(test_eval["accuracy"]),
-                "test_loss": float(test_eval["loss"]),
-                "total_params": profile.total_params,
-                "total_macs": profile.total_macs,
-                "weight_kb_fp32": profile.weight_kb_fp32,
-                "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
-                "disk_size_kb": base_mgr.checkpoint_path(base_ckpt_name).stat().st_size / 1024.0,
+        checkpoint = manager.load_checkpoint(cfg["stages"]["quantize_qat"]["checkpoint_name"])
+        eager = stage3.load_quantized_model_from_checkpoint(checkpoint)
+        stats = evaluate_pytorch_classifier_diagnostics(eager, loader, n)
+        runtime = "eager_int8_proxy"
+    return dict(
+        accuracy=stats["accuracy"],
+        macro_f1=stats["macro_f1"],
+        samples=int(stats["total_samples"]),
+        runtime=runtime,
+    )
+
+
+def _candidate(cfg, bundle, root, baseline, ratio, round_to, min_channels):
+    # repr is round-trip unique, including ratios mapping to identical channel widths.
+    key = f"ratio_{ratio!r}"
+    manager = StageArtifactManager(key, root)
+    run = copy.deepcopy(cfg)
+    stages = run["stages"]
+    for name, stage in stages.items():
+        stage["enabled"] = name != "train_base"
+    stages["prune"].update(target_ratio=ratio, round_to=round_to, min_channels=min_channels)
+    run["experiment"].update(name=key, artifacts_dir=str(root))
+    manager.save_metrics("candidate_config.json", run)
+    shutil.copy2(baseline, manager.checkpoint_path(stages["train_base"]["checkpoint_name"]))
+    pruned, trained, quant, export = [
+        stage.run(run, manager, bundle, validation_only=True)
+        for stage in (stage1, stage2, stage3, stage4)
+    ]
+    resources = export["hardware"]["resources"]
+    path = manager.experiment_dir / resources["filename"]
+    point = dict(
+        id=key,
+        run_dir=key,
+        target_ratio=ratio,
+        channels=pruned["after_channels"],
+        validation=_validation(cfg, manager, bundle, path),
+        resources=resources,
+        params=quant["total_params"],
+        macs=resources["macs"],
+        peak_sram_int8_kb=quant["peak_sram_kb_int8"],
+        deployed_size_kb=resources["artifact_bytes"] / 1024,
+        pruned_only_acc_pct=100 * pruned["val_accuracy"],
+        retrained_fp32_acc_pct=100 * trained["best_val_accuracy"],
+        int8_qat_acc_pct=100 * quant["val_accuracy"],
+        diagnostics=quant.get("diagnostics"),
+        order_seed=cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]),
+    )
+    if path.suffix == ".onnx":
+        point["onnx_int8_qdq_kb"] = point["deployed_size_kb"]
+        point["compact_exports"] = {
+            k: {
+                field: v[field] for field in ("original_bytes", "onnx_size_bytes", "folded_weights")
             }
-        return {
-            "channels": list(model.export_architecture_config()["conv_channels"]),
-            "params": int(profile.total_params),
-            "macs": int(profile.total_macs),
-            "disk_size_kb": round(
-                float(
-                    metrics.get(
-                        "disk_size_kb",
-                        base_mgr.checkpoint_path(base_ckpt_name).stat().st_size / 1024.0,
-                    )
-                ),
-                2,
-            ),
-            "weight_kb_fp32": round(float(profile.weight_kb_fp32), 2),
-            "peak_sram_fp32_kb": round(float(profile.peak_sram_kb_fp32), 2),
-            "peak_sram_int8_kb": round(float(profile.peak_sram_kb_int8), 2),
-            "test_accuracy_pct": round(100.0 * float(metrics["test_accuracy"]), 2),
+            for k, v in export.items()
+            if k.startswith("onnx_compact_")
         }
+    else:
+        point["int8_tflite_flash_kb"] = point["deployed_size_kb"]
+    manager.save_metrics("candidate.json", point)
+    return point
 
-    logger.info("[Pareto] Baseline checkpoint missing; running Stage 0 once...")
-    base_metrics = stage0.run(cfg, base_mgr, data_bundle=data_bundle)
-    return {
-        "channels": list(base_metrics["arch_config"]["conv_channels"]),
-        "params": int(base_metrics["total_params"]),
-        "macs": int(base_metrics["total_macs"]),
-        "disk_size_kb": round(float(base_metrics["disk_size_kb"]), 2),
-        "weight_kb_fp32": round(float(base_metrics["weight_kb_fp32"]), 2),
-        "peak_sram_fp32_kb": round(float(base_metrics["peak_sram_kb_fp32"]), 2),
-        "peak_sram_int8_kb": round(float(base_metrics["peak_sram_kb_int8"]), 2),
-        "test_accuracy_pct": round(100.0 * float(base_metrics["test_accuracy"]), 2),
+
+def plot_pareto_frontier(report: dict[str, Any], output_path: str | Path) -> Path:
+    """Project the full constrained fronts without connecting unrelated points."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    points = report["points"]
+    if not points:
+        raise ValueError("Cannot plot empty sweep")
+    metric = report["selection"]["metric"]
+    dims = [
+        ("macs", "Compute · kMAC", 1000),
+        ("flash_bytes", "Model storage · KiB", 1024),
+        ("sram_bytes", "SRAM · KiB", 1024),
+    ]
+    for name, label in (("latency_ms", "Latency · ms"), ("energy_mj", "Energy · mJ")):
+        if any(p["compliance"]["checks"][name]["value"] is not None for p in points):
+            dims.append((name, label, 1))
+    fig, axes = plt.subplots(1, len(dims), figsize=(4.35 * len(dims), 4.7), sharey=True)
+    styles = {
+        "Selected": ("*", "#0b766b", 190),
+        "Front 1": ("o", "#2563ba", 64),
+        "Dominated": ("o", "#94a3b8", 54),
+        "Infeasible": ("X", "#c84337", 82),
+        "Unverified": ("s", "#c67d14", 56),
     }
-
-
-def plot_pareto_frontier(
-    report: dict[str, Any],
-    output_path: str | Path,
-) -> Path:
-    """Render a 2-panel Pareto frontier figure comparing accuracy vs MACs, Flash/ONNX, and SRAM.
-
-    Panels:
-        - Left: INT8 QAT Test Accuracy (%) and Retrained FP32 Accuracy (%) vs.
-          Compute (kMACs, log scale), annotated with pruning ratio and channel widths.
-        - Right: INT8 QAT Test Accuracy (%) vs. deployed artifact size (``.tflite`` or
-          INT8 QDQ ``.onnx`` KB) on bottom axis and Peak INT8 SRAM/Memory (KB) on top axis.
-    """
-    from matplotlib.ticker import NullFormatter, ScalarFormatter
-
-    out_path = Path(output_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    baseline = report["baseline_fp32"]
-    raw_points = report["points"]
-    if not raw_points:
-        raise ValueError("Cannot plot Pareto frontier with empty sweep points")
-
-    target_lower = str(report.get("target", "esp32")).lower()
-    is_gpu_sbc = target_lower == "gpu_sbc"
-
-    # Sort ascending by MACs so curve connects leftmost (heaviest pruning) to rightmost
-    points = sorted(raw_points, key=lambda p: p["macs"])
-
-    ratios_pct = [round(100.0 * p["target_ratio"]) for p in points]
-    kmacs = [p["macs"] / 1000.0 for p in points]
-    flash_kb = [
-        float(p.get("deployed_size_kb", p.get("int8_tflite_flash_kb", p.get("onnx_int8_qdq_kb", 0.0))))
-        for p in points
-    ]
-    sram_kb = [p["peak_sram_int8_kb"] for p in points]
-    retrained_acc = [p["retrained_fp32_acc_pct"] for p in points]
-    int8_acc = [p["int8_qat_acc_pct"] for p in points]
-    channels_lbl = [f"[{','.join(str(c) for c in p['channels'])}]" for p in points]
-
-    base_acc = float(baseline["test_accuracy_pct"])
-    base_kmacs = float(baseline["macs"]) / 1000.0
-    base_ch = f"[{','.join(str(c) for c in baseline['channels'])}]"
-
-    all_accs = [*int8_acc, *retrained_acc, base_acc]
-    min_acc = min(all_accs)
-    max_acc = max(all_accs)
-    span = max(max_acc - min_acc, 1.0)
-    y_min = max(0.0, min_acc - max(1.8, 0.35 * span))
-    y_max = min(101.5, max(100.55, max_acc + max(0.75, 0.20 * span)))
-
-    plt.rcParams.update(
-        {
-            "font.size": 10,
-            "axes.titlesize": 11.5,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 10,
-        }
-    )
-
-    fig, (ax_mac, ax_mem) = plt.subplots(
-        1, 2, figsize=(14.2, 6.0), dpi=300, facecolor="white"
-    )
-    fig.subplots_adjust(wspace=0.23, top=0.80, bottom=0.14, left=0.06, right=0.97)
-
-    # --- Left Panel: Test Accuracy (%) vs Compute (kMACs, log scale) ---
-    ax_mac.plot(
-        kmacs,
-        retrained_acc,
-        linestyle="--",
-        marker="^",
-        markersize=6.5,
-        linewidth=1.5,
-        color="#64748b",
-        alpha=0.85,
-        label="Retrained FP32 Acc (%)",
-        zorder=2,
-    )
-    ax_mac.plot(
-        kmacs,
-        int8_acc,
-        linestyle="-",
-        marker="o",
-        markersize=7.5,
-        linewidth=2.3,
-        color="#2563eb",
-        label="INT8 QAT Acc (%)",
-        zorder=4,
-    )
-    ax_mac.scatter(
-        [base_kmacs],
-        [base_acc],
-        marker="*",
-        s=170,
-        color="#dc2626",
-        zorder=5,
-        label=f"FP32 Base ({base_acc:.2f}% @ {base_kmacs:.0f}k MACs)",
-    )
-    ax_mac.axhline(
-        base_acc,
-        linestyle=":",
-        linewidth=1.3,
-        color="#dc2626",
-        alpha=0.7,
-        zorder=1,
-    )
-    ax_mac.annotate(
-        f"Base {base_ch}\n({base_acc:.2f}%)",
-        xy=(base_kmacs, base_acc),
-        xytext=(-14, -32),
-        textcoords="offset points",
-        fontsize=8.2,
-        color="#991b1b",
-        ha="right",
-        va="center",
-        bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#fecaca", alpha=0.95),
-        arrowprops=dict(arrowstyle="-", color="#dc2626", lw=0.8),
-    )
-
-    mac_offsets = [(0, 34), (0, -42), (4, 30), (-10, 28)]
-    for idx, (x_val, y_val, r_pct, ch_str) in enumerate(
-        zip(kmacs, int8_acc, ratios_pct, channels_lbl)
-    ):
-        dx, dy = mac_offsets[idx % len(mac_offsets)]
-        ha = "left" if dx >= 15 else ("right" if dx <= -10 else "center")
-        ax_mac.annotate(
-            f"{r_pct}% {ch_str}\n({y_val:.2f}%)",
-            xy=(x_val, y_val),
-            xytext=(dx, dy),
-            textcoords="offset points",
-            fontsize=8.3,
-            color="#0f172a",
-            ha=ha,
-            va="center",
-            bbox=dict(boxstyle="round,pad=0.24", fc="white", ec="#cbd5e1", alpha=0.95),
-            arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.85),
-        )
-
-    ax_mac.set_xscale("log")
-    x_min_mac = min(kmacs) * 0.62
-    x_max_mac = max(base_kmacs, max(kmacs)) * 1.45
-    ax_mac.set_xlim(x_min_mac, x_max_mac)
-    candidate_ticks = [15, 20, 30, 40, 70, 100, 200, 400, 700, 1000, 1500, 2500, 4000]
-    ticks = [t for t in candidate_ticks if x_min_mac <= t <= x_max_mac]
-    if ticks:
-        ax_mac.set_xticks(ticks)
-    ax_mac.xaxis.set_major_formatter(ScalarFormatter())
-    ax_mac.xaxis.set_minor_formatter(NullFormatter())
-
-    ax_mac.set_title("Accuracy vs. Compute (kMACs, Log Scale)", pad=18)
-    ax_mac.set_xlabel("Compute per Sample (kMACs)" if is_gpu_sbc else "Compute per Window (kMACs)")
-    ax_mac.set_ylabel("Test Accuracy (%)")
-    ax_mac.set_ylim(y_min, y_max)
-    ax_mac.grid(True, which="major", linestyle="--", alpha=0.38, color="#94a3b8")
-    ax_mac.legend(loc="lower right", fontsize=8.4, frameon=True, framealpha=0.95)
-
-    # --- Right Panel: Test Accuracy (%) vs Deployed INT8 Size (KB) & Peak INT8 Memory (KB) ---
-    size_legend = "INT8 QDQ (.onnx KB)" if is_gpu_sbc else "INT8 Flash (.tflite KB)"
-    mem_legend = "Peak INT8 Mem (KB)" if is_gpu_sbc else "Peak INT8 SRAM (KB)"
-    ax_mem.plot(
-        flash_kb,
-        int8_acc,
-        linestyle="-",
-        marker="o",
-        markersize=7.5,
-        linewidth=2.3,
-        color="#1d4ed8",
-        label=size_legend,
-        zorder=4,
-    )
-    ax_mem.axhline(
-        base_acc,
-        linestyle=":",
-        linewidth=1.3,
-        color="#dc2626",
-        alpha=0.7,
-        label=f"FP32 Base Acc ({base_acc:.2f}%)",
-        zorder=1,
-    )
-
-    ax_sram = ax_mem.twiny()
-    ax_sram.plot(
-        sram_kb,
-        int8_acc,
-        linestyle="--",
-        marker="s",
-        markersize=6.8,
-        linewidth=1.9,
-        color="#0f766e",
-        label=mem_legend,
-        zorder=3,
-    )
-
-    size_short = "ONNX" if is_gpu_sbc else "Flash"
-    mem_short = "Mem" if is_gpu_sbc else "SRAM"
-    mem_offsets = [(14, -42), (-6, 36), (34, -22), (-24, -38)]
-    for idx, (f_kb, s_kb, y_val, r_pct, ch_str) in enumerate(
-        zip(flash_kb, sram_kb, int8_acc, ratios_pct, channels_lbl)
-    ):
-        dx, dy = mem_offsets[idx % len(mem_offsets)]
-        ha = "left" if dx >= 12 else ("right" if dx <= -12 else "center")
-        ax_mem.annotate(
-            f"{r_pct}% {ch_str}\n{f_kb:.2f} KB {size_short} | {s_kb:.2f} KB {mem_short}",
-            xy=(f_kb, y_val),
-            xytext=(dx, dy),
-            textcoords="offset points",
-            fontsize=8.1,
-            color="#0f172a",
-            ha=ha,
-            va="center",
-            bbox=dict(boxstyle="round,pad=0.24", fc="white", ec="#cbd5e1", alpha=0.95),
-            arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.85),
-        )
-
-    ax_mem.set_xlabel(
-        "INT8 QDQ ONNX Size (KB)" if is_gpu_sbc else "INT8 .tflite Flash Size (KB)  [ESP32 Budget: 256 KB]",
-        color="#1d4ed8",
-    )
-    ax_sram.set_xlabel(
-        "Peak INT8 Activation Memory (KB)" if is_gpu_sbc else "Peak INT8 SRAM Arena (KB)  [ESP32 Budget: 64 KB]",
-        color="#0f766e",
-        labelpad=8,
-    )
-    ax_mem.set_ylabel("Test Accuracy (%)")
-    ax_mem.tick_params(axis="x", colors="#1d4ed8")
-    ax_sram.tick_params(axis="x", colors="#0f766e")
-
-    f_span = max(max(flash_kb) - min(flash_kb), 1.0)
-    s_span = max(max(sram_kb) - min(sram_kb), 0.25)
-    ax_mem.set_xlim(max(0.5, min(flash_kb) - 0.22 * f_span), max(flash_kb) + 0.20 * f_span)
-    ax_sram.set_xlim(max(0.2, min(sram_kb) - 0.28 * s_span), max(sram_kb) + 0.22 * s_span)
-    ax_mem.set_ylim(y_min, y_max)
-    ax_mem.grid(True, linestyle="--", alpha=0.38, color="#94a3b8")
-
-    h1, l1 = ax_mem.get_legend_handles_labels()
-    h2, l2 = ax_sram.get_legend_handles_labels()
-    ax_mem.legend(
-        h1 + h2, l1 + l2, loc="lower right", fontsize=8.4, frameon=True, framealpha=0.95
-    )
-
-    target_name = report.get("target", "esp32").upper()
-    model_title = "EdgeVisionNet" if is_gpu_sbc else "IMUNet"
-    fig.suptitle(
-        f"{model_title} Compression Stress-Test: Structured Pruning + INT8 QAT Pareto Frontier ({target_name})",
-        fontsize=13,
-        fontweight="bold",
-        y=0.97,
-    )
-
-    with atomic_output_path(out_path) as tmp_plot:
-        fig.savefig(tmp_plot, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    logger.info("[Pareto] Saved Pareto frontier plot to %s", out_path)
-    return out_path
-
-
-def run_pareto_sweep(
-    cfg: dict[str, Any],
-    ratios: Sequence[float] = DEFAULT_SWEEP_RATIOS,
-    round_to: int = 2,
-    min_channels: int = 4,
-    plot_path: str | Path | None = Path("docs/assets/pareto_frontier.png"),
-) -> dict[str, Any]:
-    """Execute the multi-ratio compression stress-test sweep and build reports.
-
-    Args:
-        cfg: Validated pipeline configuration dictionary.
-        ratios: Sequence of structured pruning ratios in ``(0.0, 0.95)``.
-        round_to: Channel alignment rounding step for pruned Conv1d blocks.
-        min_channels: Floor preventing any Conv1d layer from collapsing to zero.
-        plot_path: Optional output image path for the 2-panel Pareto chart.
-
-    Returns:
-        Structured Pareto sweep report dictionary.
-    """
-    if not ratios:
-        raise ValueError("ratios must contain at least one pruning ratio")
-
-    target_name = str(cfg.get("target", {}).get("name", "esp32"))
-    if target_name not in {"esp32", "gpu_sbc"}:
-        raise ValueError(
-            f"Unsupported Pareto sweep target '{target_name}' (expected 'esp32' or 'gpu_sbc')."
-        )
-    validate_config(cfg)
-    is_gpu_sbc = target_name == "gpu_sbc"
-
-    exp_cfg = cfg["experiment"]
-    seed = int(exp_cfg["seed"])
-    deterministic = bool(exp_cfg.get("deterministic", True))
-    set_deterministic_seed(seed=seed, deterministic=deterministic)
-
-    exp_name = str(exp_cfg["name"])
-    artifacts_root = Path(exp_cfg.get("artifacts_dir", "artifacts"))
-    base_mgr = StageArtifactManager(exp_name, artifacts_root=artifacts_root)
-    data_bundle = build_dataloaders(cfg)
-
-    base_mgr.bind_run(cfg, data_bundle)
-    baseline_fp32 = _ensure_baseline_checkpoint(cfg, base_mgr, data_bundle)
-
-    base_ckpt_name = str(cfg["stages"]["train_base"]["checkpoint_name"])
-    base_metrics_name = str(cfg["stages"]["train_base"]["metrics_name"])
-    base_ckpt_src = base_mgr.checkpoint_path(base_ckpt_name)
-    base_metrics_src = base_mgr.metrics_path(base_metrics_name)
-
-    points: list[dict[str, Any]] = []
-
-    for ratio in ratios:
-        ratio_val = float(ratio)
-        pct_tag = int(round(ratio_val * 100))
-        sub_exp = f"{exp_name}/pareto_runs/ratio_{pct_tag:02d}"
-        run_mgr = StageArtifactManager(sub_exp, artifacts_root=artifacts_root)
-
-        # Seed the isolated sweep directory with the reused baseline checkpoint
-        shutil.copy2(base_ckpt_src, run_mgr.checkpoint_path(base_ckpt_name))
-        if base_metrics_src.is_file():
-            shutil.copy2(base_metrics_src, run_mgr.metrics_path(base_metrics_name))
-
-        run_cfg = copy.deepcopy(cfg)
-        run_cfg["stages"]["train_base"]["enabled"] = False
-        run_cfg["stages"]["prune"]["enabled"] = True
-        run_cfg["stages"]["prune"]["target_ratio"] = ratio_val
-        run_cfg["stages"]["prune"]["round_to"] = int(round_to)
-        run_cfg["stages"]["prune"]["min_channels"] = int(min_channels)
-        run_cfg["stages"]["retrain"]["enabled"] = True
-        run_cfg["stages"]["quantize_qat"]["enabled"] = True
-        run_cfg["stages"]["export_edge"]["enabled"] = True
-
-        logger.info(
-            "=== [Pareto Sweep:%s] ratio=%.2f (round_to=%d, min_channels=%d) ===",
-            target_name,
-            ratio_val,
-            round_to,
-            min_channels,
-        )
-        prune_m = stage1.run(run_cfg, run_mgr, data_bundle=data_bundle)
-        retrain_m = stage2.run(run_cfg, run_mgr, data_bundle=data_bundle)
-        quant_m = stage3.run(run_cfg, run_mgr, data_bundle=data_bundle)
-        export_m = stage4.run(run_cfg, run_mgr, data_bundle=data_bundle)
-
-        point: dict[str, Any] = {
-            "target_ratio": ratio_val,
-            "channels": list(prune_m["after_channels"]),
-            "params": int(quant_m["total_params"]),
-            "macs": int(quant_m["total_macs"]),
-            "param_reduction_pct": round(float(prune_m["param_reduction_pct"]), 2),
-            "mac_reduction_pct": round(float(prune_m["mac_reduction_pct"]), 2),
-            "peak_sram_int8_kb": round(float(quant_m["peak_sram_kb_int8"]), 2),
-            "pruned_only_acc_pct": round(100.0 * float(prune_m["test_accuracy"]), 2),
-            "retrained_fp32_acc_pct": round(
-                100.0 * float(retrain_m["test_accuracy"]), 2
-            ),
-            "int8_qat_acc_pct": round(100.0 * float(quant_m["test_accuracy"]), 2),
-            "ptq_scale_inflation_ratio": round(
-                float(quant_m["ptq_comparison"]["scale_inflation_ratio"]), 3
-            ),
-            "run_dir": str(run_mgr.experiment_dir),
-        }
-        if is_gpu_sbc:
-            qdq_kb = round(float(export_m["onnx_int8_qdq"]["onnx_size_kb"]), 2)
-            point["onnx_fp32_kb"] = round(float(export_m["onnx_fp32"]["onnx_size_kb"]), 2)
-            point["onnx_fp16_kb"] = round(
-                float(export_m.get("onnx_fp16", {}).get("onnx_size_kb", 0.0)), 2
+    for ax, (field, label, divisor) in zip(axes, dims):
+        ax.grid(color="#e2e8f0", linewidth=0.7)
+        ax.spines[["right", "top"]].set_visible(False)
+        ax.set_xlabel(label, labelpad=9)
+        seen = {}
+        for p in sorted(points, key=lambda x: x["target_ratio"]):
+            check = p["compliance"]["checks"][field]
+            if check["value"] is None:
+                continue
+            x, y = check["value"] / divisor, p["validation"][metric] * 100
+            kind = (
+                "Selected"
+                if p["id"] == report["selection"]["selected_id"]
+                else "Front 1"
+                if p["rank"] == 1
+                else "Dominated"
+                if p["rank"]
+                else p["compliance"]["status"].capitalize()
             )
-            point["onnx_int8_qdq_kb"] = qdq_kb
-            point["deployed_size_kb"] = qdq_kb
-        else:
-            tflite_kb = round(float(export_m["tflite"]["tflite_size_kb"]), 2)
-            point["int8_tflite_flash_kb"] = tflite_kb
-            point["int8_c_array_bytes"] = int(export_m["c_array"]["c_array_bytes"])
-            point["deployed_size_kb"] = tflite_kb
-        points.append(point)
+            marker, color, size = styles[kind]
+            ax.scatter(
+                x, y, marker=marker, color=color, s=size, zorder=4 if kind == "Selected" else 3
+            )
+            offset = seen.get((x, y), 0)
+            seen[x, y] = offset + 1
+            ax.annotate(
+                f"{p['target_ratio']:.4%}".rstrip("%").rstrip("0").rstrip(".") + "%",
+                (x, y),
+                xytext=(0, 11 + 12 * offset),
+                ha="center",
+                textcoords="offset points",
+                fontsize=8,
+                color="#334155",
+            )
+        ax.margins(x=0.18, y=0.28)
+        cap = points[0]["compliance"]["checks"][field]["limit"]
+        if cap is not None and ax.get_xlim()[0] < cap / divisor < ax.get_xlim()[1]:
+            ax.axvline(cap / divisor, color="#c84337", ls="--", lw=1)
+            ax.text(
+                cap / divisor,
+                0.03,
+                f" Limit {cap / divisor:g}",
+                color="#a92d22",
+                transform=ax.get_xaxis_transform(),
+                fontsize=8,
+            )
+    axes[0].set_ylabel(f"Validation {metric.replace('_', ' ')} (%)")
+    handles = [
+        axes[0].scatter([], [], marker=m, color=c, s=s, label=k) for k, (m, c, s) in styles.items()
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=5, frameon=False)
+    fig.suptitle(
+        f"{report['target'].upper()}    /    Constrained pruning search",
+        fontsize=15,
+        fontweight="bold",
+        y=0.98,
+    )
+    fig.text(
+        0.5,
+        0.88,
+        "Labels show requested pruning · " + report["evidence_label"],
+        ha="center",
+        color="#475569",
+    )
+    fig.subplots_adjust(left=0.075, right=0.985, bottom=0.23, top=0.80, wspace=0.14)
+    fig.savefig(out, dpi=165)
+    plt.close(fig)
+    return out
 
-    size_header = "ONNX INT8 (KB)" if is_gpu_sbc else "Flash (KB)"
-    mem_header = "Peak Mem (KB)" if is_gpu_sbc else "Peak SRAM (KB)"
+
+def _finish(cfg, report, root, manager, plot_path):
+    points = report["points"]
+    campaign = read_measurements(cfg)
+    selection = rank_candidates(points, cfg, campaign)
+    report["unmatched_measurements"] = sorted(
+        set(campaign) - {p["resources"]["sha256"] for p in points}
+    )
+    template = dict(
+        target=cfg["target"]["name"],
+        runtime=cfg["target"]["runtime"],
+        device_id=cfg.get("optimization", {}).get("device_id", ""),
+        batch_size=1,
+        records=[
+            dict(artifact_sha256=key) for key in sorted({p["resources"]["sha256"] for p in points})
+        ],
+    )
+    (root / "measurement_template.json").write_text(
+        json.dumps(template, indent=2), encoding="utf-8"
+    )
+    selected = next((p for p in points if p["id"] == selection["selected_id"]), None)
+    if selected:
+        selection["artifact"] = str(
+            Path(report["candidate_root"]) / selected["run_dir"] / selected["resources"]["filename"]
+        )
+        selection["sha256"] = selected["resources"]["sha256"]
+        selection["status"] = selected["compliance"]["status"]
+    evidence = (
+        "Includes device measurements"
+        if any(p["compliance"]["measured"] for p in points)
+        else "File sizes and estimates only"
+    )
+    report.update(
+        selection=selection,
+        evidence_label=evidence,
+        report_dir=str(root),
+        optimization=cfg.get("optimization", {}),
+        limits=cfg["target"],
+    )
     headers = [
-        "Prune Ratio",
+        "Prune",
         "Channels",
-        "Params",
+        "Val acc %",
+        "Val F1 %",
         "MACs",
-        size_header,
-        mem_header,
-        "Pruned Acc (%)",
-        "Retrained FP32 (%)",
-        "INT8 QAT (%)",
+        "ONNX INT8 (KB)" if report["target"] == "gpu_sbc" else "Flash (KB)",
+        "SRAM KiB",
+        "Arena KiB",
+        "ms",
+        "mJ",
+        "Compliance",
+        "Front",
+        "Blocked by",
     ]
-    rows: list[list[Any]] = [
-        [
-            "0% (FP32 Base)",
-            str(baseline_fp32["channels"]),
-            f"{baseline_fp32['params']:,}",
-            f"{baseline_fp32['macs']:,}",
-            f"{baseline_fp32['disk_size_kb']:.2f} (.pth)",
-            f"{baseline_fp32['peak_sram_fp32_kb']:.2f} (FP32)",
-            f"{baseline_fp32['test_accuracy_pct']:.2f}",
-            "—",
-            "—",
-        ]
-    ]
-    size_suffix = "(qdq.onnx)" if is_gpu_sbc else "(.tflite)"
+    rows = []
     for p in points:
+        checks = p["compliance"]["checks"]
+
+        def cell(key, unit=1, checks=checks):
+            item = checks[key]
+            if item["value"] is None:
+                return "—"
+            return f"{item['value'] / unit:.4g} ({item['source']})"
+
         rows.append(
             [
-                f"{round(100.0 * p['target_ratio'])}%",
+                f"{p['target_ratio'] * 100:g}%",
                 str(p["channels"]),
-                f"{p['params']:,}",
-                f"{p['macs']:,}",
-                f"{p['deployed_size_kb']:.2f} {size_suffix}",
-                f"{p['peak_sram_int8_kb']:.2f} (INT8)",
-                f"{p['pruned_only_acc_pct']:.2f}",
-                f"{p['retrained_fp32_acc_pct']:.2f}",
-                f"{p['int8_qat_acc_pct']:.2f}",
+                100 * p["validation"]["accuracy"],
+                100 * p["validation"]["macro_f1"],
+                p["macs"],
+                cell("flash_bytes", 1024),
+                cell("sram_bytes", 1024),
+                cell("arena_bytes", 1024),
+                cell("latency_ms"),
+                cell("energy_mj"),
+                p["compliance"]["status"],
+                p["rank"],
+                ", ".join(k for k, v in checks.items() if v["verdict"] in ("fail", "unknown")),
             ]
         )
-
-    markdown_table = tabulate(rows, headers=headers, tablefmt="github")
-    report: dict[str, Any] = {
-        "experiment": exp_name,
-        "target": target_name,
-        "round_to": int(round_to),
-        "min_channels": int(min_channels),
-        "baseline_fp32": baseline_fp32,
-        "points": points,
-        "markdown_table": markdown_table,
-    }
-
-    if plot_path is not None:
-        saved_plot = plot_pareto_frontier(report, plot_path)
-        report["plot_path"] = str(saved_plot)
-
-    base_mgr.save_metrics("pareto_sweep.json", report)
-    md_path = base_mgr.experiment_dir / "pareto_table.md"
-    atomic_write_text(
-        md_path,
-        f"# Pareto Compression Sweep — `{exp_name}` ({cfg['target']['name']})\n\n"
-        f"{markdown_table}\n",
-        encoding="utf-8",
+    table = tabulate(rows, headers=headers, tablefmt="github", floatfmt=".3f")
+    selected_label = selection["selected_id"] or "none eligible"
+    md = (
+        f"# {report['target']} optimization\n\nSelected **{selected_label}** by validation "
+        f"{selection['metric']} with costs {', '.join(selection['minimize'])}. "
+        f"{evidence}. KB denotes 1024 bytes.\n\n"
+        f"0% (FP32 Base) validation accuracy {report['baseline_fp32']['validation_accuracy_pct']:.2f}%. "
+        f"Candidate runtime {points[0]['validation']['runtime']}.\n\n{table}\n"
     )
-
-    print(f"\n{markdown_table}\n")
-    logger.info(
-        "[Pareto] Saved pareto_sweep.json and pareto_table.md in %s",
-        base_mgr.experiment_dir,
-    )
+    report["markdown_table"] = table
+    report["plot_path"] = str(plot_pareto_frontier(report, root / "frontier.png"))
+    if plot_path:
+        dest = Path(plot_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.resolve() != Path(report["plot_path"]).resolve():
+            shutil.copyfile(report["plot_path"], dest)
+    for folder in (root, manager.experiment_dir):
+        # Publish latest aliases atomically. Re-scored reports reference the source binaries.
+        for name, data in [
+            ("pareto_sweep.json", json.dumps(report, indent=2, allow_nan=False)),
+            ("pareto_table.md", md),
+        ]:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=folder, delete=False, encoding="utf-8"
+            ) as f:
+                f.write(data)
+            Path(f.name).replace(folder / name)
+    print(md, root)
     return report
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI options for the Pareto pruning and quantization sweep."""
-    parser = argparse.ArgumentParser(
-        description="Run pruning & quantization Pareto stress-test sweep."
+def run_pareto_sweep(
+    cfg: dict,
+    ratios: Sequence[float] = DEFAULT_SWEEP_RATIOS,
+    round_to: int | None = None,
+    min_channels: int | None = None,
+    plot_path: str | Path | None = None,
+    *,
+    rescore: Path | None = None,
+) -> dict:
+    target = cfg["target"]["name"]
+    if target not in {"esp32", "gpu_sbc"}:
+        raise ValueError(f"Unsupported Pareto sweep target '{target}'")
+    validate_config(cfg, search=True)
+    read_measurements(cfg)
+    exp = cfg["experiment"]
+    manager = StageArtifactManager(exp["name"], exp.get("artifacts_dir", "artifacts"))
+    base = manager.experiment_dir / "pareto_runs"
+    base.mkdir(exist_ok=True)
+    if rescore:
+        report = json.loads(Path(rescore).read_text(encoding="utf-8"))
+        if (
+            report["target"] != target
+            or report["limits"]["runtime"] != cfg["target"]["runtime"]
+            or report["experiment"] != exp["name"]
+            or report["split"] != "val"
+        ):
+            raise ValueError("Incompatible sweep identity")
+        if report["seed"] != exp["seed"]:
+            raise ValueError("Incompatible sweep seed")
+        # Reports and candidate folders can move together between hosts.
+        adjacent = Path(rescore).parent
+        if all((adjacent / p["run_dir"] / "candidate.json").is_file() for p in report["points"]):
+            report["candidate_root"] = str(adjacent)
+        for p in report["points"]:
+            resource = p["resources"]
+            folder = Path(report["candidate_root"]) / p["run_dir"]
+            saved = json.loads((folder / "candidate.json").read_text(encoding="utf-8"))
+            config = json.loads((folder / "candidate_config.json").read_text(encoding="utf-8"))
+            if config["experiment"].get("order_seed", exp["seed"]) != exp.get(
+                "order_seed", exp["seed"]
+            ) or any(config[key] != cfg[key] for key in ("dataset", "model")):
+                raise ValueError("Incompatible sweep dataset or model")
+            if (
+                p["validation"] != saved["validation"]
+                or p["id"] != saved["id"]
+                or any(v != resource[k] for k, v in saved["resources"].items() if k != "memory")
+            ):
+                raise ValueError("Candidate evidence changed")
+            path = folder / resource["filename"]
+            if (
+                resource["filename"] != deployment_name(cfg)
+                or file_sha256(path) != resource["sha256"]
+            ):
+                raise ValueError("Deployment binary or profile changed")
+            resource["memory"] = deployment_memory(
+                path, cfg.get("optimization", {}).get("workspace_bytes")
+            )
+        root = base / Path(tempfile.mkdtemp(dir=base, prefix="rescore_")).name
+        return _finish(cfg, report, root, manager, plot_path)
+    pruning = cfg["stages"]["prune"]
+    round_to = pruning.get("round_to", 2) if round_to is None else round_to
+    min_channels = pruning.get("min_channels", 4) if min_channels is None else min_channels
+    if any(type(n) is not int or n < 1 for n in (round_to, min_channels)):
+        raise ValueError("round_to and min_channels must be positive integers")
+    ratios = tuple(float(r) for r in ratios)
+    if not ratios or len(set(ratios)) != len(ratios) or not all(0 < r < 0.95 for r in ratios):
+        raise ValueError("Expected distinct pruning ratios in (0, 0.95)")
+    root = base / Path(tempfile.mkdtemp(dir=base, prefix="sweep_")).name
+    set_deterministic_seed(exp["seed"], exp.get("deterministic", True))
+    bundle = build_dataloaders(cfg)
+    baseline, info = _baseline(cfg, manager, bundle, root)
+    points = [_candidate(cfg, bundle, root, baseline, r, round_to, min_channels) for r in ratios]
+    report = dict(
+        experiment=exp["name"],
+        target=target,
+        split="val",
+        round_to=round_to,
+        min_channels=min_channels,
+        candidate_root=str(root),
+        baseline_fp32=info,
+        points=points,
+        seed=exp["seed"],
     )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        required=True,
-        help="Path to YAML config (e.g., configs/imu_esp32.yaml).",
-    )
-    parser.add_argument(
-        "--ratios",
-        type=float,
-        nargs="+",
-        default=list(DEFAULT_SWEEP_RATIOS),
-        help="Structured channel pruning ratios to sweep.",
-    )
-    parser.add_argument(
-        "--round-to",
-        type=int,
-        default=2,
-        help="Channel rounding multiple during sweep pruning (default: 2).",
-    )
-    parser.add_argument(
-        "--min-channels",
-        type=int,
-        default=4,
-        help="Minimum surviving output channels per Conv1d block (default: 4).",
-    )
-    parser.add_argument(
-        "--plot-path",
-        type=Path,
-        default=Path("docs/assets/pareto_frontier.png"),
-        help="Output PNG path for the 2-panel Pareto frontier plot.",
-    )
-    return parser.parse_args(argv)
+    return _finish(cfg, report, root, manager, plot_path)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point returning POSIX exit status."""
-    args = parse_args(argv)
-    cfg = load_config(args.config)
-    validate_config(cfg)
-    run_pareto_sweep(
-        cfg=cfg,
-        ratios=args.ratios,
-        round_to=args.round_to,
-        min_channels=args.min_channels,
-        plot_path=args.plot_path,
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--ratios", type=float, nargs="+", default=DEFAULT_SWEEP_RATIOS)
+    parser.add_argument("--round-to", type=int)
+    parser.add_argument("--min-channels", type=int)
+    parser.add_argument("--plot-path", type=Path)
+    parser.add_argument(
+        "--rescore", type=Path, help="Re-evaluate an existing sweep without training"
     )
-    return 0
+    parser.add_argument("--measurements", help="Target performance JSON file")
+    parser.add_argument("--device-id")
+    parser.add_argument("--experiment-name")
+    parser.add_argument("--artifacts-dir")
+    parser.add_argument("--require-measured", action="store_true")
+    for key, _ in BUDGETS.values():
+        parser.add_argument("--" + key.replace("_", "-"), type=float)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+    cfg = load_config(args.config)
+    if args.experiment_name:
+        cfg["experiment"]["name"] = args.experiment_name
+    if args.artifacts_dir:
+        cfg["experiment"]["artifacts_dir"] = args.artifacts_dir
+    if args.require_measured:
+        cfg.setdefault("optimization", {})["require_measured"] = True
+    for key, _ in BUDGETS.values():
+        if getattr(args, key) is not None:
+            cfg["target"][key] = getattr(args, key)
+    for key in ("measurements", "device_id"):
+        if getattr(args, key):
+            cfg.setdefault("optimization", {})[key] = getattr(args, key)
+    report = run_pareto_sweep(
+        cfg, args.ratios, args.round_to, args.min_channels, args.plot_path, rescore=args.rescore
+    )
+    return 0 if report["selection"]["selected_id"] else 2
 
 
 if __name__ == "__main__":

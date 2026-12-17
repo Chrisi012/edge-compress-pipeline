@@ -13,14 +13,18 @@
 #include "sensor_params.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/micro/schema/schema_generated.h"
 #include "test_sample.h"
 
-// Set to 1 to continuously sample a physical MPU-6050 sensor over I2C after
-// verifying the golden test window parity and latency benchmark.
-#define USE_LIVE_MPU6050 0
+#include <cstdio>
+#include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
+#include "esp_image_format.h"
+#include "freertos/queue.h"
+#include "mbedtls/sha256.h"
+#include "window_ring.h"
 
-#if USE_LIVE_MPU6050
+#ifdef CONFIG_EDGE_LIVE_IMU
 #include "imu_preprocessing.h"
 #include "mpu6050_i2c.h"
 #endif
@@ -28,9 +32,9 @@
 namespace {
 
 constexpr const char* kTag = "esp32_imu_tflm";
-constexpr size_t kTensorArenaSize = 16U * 1024U;
+constexpr size_t kTensorArenaSize = CONFIG_EDGE_ARENA_BYTES;
 constexpr int kWarmupRuns = 5;
-constexpr int kBenchmarkRuns = 50;
+constexpr int kBenchmarkRuns = CONFIG_EDGE_BENCH_RUNS;
 
 alignas(16) uint8_t tensor_arena[kTensorArenaSize];
 
@@ -72,98 +76,170 @@ bool ValidateTensorShapes(const TfLiteTensor* input,
   return true;
 }
 
-bool RunGoldenParityCheck(tflite::MicroInterpreter& interpreter,
-                          TfLiteTensor* input,
-                          const TfLiteTensor* output) {
+bool VerifyGolden(tflite::MicroInterpreter& interpreter, TfLiteTensor* input,
+                  const TfLiteTensor* output) {
   if (input->params.scale != kTestSampleInputScale ||
       output->params.scale != kTestSampleOutputScale ||
       input->params.zero_point != kTestSampleInputZeroPoint ||
       output->params.zero_point != kTestSampleOutputZeroPoint) {
-    ESP_LOGE(kTag, "Model quantization differs from golden sample");
+    ESP_LOGE(kTag, "Model quantization differs from the golden reference");
     return false;
   }
   if (!kGoldenFromLiteRT) {
-    ESP_LOGW(kTag, "Golden logits use PyTorch fallback, regenerate with LiteRT for deployment");
+    ESP_LOGW(kTag, "PyTorch fallback: class check only, numerical parity unverified");
   }
-  std::memcpy(input->data.int8, kTestSampleInputInt8,
-              sizeof(kTestSampleInputInt8));
-
-  if (interpreter.Invoke() != kTfLiteOk) {
-    ESP_LOGE(kTag, "Golden sample Invoke() failed");
-    return false;
-  }
-
-  const int8_t* logits = output->data.int8;
-  const int predicted_class = ArgmaxInt8(logits, kNumClasses);
-
-  int max_abs_diff = 0;
-  for (int c = 0; c < kNumClasses; ++c) {
-    const int diff = std::abs(static_cast<int>(logits[c]) -
-                              static_cast<int>(kTestSampleExpectedLogitsInt8[c]));
-    if (diff > max_abs_diff) {
-      max_abs_diff = diff;
+  for (const auto& vector : kGoldenVectors) {
+    std::memcpy(input->data.int8, vector.input, sizeof(vector.input));
+    if (interpreter.Invoke() != kTfLiteOk) return false;
+    int max_diff = 0;
+    for (int c = 0; c < kNumClasses; ++c) {
+      max_diff = std::max(max_diff, std::abs(output->data.int8[c] - vector.logits[c]));
     }
-  }
-
-  ESP_LOGI(kTag,
-           "Golden test #%d | truth=%d (%s) | expected=%d (%s) | predicted=%d (%s) | max_int8_diff=%d",
-           kTestSampleIndex, kTestSampleGroundTruthClass,
-           kClassNames[kTestSampleGroundTruthClass], kTestSampleExpectedClass,
-           kClassNames[kTestSampleExpectedClass], predicted_class,
-           kClassNames[predicted_class], max_abs_diff);
-
-  if (kGoldenFromLiteRT && max_abs_diff > 1) {
-    ESP_LOGE(kTag, "Golden logits exceed one quantization step");
-    return false;
-  }
-  if (predicted_class != kTestSampleExpectedClass) {
-    ESP_LOGE(kTag, "Golden class mismatch: expected %d, got %d",
-             kTestSampleExpectedClass, predicted_class);
-    return false;
+    const int predicted = ArgmaxInt8(output->data.int8, kNumClasses);
+    ESP_LOGI(kTag, "Golden index=%d expected=%d predicted=%d max_int8_diff=%d",
+             vector.index, vector.predicted, predicted, max_diff);
+    if (predicted != vector.predicted ||
+        (kGoldenFromLiteRT && max_diff > CONFIG_EDGE_LOGIT_TOLERANCE)) return false;
   }
   return true;
 }
 
-void RunLatencyBenchmark(tflite::MicroInterpreter& interpreter,
-                         TfLiteTensor* input) {
-  std::memcpy(input->data.int8, kTestSampleInputInt8,
-              sizeof(kTestSampleInputInt8));
-
-  for (int i = 0; i < kWarmupRuns; ++i) {
-    if (interpreter.Invoke() != kTfLiteOk) {
-      ESP_LOGE(kTag, "Warmup Invoke() failed at iter %d", i);
-      return;
-    }
-  }
-
-  std::array<int64_t, kBenchmarkRuns> latencies_us{};
-  int64_t sum_us = 0;
-  for (int i = 0; i < kBenchmarkRuns; ++i) {
-    const int64_t start_us = esp_timer_get_time();
-    if (interpreter.Invoke() != kTfLiteOk) {
-      ESP_LOGE(kTag, "Benchmark Invoke() failed at iter %d", i);
-      return;
-    }
-    const int64_t elapsed_us = esp_timer_get_time() - start_us;
-    latencies_us[static_cast<size_t>(i)] = elapsed_us;
-    sum_us += elapsed_us;
-  }
-
-  std::sort(latencies_us.begin(), latencies_us.end());
-  const int64_t min_us = latencies_us.front();
-  const int64_t p50_us = latencies_us[kBenchmarkRuns / 2];
-  const int64_t p95_us =
-      latencies_us[static_cast<size_t>((95 * (kBenchmarkRuns - 1)) / 100)];
-  const int64_t max_us = latencies_us.back();
-  const double mean_us =
-      static_cast<double>(sum_us) / static_cast<double>(kBenchmarkRuns);
-
-  ESP_LOGI(kTag,
-           "Benchmark (N=%d) | min=%lld us | p50=%lld us | p95=%lld us | max=%lld us | mean=%.1f us",
-           kBenchmarkRuns, static_cast<long long>(min_us),
-           static_cast<long long>(p50_us), static_cast<long long>(p95_us),
-           static_cast<long long>(max_us), mean_us);
+bool VerifyModelHash() {
+  unsigned char digest[32];
+  if (mbedtls_sha256(model_data, model_data_len, digest, 0) != 0) return false;
+  char hex[65]{};
+  for (int i = 0; i < 32; ++i) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+  return std::strcmp(hex, kModelSHA256) == 0;
 }
+
+void LogMemory(const char* phase) {
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  ESP_LOGI(kTag, "EDGE_MEMORY phase=%s free_internal=%u min_free_internal=%u "
+           "largest_block=%u stack_watermark=%u", phase,
+           unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_minimum_free_size(caps)),
+           unsigned(heap_caps_get_largest_free_block(caps)),
+           unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+}
+
+bool Benchmark(tflite::MicroInterpreter& interpreter, TfLiteTensor* input) {
+  std::memcpy(input->data.int8, kGoldenVectors[0].input, input->bytes);
+  for (int i = 0; i < kWarmupRuns; ++i) {
+    if (interpreter.Invoke() != kTfLiteOk) return false;
+  }
+  static std::array<uint32_t, kBenchmarkRuns> samples{};
+  const auto start = esp_timer_get_time();
+  for (auto& sample : samples) {
+    const auto t = esp_timer_get_time();
+    if (interpreter.Invoke() != kTfLiteOk) return false;
+    sample = static_cast<uint32_t>(esp_timer_get_time() - t);
+  }
+  const int64_t elapsed = esp_timer_get_time() - start;
+  if (elapsed <= 0) return false;
+  std::sort(samples.begin(), samples.end());
+  auto percentile = [](int q) { return samples[(q * kBenchmarkRuns + 99) / 100 - 1]; };
+  const auto* app = esp_ota_get_running_partition();
+  const esp_partition_pos_t part{app->address, app->size};
+  esp_image_metadata_t meta{};
+  if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &part, &meta) != ESP_OK) return false;
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  ESP_LOGI(kTag,
+           "EDGE_BENCH {\"chip\":\"%s\",\"artifact_sha256\":\"%s\","
+           "\"vectors\":%d,\"numerical_parity\":%s,\"runs\":%d,"
+           "\"start_us\":%lld,\"elapsed_us\":%lld,\"p50_us\":%u,\"p95_us\":%u,"
+           "\"p99_us\":%u,\"throughput_hz\":%.3f,\"model_bytes\":%u,"
+           "\"flash_bytes\":%u,\"arena_bytes\":%u,\"arena_capacity\":%u,"
+           "\"internal_heap_total\":%u,\"internal_heap_min_free\":%u}",
+           CONFIG_IDF_TARGET, kModelSHA256, kGoldenCount, kGoldenFromLiteRT ? "true" : "false",
+           kBenchmarkRuns, static_cast<long long>(start), static_cast<long long>(elapsed),
+           unsigned(percentile(50)), unsigned(percentile(95)), unsigned(percentile(99)),
+           1e6 * kBenchmarkRuns / elapsed, unsigned(model_data_len), unsigned(meta.image_len),
+           unsigned(interpreter.arena_used_bytes()), unsigned(kTensorArenaSize),
+           unsigned(heap_caps_get_total_size(caps)), unsigned(heap_caps_get_minimum_free_size(caps)));
+  return true;
+}
+
+#ifdef CONFIG_EDGE_LIVE_IMU
+constexpr int64_t kPeriodUs = static_cast<int64_t>(1000000 / kSampleRateHz);
+constexpr TickType_t kTicks = static_cast<TickType_t>(configTICK_RATE_HZ / kSampleRateHz);
+static_assert(kTicks > 0 && kTicks * kSampleRateHz == configTICK_RATE_HZ);
+struct Reading {
+  int64_t time_us;
+  uint32_t sequence;
+  float raw[6];
+  uint32_t dropped;
+  uint32_t errors;
+};
+QueueHandle_t queue;
+esp32_imu::Mpu6050I2c imu;
+
+void Acquire(void*) {
+  TickType_t wake = xTaskGetTickCount();
+  uint32_t seq = 0, dropped = 0, errors = 0;
+  for (;;) {
+    vTaskDelayUntil(&wake, kTicks);
+    const auto now = esp_timer_get_time();
+    ++seq;
+    esp32_imu::ImuSample s{};
+    if (imu.ReadSample(s) != ESP_OK) {
+      if (++errors == 1 || errors % 100 == 0) ESP_LOGW(kTag, "I2C errors=%u", unsigned(errors));
+      wake = xTaskGetTickCount();
+      continue;
+    }
+    Reading item{now, seq, {s.ax, s.ay, s.az, s.gx, s.gy, s.gz}, dropped, errors};
+    if (xQueueSend(queue, &item, 0) != pdTRUE) ++dropped;
+    // Do not burst-read the same sensor register after missing a deadline.
+    if (xTaskGetTickCount() - wake >= kTicks) wake = xTaskGetTickCount();
+  }
+}
+
+void Infer(void* context) {
+  auto& interpreter = *static_cast<tflite::MicroInterpreter*>(context);
+  auto* input = interpreter.input(0);
+  static esp32_imu::WindowRing<kWindowLength, kInputChannels, CONFIG_EDGE_WINDOW_HOP> ring;
+  esp32_imu::ImuPreprocessor filter;
+  int64_t last = 0, max_jitter = 0, sum_jitter = 0;
+  uint32_t prev = 0, gaps = 0, intervals = 0;
+  Reading item{};
+  for (;;) {
+    if (xQueueReceive(queue, &item, portMAX_DELAY) != pdTRUE) continue;
+    if (last) {
+      const auto jitter = std::abs(item.time_us - last - kPeriodUs);
+      max_jitter = std::max(jitter, max_jitter);
+      sum_jitter += jitter;
+      ++intervals;
+      if (item.sequence != prev + 1 || jitter > kPeriodUs / 2) {
+        ring.Reset();
+        filter = esp32_imu::ImuPreprocessor{};
+        ++gaps;
+        ESP_LOGW(kTag, "Sample discontinuity, gaps=%u", unsigned(gaps));
+      }
+    }
+    last = item.time_us;
+    prev = item.sequence;
+#ifdef CONFIG_EDGE_RECORD_IMU
+    std::printf("EDGE_IMU,%lld,%lu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                static_cast<long long>(last), static_cast<unsigned long>(prev),
+                item.raw[0], item.raw[1], item.raw[2], item.raw[3], item.raw[4], item.raw[5]);
+#endif
+    int8_t sample[kInputChannels];
+    filter.Convert(item.raw, sample, input->params.scale, input->params.zero_point);
+    if (!ring.Push(sample, input->data.int8)) continue;
+    if (interpreter.Invoke() != kTfLiteOk) {
+      ESP_LOGE(kTag, "Live inference failed");
+      continue;
+    }
+    const auto prediction = ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses);
+    ESP_LOGI(kTag, "class=%s seq=%u dropped=%u errors=%u gaps=%u "
+             "jitter_abs_mean_us=%lld jitter_max_us=%lld queue=%u",
+             kClassNames[prediction], unsigned(prev), unsigned(item.dropped),
+             unsigned(item.errors), unsigned(gaps),
+             static_cast<long long>(intervals ? sum_jitter / intervals : 0),
+             static_cast<long long>(max_jitter), unsigned(uxQueueMessagesWaiting(queue)));
+    LogMemory("stream");
+    max_jitter = sum_jitter = intervals = 0;
+  }
+}
+#endif
 
 }  // namespace
 
@@ -171,6 +247,11 @@ extern "C" void app_main(void) {
   ESP_LOGI(kTag, "Loaded INT8 TFLM flatbuffer (%u bytes, shape=[1,1,%d,%d], classes=%d)",
            model_data_len, kWindowLength, kInputChannels, kNumClasses);
 
+  if (!VerifyModelHash()) {
+    ESP_LOGE(kTag, "Model SHA-256 mismatch");
+    return;
+  }
+  LogMemory("boot");
   const tflite::Model* model = tflite::GetModel(model_data);
   if (model == nullptr || model->version() != TFLITE_SCHEMA_VERSION) {
     ESP_LOGE(kTag, "TFLite schema mismatch (got %lu, expected %d)",
@@ -180,7 +261,7 @@ extern "C" void app_main(void) {
   }
 
   // Strictly register only the 5 TFLM operators used by IMUNet (no AllOpsResolver).
-  tflite::MicroMutableOpResolver<5> resolver;
+  static tflite::MicroMutableOpResolver<5> resolver;
   if (resolver.AddConv2D() != kTfLiteOk ||
       resolver.AddAveragePool2D() != kTfLiteOk ||
       resolver.AddFullyConnected() != kTfLiteOk ||
@@ -190,7 +271,7 @@ extern "C" void app_main(void) {
     return;
   }
 
-  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
+  static tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        kTensorArenaSize);
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     ESP_LOGE(kTag, "AllocateTensors() failed (arena=%u bytes)",
@@ -208,56 +289,18 @@ extern "C" void app_main(void) {
     return;
   }
 
-  if (!RunGoldenParityCheck(interpreter, input, output)) {
-    ESP_LOGE(kTag, "Golden sample parity verification FAILED");
+  if (!VerifyGolden(interpreter, input, output) || !Benchmark(interpreter, input)) {
+    ESP_LOGE(kTag, "Golden parity or benchmark FAILED");
     return;
   }
-  RunLatencyBenchmark(interpreter, input);
-
-#if USE_LIVE_MPU6050
-  esp32_imu::Mpu6050I2c imu;
+  LogMemory("benchmark");
+#ifdef CONFIG_EDGE_LIVE_IMU
   ESP_ERROR_CHECK(imu.Init());
-  ESP_LOGI(kTag, "Live MPU-6050 I2C streaming enabled (SDA=%d, SCL=%d)",
-           MPU6050_I2C_SDA_PIN, MPU6050_I2C_SCL_PIN);
-
-  const float input_scale = input->params.scale;
-  const int32_t input_zp = input->params.zero_point;
-  constexpr TickType_t period = static_cast<TickType_t>(configTICK_RATE_HZ / kSampleRateHz);
-  static_assert(period > 0 && period * kSampleRateHz == configTICK_RATE_HZ,
-                "FreeRTOS tick rate must support the model sample rate exactly");
-  TickType_t wake_time = xTaskGetTickCount();
-  esp32_imu::ImuPreprocessor preprocess;
-
-  while (true) {
-    for (int t = 0; t < kWindowLength;) {
-      vTaskDelayUntil(&wake_time, period);
-      esp32_imu::ImuSample sample{};
-      if (imu.ReadSample(sample) != ESP_OK) {
-        ESP_LOGW(kTag, "MPU-6050 read error at t=%d", t);
-        t = 0;
-        wake_time = xTaskGetTickCount();
-        preprocess = esp32_imu::ImuPreprocessor{};
-        continue;
-      }
-      const float raw_channels[kInputChannels] = {
-          sample.ax, sample.ay, sample.az, sample.gx, sample.gy, sample.gz,
-      };
-      preprocess.Convert(raw_channels, input->data.int8 + t * kInputChannels,
-                         input_scale, input_zp);
-      ++t;
-    }
-
-    const int64_t t0 = esp_timer_get_time();
-    if (interpreter.Invoke() == kTfLiteOk) {
-      const int64_t dt_us = esp_timer_get_time() - t0;
-      const int pred = ArgmaxInt8(output->data.int8, kNumClasses);
-      ESP_LOGI(kTag, "Live prediction=%d (%s) | raw_int8=%d | latency=%lld us",
-               pred, kClassNames[pred],
-               static_cast<int>(output->data.int8[pred]),
-               static_cast<long long>(dt_us));
-    } else {
-      ESP_LOGE(kTag, "Live Invoke() failed");
-    }
+  queue = xQueueCreate(CONFIG_EDGE_QUEUE_DEPTH, sizeof(Reading));
+  if (!queue || xTaskCreate(Infer, "edge_infer", 8192, &interpreter, 4, nullptr) != pdPASS ||
+      xTaskCreate(Acquire, "edge_sample", 4096, nullptr, 6, nullptr) != pdPASS) {
+    ESP_LOGE(kTag, "Stream task allocation failed");
+    abort();
   }
 #endif
 }

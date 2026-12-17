@@ -1,0 +1,2 @@
+*.sh text eol=lf
+examples/esp32_imu/locks/*.lock text eol=lf

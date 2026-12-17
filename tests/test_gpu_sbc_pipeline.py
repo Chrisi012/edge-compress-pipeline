@@ -210,6 +210,21 @@ def test_gpu_sbc_qat_reload_and_onnx_exports(tmp_path: Path) -> None:
     assert fp32_onnx.is_file()
     assert fp16_onnx.is_file()
     assert qdq_onnx.is_file()
+    memory = exp_metrics["hardware"]["resources"]["memory"]
+    assert {"FLOAT", "INT8"} <= set(memory["tensor_dtypes"].values())
+    assert memory["peak_activation_bytes"] > 0
+    assert exp_metrics["hardware"]["resources"]["filename"] == "model_int8_compact_trt_qdq.onnx"
+    for profile in ("qdq", "trt_qdq"):
+        meta = exp_metrics[f"onnx_compact_{profile}"]
+        compact = Path(meta["onnx_path"])
+        assert compact.stat().st_size == meta["onnx_size_bytes"] < meta["original_bytes"]
+        graph = onnx.load(compact)
+        onnx.checker.check_model(graph)
+        assert meta["folded_weights"] == len(cfg["model"]["conv_channels"]) + 1
+        assert sum(t.data_type == onnx.TensorProto.INT8 and len(t.dims) >= 2
+                   for t in graph.graph.initializer) == meta["folded_weights"]
+        if profile == "trt_qdq":
+            _stage4._check_signed_qdq(graph)
     trt = onnx.load(str(exp_dir / "model_int8_trt_qdq.onnx"))
     _stage4._check_signed_qdq(trt)
     assert exp_metrics["onnx_tensorrt_qdq"]["profile"] == "tensorrt_symmetric"

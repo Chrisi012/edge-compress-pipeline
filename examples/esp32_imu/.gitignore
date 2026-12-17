@@ -1,0 +1,9 @@
+/main/model_data.cc
+/main/model_data.h
+/main/test_sample.h
+/main/sensor_params.h
+/sdkconfig
+/sdkconfig.old
+/build*/
+/managed_components/
+/dependencies.lock

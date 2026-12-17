@@ -233,7 +233,7 @@ def test_corrupted_and_unsafe_checkpoints_and_metrics_rejected(tmp_path: Path) -
 
     unsafe_ckpt = mgr.checkpoint_path("unsafe.pth")
     with unsafe_ckpt.open("wb") as handle:
-        pickle.dump({"exploit": _UnsafePicklePayload()}, handle)
+        pickle.dump({"exploit": _UnsafePicklePayload()}, handle, protocol=2)
     with pytest.raises(ValueError, match="Corrupted or unsafe checkpoint"):
         safe_load_checkpoint_payload(unsafe_ckpt)
 
@@ -246,16 +246,6 @@ def test_corrupted_and_unsafe_checkpoints_and_metrics_rejected(tmp_path: Path) -
     list_json.write_text("[1, 2, 3]", encoding="utf-8")
     with pytest.raises(ValueError, match="expected JSON object"):
         mgr.load_metrics("list.json")
-
-    # Symlink escape inside experiment directory must fail on read and write.
-    outside = tmp_path / "outside.txt"
-    outside.write_text("secret", encoding="utf-8")
-    sym_artifact = mgr.experiment_dir / "linked.json"
-    sym_artifact.symlink_to(outside)
-    with pytest.raises(ValueError, match="Refusing symlinked"):
-        mgr.artifact_path("linked.json")
-    with pytest.raises(ValueError, match="Refusing to write through symlinked"):
-        atomic_write_text(sym_artifact, "{}")
 
     # NaN weights, Inf biases, negative BN variance, and unfolded quantized BN keys.
     cfg = _fast_esp32_cfg(tmp_path, name="contract_bad")
@@ -456,12 +446,13 @@ def test_backend_bounds_provenance_and_x86_full_range_qdq_parity(tmp_path: Path)
     stage2.run(cfg, mgr, bundle)
     q_metrics = stage3.run(cfg, mgr, bundle)
 
-    assert q_metrics["weight_code_range"] == [-127, 127]
+    full_range = q_metrics["backend"] == "qnnpack"
+    assert q_metrics["weight_code_range"] == ([-127, 127] if full_range else [-64, 63])
     assert q_metrics["quantization_provenance"]["resolved_backend"] == q_metrics["backend"]
 
     exp_metrics = stage4.run(cfg, mgr, bundle)
     assert exp_metrics["onnx"]["ort_max_diff_steps"] <= 2.5
-    if platform.machine().lower() in {"x86_64", "amd64", "i386", "i686"}:
+    if full_range and platform.machine().lower() in {"x86_64", "amd64", "i386", "i686"}:
         assert exp_metrics["onnx"]["ort_graph_optimization"] == "ORT_ENABLE_BASIC"
 
     ckpt = mgr.load_checkpoint("quantized_qat.pth")
@@ -475,3 +466,21 @@ def test_backend_bounds_provenance_and_x86_full_range_qdq_parity(tmp_path: Path)
     bad_range_ckpt["extra"]["weight_code_range"] = [-1, 1]
     with pytest.raises(ValueError, match="exceed recorded weight_code_range"):
         stage3.load_quantized_model_from_checkpoint(bad_range_ckpt)
+
+
+def test_reject_symlinked_artifacts(tmp_path: Path) -> None:
+    mgr = StageArtifactManager("symlink", tmp_path)
+    # Symlink escape inside experiment directory must fail on read and write.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    sym_artifact = mgr.experiment_dir / "linked.json"
+    try:
+        sym_artifact.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires Windows Developer Mode or privilege")
+        raise
+    with pytest.raises(ValueError, match="Refusing symlinked"):
+        mgr.artifact_path("linked.json")
+    with pytest.raises(ValueError, match="Refusing to write through symlinked"):
+        atomic_write_text(sym_artifact, "{}")

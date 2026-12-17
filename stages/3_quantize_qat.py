@@ -50,6 +50,7 @@ from torch.utils.data import DataLoader
 
 from data import build_dataloaders
 from models import build_model, profile_model
+from models.quant_diagnostics import layer_errors
 from utils.artifacts import StageArtifactManager, file_sha256, validate_checkpoint_contract
 from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
@@ -270,6 +271,7 @@ def calibrate_ptq(
     backend: str = "qnnpack",
     fold_bn: bool = True,
     coverage: dict[str, Any] | None = None,
+    per_channel: bool = False,
 ) -> nn.Module:
     """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
     if fold_bn is not True:
@@ -279,6 +281,14 @@ def calibrate_ptq(
     ptq_model = copy.deepcopy(fp32_model).cpu().eval()
     ptq_model.fuse_model()
     ptq_model.qconfig = build_ptq_qconfig(observer_type, resolved_backend)
+    if per_channel:
+        lo, hi = _weight_bounds(resolved_backend)
+        weights = torch.ao.quantization.PerChannelMinMaxObserver.with_args(
+            dtype=torch.qint8, qscheme=torch.per_channel_symmetric,
+            quant_min=lo, quant_max=hi, ch_axis=0,
+        )
+        for block in ptq_model.blocks:
+            block.conv.qconfig = QConfig(activation=ptq_model.qconfig.activation, weight=weights)
 
     _reset_loader_generator(calibration_loader)
     with warnings.catch_warnings():
@@ -429,6 +439,12 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         prepare(model, inplace=True)
+        # Initialize disposable observers before conversion. Strict loading below
+        # replaces every scale and zero point with the checkpoint values.
+        spatial = ((arch_config["window_length"],) if "window_length" in arch_config
+                   else (arch_config["image_size"],) * 2)
+        with torch.no_grad():
+            model(torch.zeros((1, arch_config["in_channels"], *spatial)))
         int8_model = convert(model, inplace=False)
         try:
             int8_model.load_state_dict(checkpoint["model_state_dict"], strict=True)
@@ -465,6 +481,8 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 3 Conv+BN folding, PTQ comparison, and INT8 QAT."""
     exp_cfg = cfg["experiment"]
@@ -516,6 +534,7 @@ def run(
         )
         return metrics
 
+    score_split = "val" if validation_only else "test"
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
@@ -552,7 +571,7 @@ def run(
         backend=backend,
         fold_bn=fold_bn,
     )
-    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.test_loader, device="cpu")
+    ptq_minmax_eval = evaluate_classifier(ptq_minmax, bundle.val_loader if validation_only else bundle.test_loader, device="cpu")
     minmax_input_scale = float(ptq_minmax.quant.scale.item())
 
     if observer_type == "minmax":
@@ -567,15 +586,15 @@ def run(
             backend=backend,
             fold_bn=fold_bn,
         )
-        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.test_loader, device="cpu")
+        ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.val_loader if validation_only else bundle.test_loader, device="cpu")
     conf_input_scale = float(ptq_configured.quant.scale.item())
 
     ptq_comparison = {
         "minmax_input_scale": minmax_input_scale,
-        "minmax_test_accuracy": float(ptq_minmax_eval["accuracy"]),
+        f"minmax_{score_split}_accuracy": float(ptq_minmax_eval["accuracy"]),
         "configured_observer": observer_type,
         "configured_input_scale": conf_input_scale,
-        "configured_test_accuracy": float(ptq_conf_eval["accuracy"]),
+        f"configured_{score_split}_accuracy": float(ptq_conf_eval["accuracy"]),
         "scale_inflation_ratio": minmax_input_scale / max(conf_input_scale, 1e-12),
     }
 
@@ -672,7 +691,10 @@ def run(
         final_int8_model = ptq_configured
 
     val_final = evaluate_classifier(final_int8_model, bundle.val_loader, device="cpu")
-    test_final = evaluate_classifier(final_int8_model, bundle.test_loader, device="cpu")
+    score = val_final if validation_only else evaluate_classifier(final_int8_model, bundle.test_loader, device="cpu")
+    held_out = {} if validation_only else {
+        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
+    }
     quant_params = extract_quant_params(final_int8_model)
     folded_fp32_sd = extract_folded_fp32_state_dict(final_int8_model)
 
@@ -680,8 +702,7 @@ def run(
         "best_epoch": best_epoch,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
-        "test_accuracy": float(test_final["accuracy"]),
-        "test_loss": float(test_final["loss"]),
+        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
@@ -749,8 +770,7 @@ def run(
         "calibration_coverage": coverage,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
-        "test_accuracy": float(test_final["accuracy"]),
-        "test_loss": float(test_final["loss"]),
+        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "weight_kb_int8_est": profile.weight_kb_int8_est,
@@ -761,18 +781,40 @@ def run(
         "provenance": artifact_mgr.last_saved_provenance,
         "checkpoint_path": str(ckpt_path),
     }
+    if cfg.get("optimization", {}).get("diagnostics", validation_only):
+        diagnostics = {
+            "split": "val",
+            "final_vs_retrained": layer_errors(fp32_model, final_int8_model, bundle.val_loader),
+            "per_tensor_ptq": evaluate_classifier(ptq_configured, bundle.val_loader, device="cpu"),
+        }
+        try:
+            channel_model = calibrate_ptq(
+                fp32_model, bundle.calibration_loader, observer_type, calibration_batches,
+                backend, fold_bn, per_channel=True,
+            )
+            result = evaluate_classifier(channel_model, bundle.val_loader, device="cpu")
+            result["scales_per_conv"] = [
+                len(block.conv.weight().q_per_channel_scales()) for block in channel_model.blocks
+            ]
+            diagnostics["per_channel_ptq"] = dict(status="supported", **result)
+        except (RuntimeError, NotImplementedError) as exc:
+            if "channel" not in str(exc).lower() and "qscheme" not in str(exc).lower():
+                raise
+            diagnostics["per_channel_ptq"] = dict(status="unsupported", reason=str(exc))
+        full_metrics["diagnostics"] = diagnostics
     artifact_mgr.save_metrics(metrics_name, full_metrics)
 
     logger.info(
-        "[Stage 3] PTQ(minmax=%.2f%%, S=%.4f | %s=%.2f%%, S=%.4f, inflation=%.2fx) | Final INT8%s test_acc=%.2f%% | SRAM=%.2f KB",
-        100.0 * ptq_comparison["minmax_test_accuracy"],
+        "[Stage 3] PTQ(minmax=%.2f%%, S=%.4f | %s=%.2f%%, S=%.4f, inflation=%.2fx) | Final INT8%s %s_acc=%.2f%% | SRAM=%.2f KB",
+        100.0 * ptq_comparison[f"minmax_{score_split}_accuracy"],
         minmax_input_scale,
         observer_type,
-        100.0 * ptq_comparison["configured_test_accuracy"],
+        100.0 * ptq_comparison[f"configured_{score_split}_accuracy"],
         conf_input_scale,
         ptq_comparison["scale_inflation_ratio"],
         "+QAT" if qat_enabled else "",
-        100.0 * full_metrics["test_accuracy"],
+        score_split,
+        100.0 * float(score["accuracy"]),
         profile.peak_sram_kb_int8,
     )
     return full_metrics

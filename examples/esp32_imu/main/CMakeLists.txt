@@ -19,7 +19,7 @@ endforeach()
 idf_component_register(
     SRCS "main.cpp" "model_data.cc"
     INCLUDE_DIRS "."
-    REQUIRES driver esp_timer
+    REQUIRES driver esp_timer esp-tflite-micro esp_partition app_update bootloader_support mbedtls
 )
 
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)

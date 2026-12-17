@@ -6,7 +6,9 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from data import build_dataloaders
+from models.deployment import evaluate_deployment
 from utils.artifacts import StageArtifactManager, file_sha256
+from utils.hardware import deployment_name
 
 _BASE_KNOWN_EXPORT_FILES: frozenset[str] = frozenset(
     {
@@ -16,6 +18,8 @@ _BASE_KNOWN_EXPORT_FILES: frozenset[str] = frozenset(
         "model_fp16.onnx",
         "model_int8_qdq.onnx",
         "model_int8_trt_qdq.onnx",
+        "model_int8_compact_qdq.onnx",
+        "model_int8_compact_trt_qdq.onnx",
         "model_data.h",
         "model_data.cc",
         "sensor_params.h",
@@ -67,10 +71,12 @@ def expected_export_filenames(cfg: dict[str, Any]) -> set[str]:
         if bool(stage_cfg.get("export_onnx", True)):
             expected.add("model_fp32.onnx")
             expected.add("model_int8_qdq.onnx")
+            expected.add("model_int8_compact_qdq.onnx")
             if bool(stage_cfg.get("export_onnx_fp16", True)):
                 expected.add("model_fp16.onnx")
             if bool(stage_cfg.get("export_tensorrt_qdq", False)):
                 expected.add("model_int8_trt_qdq.onnx")
+                expected.add("model_int8_compact_trt_qdq.onnx")
         return expected
 
     if bool(stage_cfg.get("export_onnx", True)):
@@ -175,7 +181,7 @@ def verify_export_artifacts(
     if (
         not isinstance(exp_prov, dict)
         or exp_prov.get("stage") != "export_edge"
-        or exp_prov.get("run") != artifact_mgr.run_manifest
+        or not artifact_mgr.matches_run(exp_prov.get("run"))
         or exp_prov.get("stage_sha256") != artifact_mgr.stage_hash("export_edge")
         or exp_prov.get("ancestor_stage_hashes") != expected_ancestors
     ):
@@ -205,4 +211,8 @@ def verify_export_artifacts(
             f"Export provenance mismatch: unexpected stale artifact(s) on disk: {stale_files}. Rerun Stage 4."
         )
 
+    if deployment_name(cfg) in expected_files:
+        metrics["hardware"] = evaluate_deployment(
+            cfg, artifact_mgr.experiment_dir, metrics, bundle.input_shape
+        )
     return metrics
