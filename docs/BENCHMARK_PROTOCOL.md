@@ -54,11 +54,11 @@ For each of the 5 training seeds (`[42, 123, 456, 789, 999]`), data splits remai
 
 ### Validation-Only Model Selection Rule
 - Within every training stage (`0`, `2`, `3`, and `Compact From Scratch`), the checkpoint saved for downstream use is selected strictly by maximum **validation accuracy** (`val_loader`).
-- For each seed, `select_best_candidate_on_validation()` ranks six compressed candidates by budget compliance, validation Macro-F1, validation accuracy and finally smaller Flash footprint. It excludes the baseline and unretrained pruned model. Only after selection do we summarize the winners’ held-out scores across seeds.
+- For each seed, `select_best_candidate_on_validation()` excludes unverified and infeasible deployments before comparing validation Macro-F1, validation accuracy and smaller model files. The original study ranked six compressed arms, including eager controls. Its winners remain historical pending [revalidation](INTEGRITY_GATES.md).
 
 ### EuroSAT validation results
 
-The [five-seed study](../README.md#eurosat-rgb-five-seed-results) used a fixed split with 18,900 train, 2,700 validation, 1,350 calibration and 4,050 test images. The audit found zero exact duplicates and two near-duplicate pairs. Both pairs stayed intact, with zero groups shared across splits. All five selected models met the configured budgets.
+The [five-seed study](../README.md#eurosat-rgb-five-seed-results) used a fixed split with 18,900 train, 2,700 validation, 1,350 calibration and 4,050 test images. The audit found zero exact duplicates and two near-duplicate pairs. Both pairs stayed intact, with zero groups shared across splits. All five historical selections passed the original file and activation checks. Physical resource compliance remains unverified.
 
 | Training seed | Validation winner | Val Macro-F1 (%) | Test accuracy (%) | Test Macro-F1 (%) | KD − CE accuracy (pp) |
 |---|---|---:|---:|---:|---:|

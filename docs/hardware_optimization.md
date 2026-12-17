@@ -24,9 +24,11 @@ Add limits to the existing `target` mapping. The first three are required in all
 
 | Target setting | Objective / measurement key | Default evidence |
 | --- | --- | --- |
-| `flash_budget_kb` | `flash_bytes` | Export file length in bytes |
+| `flash_budget_kb` | `flash_bytes` | Always caps the model file. Also caps the complete firmware image or engine plan when measured. |
 | `sram_budget_kb` | `sram_bytes` | Estimated live buffers, scratch, resident weights where applicable, and reserved bytes |
 | `arena_budget_kb` | `arena_bytes` | Peak live bytes plus available operator workspace as an arena or workspace proxy |
+| `model_budget_kb` | `model_bytes` | Additional file cap. The stricter file limit applies. |
+| `firmware_flash_budget_kb` | `firmware_flash_bytes` | ESP32 application size from telemetry. Missing evidence blocks selection. |
 | `mac_budget` | `macs` | Structural convolution and classifier MACs per input |
 | `latency_budget_ms` | `latency_ms` | Unknown unless measured or a throughput parameter is supplied |
 | `energy_budget_mj` | `energy_mj` | Unknown unless measured or a per-MAC cost is supplied |
@@ -59,6 +61,20 @@ The memory values above illustrate the format. Replace them with board-specific 
 | `infeasible` | At least one value exceeds its limit. |
 
 Both CLIs return exit code 2 when a deployment check fails or the sweep cannot select a candidate. Reports are retained for diagnosis. A sweep continues past rejected candidates.
+
+For ranking, the legacy `flash_bytes` objective means `model_bytes` across all candidates. Use `firmware_flash_bytes` explicitly to rank measured firmware sizes. Checkpoint sizes are for storage accounting. Only structural weight bytes enter weight compression ratios.
+
+## Runtime validation
+
+Host-only rankings are provisional, even with target latency telemetry. To score the deployed runtime, pass `--runtime-validation predictions.json --device-id DEVICE` to a sweep or configure `optimization.runtime_validation` and `optimization.device_id` for an ablation. Supply a JSON object with the following fields.
+
+| Field | Required contents |
+| --- | --- |
+| `target`, `runtime`, `device_id` | Exact target profile and device used for inference |
+| `split`, `split_sha256` | `val` and the sweep's `validation_sha256` or run manifest's `splits.val.sha256` |
+| `records` | Array of unique `artifact_sha256` and `predictions` pairs. Each prediction list contains one integer class ID per validation sample in dataset order. |
+
+The scorer recomputes accuracy and Macro-F1 using local labels. Missing target rows block those exports to avoid mixing host and device scores. Device identity and prediction provenance rely on the operator. Supply resource measurements separately. A new parity policy requires fresh export checks before rescoring.
 
 ## Re-score hardware results
 

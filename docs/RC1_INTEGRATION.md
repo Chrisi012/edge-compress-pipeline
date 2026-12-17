@@ -1,5 +1,7 @@
 # RC1 hardware integration
 
+This page records the original integration. See [current export gates and historical limitations](INTEGRITY_GATES.md) before reusing its evidence.
+
 ## What changed
 
 The integration starts at [main c503a3f](https://github.com/Chrisi012/edge-compress-pipeline/tree/c503a3f). Merge commits `74ba5b6` and `088f8e9` include [#4](https://github.com/Chrisi012/edge-compress-pipeline/pull/4) at `ab8bacb` and [#5](https://github.com/Chrisi012/edge-compress-pipeline/pull/5) at `c52aa60`. Keep both merge commits when merging this branch. Merging the original branches separately would duplicate the integration.
