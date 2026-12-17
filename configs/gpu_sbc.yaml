@@ -130,7 +130,7 @@ stages:
 optimization:
   deployment: compact_trt_qdq
   metric: accuracy
-  objectives: [macs, flash_bytes, sram_bytes]
+  objectives: [macs, model_bytes, sram_bytes]
   require_measured: false
   diagnostics: true
 

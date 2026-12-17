@@ -20,11 +20,11 @@ import matplotlib.pyplot as plt
 from tabulate import tabulate
 
 from data import build_dataloaders
-from eval.runtime import score_export
+from eval.runtime import runtime_score, score_export
 from models.liveness import deployment_memory
 from models.profiler import profile_model
 from stages.export.quality import ExportQualityError
-from utils.artifacts import StageArtifactManager, file_sha256
+from utils.artifacts import StageArtifactManager, file_sha256, split_digest
 from utils.config import load_config, validate_config
 from utils.hardware import BUDGETS, deployment_name, rank_candidates, read_measurements
 from utils.reproducibility import set_deterministic_seed
@@ -121,7 +121,7 @@ def plot_pareto_frontier(report: dict[str, Any], output_path: str | Path) -> Pat
     metric = report["selection"]["metric"]
     dims = [
         ("macs", "Compute · kMAC", 1000),
-        ("flash_bytes", "Model storage · KiB", 1024),
+        ("model_bytes", "Model storage · KiB", 1024),
         ("sram_bytes", "SRAM · KiB", 1024),
     ]
     for name, label in (("latency_ms", "Latency · ms"), ("energy_mj", "Energy · mJ")):
@@ -209,6 +209,8 @@ def _finish(cfg, report, root, manager, plot_path):
     points = report["points"]
     campaign = read_measurements(cfg)
     selection = rank_candidates(points, cfg, campaign)
+    if not selection["selected_id"]:
+        selection["status"] = "no_feasible_solution"
     report["unmatched_measurements"] = sorted(
         set(campaign) - {p["resources"]["sha256"] for p in points}
     )
@@ -251,7 +253,8 @@ def _finish(cfg, report, root, manager, plot_path):
         "Val acc %",
         "Val F1 %",
         "MACs",
-        "ONNX INT8 (KB)" if report["target"] == "gpu_sbc" else "Flash (KB)",
+        "ONNX INT8 (KB)" if report["target"] == "gpu_sbc" else "TFLite model (KiB)",
+        "Firmware (KiB)" if report["target"] == "esp32" else "Engine (KiB)",
         "SRAM KiB",
         "Arena KiB",
         "ms",
@@ -277,7 +280,8 @@ def _finish(cfg, report, root, manager, plot_path):
                 100 * p["validation"]["accuracy"],
                 100 * p["validation"]["macro_f1"],
                 p["macs"],
-                cell("flash_bytes", 1024),
+                cell("model_bytes", 1024),
+                cell("flash_bytes", 1024) if checks["flash_bytes"]["source"] == "measured" else "—",
                 cell("sram_bytes", 1024),
                 cell("arena_bytes", 1024),
                 cell("latency_ms"),
@@ -295,7 +299,7 @@ def _finish(cfg, report, root, manager, plot_path):
         f"{selection['metric']} with costs {', '.join(selection['minimize'])}. "
         f"{evidence}. KB denotes 1024 bytes.\n\n"
         f"0% (FP32 Base) validation accuracy {report['baseline_fp32']['validation_accuracy_pct']:.2f}%. "
-        f"Candidate runtime {runtime}.\n\n{table}\n"
+        f"Candidate runtime {runtime}. Provisional selection: {selection.get('provisional', 'n/a')}.\n\n{table}\n"
     )
     for rejected in report.get("rejected_exports", []):
         md += f"\nRejected ratio {rejected['target_ratio']} — {rejected['reason']}\n"
@@ -350,6 +354,9 @@ def run_pareto_sweep(
             raise ValueError("Incompatible sweep identity")
         if report["seed"] != exp["seed"]:
             raise ValueError("Incompatible sweep seed")
+        bundle = build_dataloaders(cfg)
+        if report.get("validation_sha256") != split_digest(bundle.datasets["val"]):
+            raise ValueError("Incompatible sweep validation split")
         # Reports and candidate folders can move together between hosts.
         adjacent = Path(rescore).parent
         if all((adjacent / p["run_dir"] / "candidate.json").is_file() for p in report["points"]):
@@ -364,7 +371,7 @@ def run_pareto_sweep(
             ) or any(config[key] != cfg[key] for key in ("dataset", "model")):
                 raise ValueError("Incompatible sweep dataset or model")
             if (
-                p["validation"] != saved["validation"]
+                p["validation"].get("host", p["validation"]) != saved["validation"].get("host", saved["validation"])
                 or p["id"] != saved["id"]
                 or any(v != resource[k] for k, v in saved["resources"].items() if k != "memory")
             ):
@@ -375,6 +382,9 @@ def run_pareto_sweep(
                 or file_sha256(path) != resource["sha256"]
             ):
                 raise ValueError("Deployment binary or profile changed")
+            host = saved["validation"].get("host", saved["validation"]).copy()
+            host.pop("missing_target_evidence", None)
+            p["validation"] = runtime_score(cfg, bundle, resource["sha256"], host)
             resource["memory"] = deployment_memory(
                 path, cfg.get("optimization", {}).get("workspace_bytes")
             )
@@ -402,6 +412,7 @@ def run_pareto_sweep(
         experiment=exp["name"],
         target=target,
         split="val",
+        validation_sha256=split_digest(bundle.datasets["val"]),
         round_to=round_to,
         min_channels=min_channels,
         candidate_root=str(root),
@@ -423,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--rescore", type=Path, help="Re-evaluate an existing sweep without training"
     )
+    parser.add_argument("--runtime-validation")
     parser.add_argument("--measurements", help="Target performance JSON file")
     parser.add_argument("--device-id")
     parser.add_argument("--experiment-name")
@@ -442,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     for key, _ in BUDGETS.values():
         if getattr(args, key) is not None:
             cfg["target"][key] = getattr(args, key)
-    for key in ("measurements", "device_id"):
+    for key in ("measurements", "runtime_validation", "device_id"):
         if getattr(args, key):
             cfg.setdefault("optimization", {})[key] = getattr(args, key)
     report = run_pareto_sweep(

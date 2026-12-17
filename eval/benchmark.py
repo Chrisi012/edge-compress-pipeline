@@ -620,6 +620,10 @@ def run(
                 "disk_flash_kb": round(disk_flash_kb, 2),
                 "disk_size_mb": round(disk_flash_kb / 1024.0, 4),
                 "size_source": size_source,
+                "checkpoint_bytes": ckpt_path.stat().st_size,
+                "model_bytes": tflite_path.stat().st_size if size_source == "model_int8.tflite" else None,
+                "weight_bytes": profile.weight_bytes_int8_est if is_quantized else profile.weight_bytes_fp32,
+                "analytical_activation_bytes": int(peak_sram_kb * 1024),
                 "ckpt_disk_kb": round(ckpt_path.stat().st_size / 1024.0, 2),
                 "weight_flash_kb": round(weight_flash_kb, 2),
                 "macs": profile.total_macs,
@@ -665,6 +669,8 @@ def run(
                 continue
             disk_kb = onnx_path.stat().st_size / 1024.0
             qdq = stage_key == "export_onnx_int8_qdq"
+            weight_bytes = (last_profile.weight_bytes_int8_est if qdq
+                            else last_profile.total_params * np_dtype.itemsize)
             signed_path = artifact_mgr.experiment_dir / "model_int8_trt_qdq.onnx"
             onnx_eval = evaluate_onnx_classifier(
                 onnx_path,
@@ -693,8 +699,12 @@ def run(
                     "disk_flash_kb": round(disk_kb, 2),
                     "disk_size_mb": round(disk_kb / 1024.0, 4),
                     "size_source": filename,
-                    "ckpt_disk_kb": round(disk_kb, 2),
-                    "weight_flash_kb": round(disk_kb, 2),
+                    "checkpoint_bytes": None,
+                    "ckpt_disk_kb": None,
+                    "model_bytes": onnx_path.stat().st_size,
+                    "weight_bytes": weight_bytes,
+                    "weight_flash_kb": round(weight_bytes / 1024, 2),
+                    "analytical_activation_bytes": int(peak_kb * 1024),
                     "macs": last_profile.total_macs,
                     "peak_sram_kb": round(peak_kb, 2),
                     "accuracy": round(float(onnx_eval["accuracy"]), 6),
@@ -720,7 +730,7 @@ def run(
             "Params",
             "Disk Size (KB / MB)",
             "MACs",
-            "Peak Mem (KB)",
+            "Analytical activations (KiB)",
             "Test Acc (%)",
             "Macro-F1 (%)",
             "Latency (ms)",
@@ -744,9 +754,9 @@ def run(
             "Stage",
             "Channels",
             "Params",
-            "Disk/Flash (KB)",
+            "File size (KiB)",
             "MACs",
-            "Peak SRAM (KB)",
+            "Analytical activations (KiB)",
             "Test Acc (%)",
             "Macro-F1 (%)",
             "CPU Latency (ms)",
@@ -771,6 +781,11 @@ def run(
     report_json_name = str(bench_cfg.get("report_json", "benchmark_report.json"))
     report_md_name = str(bench_cfg.get("report_markdown", "benchmark_table.md"))
 
+    # Parameter storage is the only common representation across all rows.
+    # Do not divide a training archive by a serialized deployment graph.
+    if records and records[0]["stage_key"] == "train_base":
+        for rec in records:
+            rec["structural_weight_ratio_vs_base"] = records[0]["weight_bytes"] / rec["weight_bytes"]
     report: dict[str, Any] = {
         "experiment": exp_cfg["name"],
         "target": cfg["target"],

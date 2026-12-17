@@ -128,7 +128,7 @@ stages:
 optimization:
   deployment: tflite
   metric: accuracy
-  objectives: [macs, flash_bytes, sram_bytes]
+  objectives: [macs, model_bytes, sram_bytes]
   require_measured: false
   diagnostics: true
 

@@ -268,3 +268,55 @@ def test_configuration_rejects_bad_optimization_contract(change):
     cfg["optimization"].update(change)
     with pytest.raises(ValueError):
         validate_config(cfg)
+
+
+def test_model_limit_and_firmware_limit_are_independent():
+    cfg = profile()
+    res = candidate()["resources"]
+    cfg["target"].update(firmware_flash_budget_kb=2, flash_budget_kb=4)
+    absent = assess(cfg, res, {})
+    assert absent["model_bytes"] == 1024
+    assert absent["firmware_flash_bytes"] is None
+    assert absent["status"] == "unverified"
+    data = {"a" * 64: dict(flash_bytes=2049, sram_bytes=800, arena_bytes=700)}
+    report = assess(cfg, res, data)
+    assert report["status"] == "infeasible"
+    assert report["checks"]["firmware_flash_bytes"]["verdict"] == "fail"
+    assert report["checks"]["model_bytes"]["value"] == 1024
+    assert report["measured_arena_bytes"] == 700 and report["measured_sram_bytes"] == 800
+    data["a" * 64]["flash_bytes"] = 2048
+    assert assess(cfg, res, data)["feasible"]
+    cfg["target"]["flash_budget_kb"] = 1
+    assert not assess(cfg, res, data)["feasible"]
+    cfg["target"].update(flash_budget_kb=4, model_budget_kb=0.5)
+    assert not assess(cfg, res, data)["feasible"]
+
+
+def test_runtime_campaign_recomputes_scores_and_excludes_missing_device_records(tmp_path):
+    from eval.runtime import runtime_score
+    from utils.artifacts import split_digest
+
+    cfg = profile()
+    bundle = sweep.build_dataloaders(cfg)
+    ds = bundle.datasets["val"]
+    path = tmp_path / "validation.json"
+    cfg["optimization"].update(runtime_validation=str(path), device_id="device-a")
+    records = [
+        dict(artifact_sha256="b" * 64, predictions=ds.y.tolist()),
+        dict(artifact_sha256="a" * 64, predictions=((ds.y + 1) % 5).tolist()),
+    ]
+    doc = dict(records=records, split="val", split_sha256=split_digest(ds),
+               target="esp32", runtime="tflm", device_id="device-a")
+    path.write_text(json.dumps(doc))
+    points = [candidate("a", 0.9), candidate("b", 0.8), candidate("c", 1.0)]
+    for point in points:
+        point["validation"] = runtime_score(cfg, bundle, point["resources"]["sha256"], point["validation"])
+    assert rank_candidates(points, cfg, {})["selected_id"] == "b"
+    assert points[1]["validation"]["runtime"] == "tflm"
+    assert points[1]["validation"]["provisional"] is False
+    assert points[2]["compliance"]["status"] == "unverified"
+    for change in (dict(split="test"), dict(split_sha256="0" * 64), dict(device_id="other"),
+                   dict(records=[records[0], records[0]])):
+        path.write_text(json.dumps({**doc, **change}))
+        with pytest.raises(ValueError, match="runtime validation"):
+            runtime_score(cfg, bundle, "a" * 64, {})

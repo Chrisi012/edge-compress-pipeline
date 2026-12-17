@@ -523,6 +523,19 @@ def _normalized_stage_cfg(stage: str, settings: dict[str, Any], cfg: dict[str, A
     return base
 
 
+def split_digest(dataset: Any) -> str:
+    """Identify ordered features, labels and subject IDs without iterating loaders."""
+    digest = hashlib.sha256()
+    for tensor in (dataset.x, dataset.y):
+        array = tensor.detach().cpu().contiguous().numpy()
+        digest.update(str((array.shape, array.dtype)).encode())
+        digest.update(memoryview(array).cast("B"))
+    subjects = getattr(dataset, "subject_ids", None)
+    if subjects is not None:
+        digest.update(_digest(subjects.tolist()).encode())
+    return digest.hexdigest()
+
+
 def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
     """Bind seeds, determinism, target, model, dataset settings, and ordered split data."""
     target = _normalized_target_cfg(cfg["target"])
@@ -531,15 +544,7 @@ def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
         target.pop(key, None)
     splits = {}
     for name, dataset in bundle.datasets.items():
-        digest = hashlib.sha256()
-        for tensor in (dataset.x, dataset.y):
-            array = tensor.detach().cpu().contiguous().numpy()
-            digest.update(str((array.shape, array.dtype)).encode())
-            digest.update(memoryview(array).cast("B"))
-        subjects = getattr(dataset, "subject_ids", None)
-        if subjects is not None:
-            digest.update(_digest(subjects.tolist()).encode())
-        splits[name] = {"samples": len(dataset), "sha256": digest.hexdigest()}
+        splits[name] = {"samples": len(dataset), "sha256": split_digest(dataset)}
     return {
         "seed": int(cfg["experiment"]["seed"]),
         "order_seed": int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"])),

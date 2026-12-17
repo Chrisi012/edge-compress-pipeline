@@ -204,8 +204,8 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, mo
         hw = row["hardware"]
         assert row["within_budgets"] == hw["compliance"]["feasible"]
         assert hw["resources"]["filename"] == "model_int8.tflite"
-        assert hw["resources"]["artifact_bytes"] / 1024 == pytest.approx(row["flash_kb"], abs=0.0001)
-        assert 0.5 <= row["flash_kb"] < base_row["flash_kb"]
+        assert hw["resources"]["artifact_bytes"] == row["model_bytes"] > 512
+        assert base_row["model_bytes"] is None and base_row["checkpoint_bytes"] > 0
 
     # Verify PTQ-only variants skipped QAT epochs while QAT ran with observer isolation.
     runs_dir = out_dir / "ablation_runs" / "seed_42"
@@ -223,7 +223,7 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, mo
         assert litert_info["accuracy_pct"] > 10.0
         assert "LiteRT" in md_text
 
-    assert "| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |" in md_text
+    assert "| Configuration | Params | MACs | File (KiB, kind) | Analytical activations (KiB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |" in md_text
     for cfg_name in expected_configs:
         assert cfg_name in md_text
 
@@ -287,4 +287,4 @@ def test_run_ablation_multi_seed_and_file_source_cli(tmp_path: Path) -> None:
         assert "delta_accuracy_pct_mean" in entry
 
     assert "±" in md_text
-    assert "| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |" in md_text
+    assert "| Configuration | Params | MACs | File (KiB, kind) | Analytical activations (KiB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |" in md_text

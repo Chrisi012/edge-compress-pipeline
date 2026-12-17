@@ -9,6 +9,8 @@ from pathlib import Path
 
 BUDGETS = {
     "flash_bytes": ("flash_budget_kb", 1024),
+    "model_bytes": ("model_budget_kb", 1024),
+    "firmware_flash_bytes": ("firmware_flash_budget_kb", 1024),
     "sram_bytes": ("sram_budget_kb", 1024),
     "arena_bytes": ("arena_budget_kb", 1024),
     "macs": ("mac_budget", 1),
@@ -16,7 +18,7 @@ BUDGETS = {
     "energy_mj": ("energy_budget_mj", 1),
 }
 RUNTIME = {"sram_bytes", "arena_bytes", "latency_ms", "energy_mj", "flash_bytes"}
-DEFAULT_OBJECTIVES = ["macs", "flash_bytes", "sram_bytes"]
+DEFAULT_OBJECTIVES = ["macs", "model_bytes", "sram_bytes"]
 
 
 def _positive(value, key):
@@ -37,6 +39,7 @@ def validate_hardware(cfg: dict) -> None:
         "metric",
         "require_measured",
         "measurements",
+        "runtime_validation",
         "device_id",
         "macs_per_ms",
         "energy_nj_per_mac",
@@ -68,11 +71,15 @@ def validate_hardware(cfg: dict) -> None:
         raise ValueError("Invalid resource objectives")
     if opt.get("metric", "accuracy") not in ("accuracy", "macro_f1"):
         raise ValueError("Invalid validation metric")
-    for key in ("measurements", "device_id"):
+    for key in ("measurements", "runtime_validation", "device_id"):
         if key in opt and (not isinstance(opt[key], str) or not opt[key].strip()):
             raise ValueError(f"Invalid {key}")
-    if "measurements" in opt and "device_id" not in opt:
+    if ("measurements" in opt or "runtime_validation" in opt) and "device_id" not in opt:
         raise ValueError("Hardware measurements require device_id")
+    if target["name"] != "esp32" and (
+        "firmware_flash_budget_kb" in target or "firmware_flash_bytes" in objs
+    ):
+        raise ValueError("Firmware Flash applies only to ESP32")
     export = cfg["stages"]["export_edge"]
     if "trt_qdq" in deployment_name(cfg) and not export.get("export_tensorrt_qdq"):
         raise ValueError("Signed deployment requires export_tensorrt_qdq")
@@ -137,7 +144,10 @@ def validate_campaign(doc: dict, target: dict, device_id: str) -> dict:
 def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
     """Apply inclusive limits, with missing evidence blocking selection."""
     opt, target = cfg.get("optimization", {}), cfg["target"]
-    measured = measurements.get(resource["sha256"], {})
+    measured = dict(measurements.get(resource["sha256"], {}))
+    if target["name"] == "esp32" and "flash_bytes" in measured:
+        # Legacy TFLM telemetry names the entire application image flash_bytes.
+        measured["firmware_flash_bytes"] = measured["flash_bytes"]
     macs = resource["macs"]
     arena = resource["memory"]["peak_with_workspace_bytes"]
     resident = 0
@@ -147,6 +157,7 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
     estimates = dict(
         macs=macs,
         flash_bytes=resource["artifact_bytes"],
+        model_bytes=resource["artifact_bytes"],
         arena_bytes=arena,
         sram_bytes=arena + resident + reserved,
     )
@@ -171,6 +182,10 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
     checks = {}
     for name, (key, unit) in BUDGETS.items():
         limit = target[key] * unit if key in target else None
+        if name == "model_bytes" and "flash_budget_kb" in target:
+            # A measured plan must never exempt an oversized model file.
+            limit = min(limit or math.inf, target["flash_budget_kb"] * 1024)
+            required.add(name)
         value = values.get(name)
         source = (
             "measured"
@@ -178,7 +193,7 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
             else "structural"
             if name == "macs"
             else "file_size"
-            if name == "flash_bytes"
+            if name in ("model_bytes", "flash_bytes")
             else "estimated"
             if value is not None
             else "missing"
@@ -205,6 +220,11 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
         else "estimated_feasible"
     )
     return dict(
+        model_bytes=resource["artifact_bytes"],
+        firmware_flash_bytes=measured.get("firmware_flash_bytes"),
+        engine_plan_bytes=measured.get("flash_bytes") if target["name"] == "gpu_sbc" else None,
+        measured_arena_bytes=measured.get("arena_bytes"),
+        measured_sram_bytes=measured.get("sram_bytes"),
         status=status,
         feasible=status in ("estimated_feasible", "measured_feasible"),
         checks=checks,
@@ -218,9 +238,16 @@ def rank_candidates(points: list[dict], cfg: dict, measurements: dict) -> dict:
     opt = cfg.get("optimization", {})
     metric = opt.get("metric", "accuracy")
     objectives = opt.get("objectives", DEFAULT_OBJECTIVES)
+    # Rank file sizes against file sizes. A whole plan or firmware image is
+    # a distinct cost, and must not replace a missing file measurement.
+    objectives = list(dict.fromkeys("model_bytes" if k == "flash_bytes" else k for k in objectives))
     remaining = {}
     for p in points:
         p["compliance"] = assess(cfg, p["resources"], measurements)
+        if p["validation"].get("missing_target_evidence"):
+            p["compliance"].update(feasible=False, reason="missing_runtime_validation")
+            if p["compliance"]["status"] != "infeasible":
+                p["compliance"]["status"] = "unverified"
         p["rank"] = None
         if not p["compliance"]["feasible"]:
             continue

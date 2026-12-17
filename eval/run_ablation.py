@@ -340,7 +340,10 @@ def _make_row(
         "params": int(params),
         "macs": int(macs),
         "hardware": hardware,
-        "flash_kb": round(hardware["resources"]["artifact_bytes"] / 1024, 4),
+        "checkpoint_bytes": hardware["resources"].get("checkpoint_bytes"),
+        "model_bytes": hardware["resources"].get("model_bytes"),
+        "file_kb": round(hardware["resources"]["artifact_bytes"] / 1024, 4),
+        "file_kind": hardware["resources"]["representation"],
         "peak_sram_kb": round(float(peak_sram_kb), 4),
         "within_budgets": hardware["compliance"]["feasible"],
         "val_accuracy_pct": round(val_acc, 4),
@@ -693,6 +696,10 @@ def _run_single_seed_ablation(
             path = q_mgr.experiment_dir / hardware["resources"]["filename"]
             exports[label] = path
             q_val_diag = score_export(seed_cfg, data_bundle, path, split="val", eager=q_model)
+            if (q_val_diag.get("missing_target_evidence")
+                    and hardware["compliance"]["status"] != "infeasible"):
+                hardware["compliance"].update(status="unverified", feasible=False,
+                                              reason="missing_runtime_validation")
         t_exp = time.perf_counter() - t_exp0
         q_gflops = _estimate_train_gflops(q_profile.total_macs, train_samples, q_epochs)
 
@@ -721,7 +728,7 @@ def _run_single_seed_ablation(
             "configuration": r["configuration"],
             "val_accuracy_pct": r["val_accuracy_pct"],
             "val_macro_f1_pct": r["val_macro_f1_pct"],
-            "flash_kb": r["flash_kb"],
+            "flash_kb": r["model_bytes"] / 1024 if r["model_bytes"] else None,
             "peak_sram_kb": r["peak_sram_kb"],
             "hardware": r["hardware"],
             "runtime": r.get("validation_runtime", {}).get("runtime", "pytorch_cpu"),
@@ -798,7 +805,7 @@ def _aggregate_ablation_rows(
     metric_fields = (
         ("params", "params"),
         ("macs", "macs"),
-        ("flash_kb", "flash_kb"),
+        ("file_kb", "file_kb"),
         ("peak_sram_kb", "peak_sram_kb"),
         ("val_accuracy_pct", "val_accuracy_pct"),
         ("val_macro_f1_pct", "val_macro_f1_pct"),
@@ -816,8 +823,12 @@ def _aggregate_ablation_rows(
 
     for idx in range(num_rows):
         config_name = per_seed_results[0]["rows"][idx]["configuration"]
-        entry: dict[str, Any] = {"configuration": config_name}
+        kinds = {seed["rows"][idx]["file_kind"] for seed in per_seed_results}
+        entry = {"configuration": config_name, "file_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed"}
         for src_key, dst_prefix in metric_fields:
+            if src_key == "file_kb" and len(kinds) > 1:
+                entry["file_kb_mean"] = entry["file_kb_std"] = None
+                continue
             vals = [seed_res["rows"][idx][src_key] for seed_res in per_seed_results]
             stat = summarize_metric(vals, confidence=0.95)
             entry[f"{dst_prefix}_mean"] = stat["mean"]
@@ -911,7 +922,7 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
         dtype=np.float64,
     )
     cum_times = np.asarray([row["cumulative_time_sec_mean"] for row in summary], dtype=np.float64)
-    flash_kbs = np.asarray([row["flash_kb_mean"] for row in summary], dtype=np.float64)
+    kmacs = np.asarray([row["macs_mean"] / 1000 for row in summary], dtype=np.float64)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.8), dpi=180)
     y_pos = np.arange(len(names))
@@ -949,7 +960,7 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
     ax1.grid(axis="x", linestyle=":", alpha=0.5)
     ax1.legend(loc="lower left", fontsize=8)
 
-    # Panel 2: Held-out Macro-F1 vs Artifact Footprint (bubble size proportional to cum train time)
+    # Panel 2: Held-out Macro-F1 vs structural MACs (bubble size proportional to cum train time)
     colors = [
         "#64748b" if "Baseline" in n
         else "#dc2626" if "Structured Pruning" in n
@@ -960,14 +971,14 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
         for n in names
     ]
     sizes = 90.0 + 260.0 * (cum_times / max(float(np.max(cum_times)), 1e-6))
-    ax2.scatter(flash_kbs, f1_means, s=sizes, c=colors, alpha=0.88, edgecolors="#0f172a", linewidth=0.9, zorder=3)
+    ax2.scatter(kmacs, f1_means, s=sizes, c=colors, alpha=0.88, edgecolors="#0f172a", linewidth=0.9, zorder=3)
 
     # Sort points by (x, y) to assign deterministic non-overlapping annotation offsets
-    order = sorted(range(len(names)), key=lambda i: (round(float(flash_kbs[i]), 1), float(f1_means[i])))
-    x_span = max(float(np.max(flash_kbs) - np.min(flash_kbs)), 1.0)
+    order = sorted(range(len(names)), key=lambda i: (round(float(kmacs[i]), 1), float(f1_means[i])))
+    x_span = max(float(np.max(kmacs) - np.min(kmacs)), 1.0)
     y_min = max(0.0, float(np.min(f1_means)) - 10.0)
     y_max = min(105.0, float(np.max(f1_means)) + 9.0)
-    ax2.set_xlim(max(0.0, float(np.min(flash_kbs)) - 0.12 * x_span), float(np.max(flash_kbs)) + 0.30 * x_span)
+    ax2.set_xlim(max(0.0, float(np.min(kmacs)) - 0.12 * x_span), float(np.max(kmacs)) + 0.30 * x_span)
     ax2.set_ylim(y_min, y_max)
 
     cluster_counts: dict[int, int] = {}
@@ -981,17 +992,17 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
             .replace("+ QAT INT8", "QAT INT8")
             .replace("+ Structured Pruning", "Pruned")
         )
-        bucket = int(round(float(flash_kbs[idx]) / max(x_span * 0.08, 1.0)))
+        bucket = int(round(float(kmacs[idx]) / max(x_span * 0.08, 1.0)))
         rank = cluster_counts.get(bucket, 0)
         cluster_counts[bucket] = rank + 1
 
-        if float(flash_kbs[idx]) >= float(np.max(flash_kbs)) - 0.05 * x_span:
+        if float(kmacs[idx]) >= float(np.max(kmacs)) - 0.05 * x_span:
             offset = (-12, -24)
             ha = "right"
         elif "Pruned" in short_lbl:
             offset = (12, 4)
             ha = "left"
-        elif float(flash_kbs[idx]) <= float(np.min(flash_kbs)) + 0.08 * x_span:
+        elif float(kmacs[idx]) <= float(np.min(kmacs)) + 0.08 * x_span:
             left_slots = [(8, -56), (10, -28), (12, 16), (12, 36)]
             offset = left_slots[rank % len(left_slots)]
             ha = "left"
@@ -1002,7 +1013,7 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
 
         ax2.annotate(
             f"{short_lbl} ({f1_means[idx]:.1f}%, {cum_times[idx]:.0f}s)",
-            (flash_kbs[idx], f1_means[idx]),
+            (kmacs[idx], f1_means[idx]),
             textcoords="offset points",
             xytext=offset,
             ha=ha,
@@ -1012,9 +1023,9 @@ def plot_ablation_results(report: dict[str, Any], output_path: Path) -> Path:
             bbox={"boxstyle": "round,pad=0.18", "fc": "white", "ec": "none", "alpha": 0.85},
             zorder=4,
         )
-    ax2.set_xlabel("Deployed / Checkpoint Footprint (KB)")
+    ax2.set_xlabel("Structural compute (kMACs)")
     ax2.set_ylabel("Held-Out Test Macro-F1 (%)")
-    ax2.set_title("Macro-F1 vs. Footprint (Marker Area ∝ Cum. Training Time)")
+    ax2.set_title("Macro-F1 vs. Compute (Marker Area ∝ Cum. Training Time)")
     ax2.grid(True, linestyle=":", alpha=0.5)
 
     fig.tight_layout()
@@ -1049,7 +1060,7 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |",
+            "| Configuration | Params | MACs | File (KiB, kind) | Analytical activations (KiB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
@@ -1067,10 +1078,10 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 if row["macs_std"] == 0.0
                 else f"{row['macs_mean']:,.1f} ± {row['macs_std']:,.1f}"
             )
-            flash_str = (
-                f"{row['flash_kb_mean']:.2f}"
-                if row["flash_kb_std"] == 0.0
-                else f"{row['flash_kb_mean']:.2f} ± {row['flash_kb_std']:.2f}"
+            flash_str = "n/a" if row["file_kind"] == "mixed" else (
+                f"{row['file_kb_mean']:.2f}"
+                if row["file_kb_std"] == 0.0
+                else f"{row['file_kb_mean']:.2f} ± {row['file_kb_std']:.2f}"
             )
             sram_str = (
                 f"{row['peak_sram_kb_mean']:.2f}"
@@ -1086,12 +1097,13 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
         else:
             params_str = f"{int(round(row['params_mean'])):,}"
             macs_str = f"{int(round(row['macs_mean'])):,}"
-            flash_str = f"{row['flash_kb_mean']:.2f}"
+            flash_str = f"{row['file_kb_mean']:.2f}"
             sram_str = f"{row['peak_sram_kb_mean']:.2f}"
             acc_str = f"{row['accuracy_pct_mean']:.2f}"
             f1_str = f"{row['macro_f1_pct_mean']:.2f}"
             delta_str = "0.00%" if name == "Baseline FP32" else f"{row['delta_accuracy_pct_mean']:+.2f}%"
 
+        flash_str = "n/a" if row["file_kind"] == "mixed" else f"{flash_str} ({row['file_kind']})"
         lines.append(
             f"| {name} | {params_str} | {macs_str} | {flash_str} | {sram_str} | "
             f"{acc_str} | {f1_str} | {delta_str} |"
@@ -1153,6 +1165,7 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 "## Validation-Only Model Selection & Independent Held-Out Test Evaluation",
                 "",
                 f"- **Selection rule**: `{val_sel['selection_criterion']}` (strictly on `val` split)",
+                f"- **Provisional host selection**: {val_sel['provisional']}",
                 f"- **Selected per seed**: `{val_sel['selected_counts']}`",
                 f"- **Held-out Test Accuracy of validation-selected winners**: "
                 f"`{val_sel['held_out_test_accuracy_pct']['mean']:.2f} ± {val_sel['held_out_test_accuracy_pct']['std']:.2f}%`",
@@ -1280,6 +1293,7 @@ def run_ablation(
 
     val_selection_summary = {
         "selection_split": "val",
+        "provisional": any(s["validation_selection"]["provisional"] for s in per_seed_list),
         "selection_criterion": per_seed_list[0]["validation_selection"]["selection_criterion"],
         "selected_counts": selected_counts,
         "held_out_test_accuracy_pct": summarize_metric(
@@ -1291,6 +1305,7 @@ def run_ablation(
     }
 
     report: dict[str, Any] = {
+        "outcome": "selected",
         "experiment": exp_name,
         "target": target,
         "config_path": str(config_path),
