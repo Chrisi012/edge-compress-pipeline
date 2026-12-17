@@ -15,7 +15,7 @@ from typing import Any
 
 from data import build_dataloaders
 from stages import STAGE_MODULES, STAGE_ORDER
-from stages.export import has_any_export_artifacts_on_disk, verify_export_artifacts
+from stages.export import has_any_export_artifacts_on_disk
 from utils.artifacts import StageArtifactManager
 from utils.config import load_config, validate_config
 from utils.reproducibility import set_deterministic_seed
@@ -133,8 +133,6 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
                             f"Stale orphaned metrics '{metrics_name}' found without checkpoint "
                             f"'{ckpt_name}'. Rerun or clean stage '{stage_name}'."
                         )
-                elif has_any_export_artifacts_on_disk(cfg, artifact_mgr):
-                    verify_export_artifacts(cfg, artifact_mgr, data_bundle=bundle)
             logger.info(
                 "[SKIP] Stage '%s' disabled | resolved checkpoint: %s",
                 stage_name,
@@ -144,6 +142,10 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
                 "status": "skipped",
                 "resolved_checkpoint": str(resolved_ckpt) if resolved_ckpt else None,
             }
+            if (not dry_run and stage_name == "export_edge"
+                    and has_any_export_artifacts_on_disk(cfg, artifact_mgr)):
+                module = importlib.import_module(STAGE_MODULES[stage_name])
+                summary["stages"][stage_name]["result"] = module.run(cfg, artifact_mgr, bundle)
             continue
 
         if dry_run:
@@ -168,6 +170,11 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
             "status": "completed",
             "result": stage_result,
         }
+
+    deployment = summary["stages"]["export_edge"].get("result", {}).get("hardware")
+    if deployment:
+        summary["hardware"] = deployment["compliance"]
+        logger.info("Hardware compliance: %s", summary["hardware"]["status"])
 
     benchmark_cfg = cfg.get("benchmark", {})
     if benchmark_cfg.get("enabled", False):
@@ -195,8 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.experiment_name:
         cfg["experiment"]["name"] = args.experiment_name
     validate_config(cfg)
-    run_pipeline(cfg, dry_run=args.dry_run)
-    return 0
+    summary = run_pipeline(cfg, dry_run=args.dry_run)
+    return 0 if summary.get("hardware", {}).get("feasible", True) else 2
 
 
 if __name__ == "__main__":

@@ -206,6 +206,15 @@ edge-compress-pipeline/
 └── requirements.txt
 ```
 
+## Hardware-aware optimization
+
+Run `python -m eval.pareto_sweep --config configs/imu_esp32.yaml` or use `configs/gpu_sbc.yaml` to search structured pruning ratios. Each candidate gets a separate directory, a validation score and an assessment against the target limits. The sweep ranks eligible models by non-dominated sorting and saves the selected artifact path, SHA-256, full fronts and reasons for rejection. The test set is excluded from selection.
+
+- [Configure limits, objectives and measured hardware results](docs/hardware_optimization.md)
+- [Review the UCI-HAR and EuroSAT optimization results and plots](docs/optimization_results.md)
+
+Stage 4 writes `hardware_report.json` with file size, theoretical weight storage, live activation memory, workspace assumptions and supplied device measurements. A required cost without evidence blocks selection. Use `--rescore` to apply new limits or import board results without retraining. The vision profiles default to compact signed QDQ for search and retain the original ONNX exports.
+
 ## Hardware Target Profiles
 
 | Profile | Target Hardware | Model / Runtime | Status |

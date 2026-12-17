@@ -16,6 +16,8 @@ _BASE_KNOWN_EXPORT_FILES: frozenset[str] = frozenset(
         "model_fp16.onnx",
         "model_int8_qdq.onnx",
         "model_int8_trt_qdq.onnx",
+        "model_int8_compact_qdq.onnx",
+        "model_int8_compact_trt_qdq.onnx",
         "model_data.h",
         "model_data.cc",
         "sensor_params.h",
@@ -67,10 +69,12 @@ def expected_export_filenames(cfg: dict[str, Any]) -> set[str]:
         if bool(stage_cfg.get("export_onnx", True)):
             expected.add("model_fp32.onnx")
             expected.add("model_int8_qdq.onnx")
+            expected.add("model_int8_compact_qdq.onnx")
             if bool(stage_cfg.get("export_onnx_fp16", True)):
                 expected.add("model_fp16.onnx")
             if bool(stage_cfg.get("export_tensorrt_qdq", False)):
                 expected.add("model_int8_trt_qdq.onnx")
+                expected.add("model_int8_compact_trt_qdq.onnx")
         return expected
 
     if bool(stage_cfg.get("export_onnx", True)):

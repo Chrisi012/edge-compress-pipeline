@@ -87,6 +87,8 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 2 recovery fine-tuning with optional Knowledge Distillation."""
     exp_cfg = cfg["experiment"]
@@ -138,6 +140,7 @@ def run(
         )
         return metrics
 
+    score_split = "val" if validation_only else "test"
     set_deterministic_seed(seed=seed, deterministic=deterministic)
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
@@ -149,7 +152,7 @@ def run(
         )
     student_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location=device)
     student = load_model_from_checkpoint(student_ckpt, device=device)
-    pre_retrain_test = evaluate_classifier(student, bundle.test_loader, device=device)
+    pre_retrain_score = evaluate_classifier(student, bundle.val_loader if validation_only else bundle.test_loader, device=device)
 
     kd_cfg = stage_cfg.get("distillation", {})
     kd_enabled = bool(kd_cfg.get("enabled", True))
@@ -251,7 +254,10 @@ def run(
 
     student.load_state_dict(best_state_dict)
     val_final = evaluate_classifier(student, bundle.val_loader, device=device)
-    test_final = evaluate_classifier(student, bundle.test_loader, device=device)
+    score = val_final if validation_only else evaluate_classifier(student, bundle.test_loader, device=device)
+    held_out = {} if validation_only else {
+        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
+    }
     profile = profile_model(student, input_shape=bundle.input_shape)
     arch_config = student.export_architecture_config()
 
@@ -259,9 +265,8 @@ def run(
         "best_epoch": best_epoch,
         "best_val_accuracy": float(val_final["accuracy"]),
         "best_val_loss": float(val_final["loss"]),
-        "test_accuracy": float(test_final["accuracy"]),
-        "test_loss": float(test_final["loss"]),
-        "pre_retrain_test_accuracy": float(pre_retrain_test["accuracy"]),
+        **held_out,
+        f"pre_retrain_{score_split}_accuracy": float(pre_retrain_score["accuracy"]),
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
@@ -305,12 +310,11 @@ def run(
         "temperature": temperature,
         "epochs": epochs,
         "best_epoch": best_epoch,
-        "pre_retrain_test_accuracy": float(pre_retrain_test["accuracy"]),
+        f"pre_retrain_{score_split}_accuracy": float(pre_retrain_score["accuracy"]),
         "best_val_accuracy": float(val_final["accuracy"]),
         "best_val_loss": float(val_final["loss"]),
-        "test_accuracy": float(test_final["accuracy"]),
-        "test_loss": float(test_final["loss"]),
-        "accuracy_recovery": float(test_final["accuracy"]) - float(pre_retrain_test["accuracy"]),
+        **held_out,
+        "accuracy_recovery": float(score["accuracy"]) - float(pre_retrain_score["accuracy"]),
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "weight_kb_fp32": profile.weight_kb_fp32,
@@ -329,8 +333,8 @@ def run(
         "+KD" if (kd_enabled and alpha > 0.0) else "",
         best_epoch,
         epochs,
-        100.0 * float(pre_retrain_test["accuracy"]),
-        100.0 * float(test_final["accuracy"]),
+        100.0 * float(pre_retrain_score["accuracy"]),
+        100.0 * float(score["accuracy"]),
         profile.total_params,
         profile.total_macs,
     )

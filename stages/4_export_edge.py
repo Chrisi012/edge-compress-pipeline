@@ -24,9 +24,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import onnx
 import torch
 
 from data import build_dataloaders
+from models.compact_qdq import compact_qdq
+from models.deployment import evaluate_deployment
 from stages.export import (
     FoldedFP32VisionNet,
     FoldedQDQIMUNet,
@@ -132,12 +135,12 @@ def _resolve_fp32_folded_state(
     }
 
 
-def _collect_eval_inputs(data_bundle: Any, max_samples: int) -> torch.Tensor | None:
-    """Collect up to ``max_samples`` real test inputs for ONNX/LiteRT export parity checks."""
+def _collect_eval_inputs(data_bundle: Any, max_samples: int, split: str = "test") -> torch.Tensor | None:
+    """Collect up to ``max_samples`` real inputs from the requested split for ONNX/LiteRT export parity checks."""
     datasets = getattr(data_bundle, "datasets", None)
-    if not isinstance(datasets, dict) or "test" not in datasets:
+    if not isinstance(datasets, dict) or split not in datasets:
         return None
-    test_ds = datasets["test"]
+    test_ds = datasets[split]
     if len(test_ds) == 0:
         return None
     count = min(len(test_ds), max_samples)
@@ -165,14 +168,23 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 4 target-aware edge export (TFLM for ESP32 or ONNX for GPU SBC)."""
     stage_cfg = cfg["stages"]["export_edge"]
     metrics_name = str(stage_cfg["metrics_name"])
     enabled = bool(stage_cfg.get("enabled", True))
 
+    sample_split = "val" if validation_only else "test"
     if not enabled:
+        data_bundle = data_bundle or build_dataloaders(cfg)
         metrics = verify_export_artifacts(cfg, artifact_mgr, data_bundle=data_bundle)
+        if "hardware" in metrics:
+            metrics["hardware"] = evaluate_deployment(
+                cfg, artifact_mgr.experiment_dir, metrics, data_bundle.input_shape
+            )
+            artifact_mgr.save_metrics("hardware_report.json", metrics["hardware"])
         logger.info("[Stage 4] Verified existing export metrics '%s'", metrics_name)
         return metrics
 
@@ -196,7 +208,7 @@ def run(
     extra = ckpt.get("extra", {})
 
     thresholds = resolve_parity_thresholds(cfg)
-    eval_inputs = _collect_eval_inputs(data_bundle, thresholds.eval_samples)
+    eval_inputs = _collect_eval_inputs(data_bundle, thresholds.eval_samples, sample_split)
     seed = int(cfg["experiment"]["seed"])
     flash_budget_kb = float(cfg["target"]["flash_budget_kb"])
     arena_budget_kb = float(cfg["target"]["arena_budget_kb"])
@@ -217,6 +229,7 @@ def run(
         "source_sha256": source_sha,
         "arch_config": arch_config,
         "parity_thresholds": thresholds.to_dict(),
+        "evaluation_split": sample_split,
     }
 
     expected_files = expected_export_filenames(cfg)
@@ -274,11 +287,6 @@ def run(
                     seed=seed,
                     thresholds=thresholds,
                 )
-                if qdq_info["onnx_size_kb"] > flash_budget_kb:
-                    raise ValueError(
-                        f"Exported INT8 QDQ ONNX ({qdq_info['onnx_size_kb']:.2f} KB) exceeds "
-                        f"target.flash_budget_kb ({flash_budget_kb:.2f} KB)"
-                    )
                 staged_files.append((tmp_qdq, final_targets["model_int8_qdq.onnx"]))
 
                 if stage_cfg.get("export_tensorrt_qdq", False):
@@ -298,6 +306,16 @@ def run(
 
                 export_metrics["onnx_int8_qdq"] = qdq_info
                 export_metrics["onnx"] = qdq_info
+                for mode in ("qdq", "trt_qdq"):
+                    filename = f"model_int8_compact_{mode}.onnx"
+                    if filename not in expected_files:
+                        continue
+                    dest = tmp_dir / filename
+                    info = compact_qdq(tmp_dir / f"model_int8_{mode}.onnx", dest)
+                    if mode == "trt_qdq":
+                        _check_signed_qdq(onnx.load(dest))
+                    export_metrics[f"onnx_compact_{mode}"] = info
+                    staged_files.append((dest, final_targets[filename]))
 
             logger.info(
                 "[Stage 4] GPU/SBC export complete | FP32 ONNX=%.2f KB | FP16 ONNX=%.2f KB | INT8 QDQ ONNX=%.2f KB (TFLite/C-array skipped)",
@@ -352,12 +370,12 @@ def run(
                 )
                 tflite_kb = len(tflite_bytes) / 1024.0
                 peak_sram_kb = float(tfl_parity["peak_adjacent_int8_bytes"]) / 1024.0
-                if tflite_kb > flash_budget_kb:
+                if not validation_only and tflite_kb > flash_budget_kb:
                     raise ValueError(
                         f"Exported TFLite size ({tflite_kb:.2f} KB) exceeds "
                         f"target.flash_budget_kb ({flash_budget_kb:.2f} KB)"
                     )
-                if peak_sram_kb > arena_budget_kb:
+                if not validation_only and peak_sram_kb > arena_budget_kb:
                     raise ValueError(
                         f"Exported TFLite peak adjacent tensor footprint ({peak_sram_kb:.2f} KB) "
                         f"exceeds target.arena_budget_kb ({arena_budget_kb:.2f} KB)"
@@ -408,9 +426,9 @@ def run(
 
                 # Use only the verified split. A fabricated or cherry-picked window
                 # would invalidate the firmware reference.
-                test_ds = data_bundle.datasets["test"]
+                test_ds = data_bundle.datasets[sample_split]
                 if not len(test_ds):
-                    raise ValueError("Firmware export requires a non-empty test split")
+                    raise ValueError("Firmware export requires a non-empty sample split")
                 golden_window, golden_label = test_ds[0]
                 tmp_sensor_params = tmp_dir / "sensor_params.h"
                 tmp_test_sample = tmp_dir / "test_sample.h"
@@ -433,6 +451,7 @@ def run(
                     quant_params=quant_params,
                 )
                 export_metrics["sensor_params"] = sensor_params_info
+                test_sample_info["split"] = sample_split
                 export_metrics["test_sample"] = test_sample_info
                 staged_files.append((tmp_sensor_params, final_targets["sensor_params.h"]))
                 staged_files.append((tmp_test_sample, final_targets["test_sample.h"]))
@@ -444,6 +463,15 @@ def run(
                 export_metrics.get("c_array", {}).get("c_array_bytes", 0),
             )
 
+        export_metrics["artifact_sha256"] = {
+            staged.name: file_sha256(staged) for staged, _ in staged_files
+        }
+        if "onnx_int8_qdq" in export_metrics or "tflite" in export_metrics:
+            hardware = evaluate_deployment(cfg, tmp_dir, export_metrics, data_bundle.input_shape)
+            export_metrics["hardware"] = hardware
+            if (not validation_only and target_name == "gpu_sbc"
+                    and hardware["compliance"]["checks"]["flash_bytes"]["verdict"] == "fail"):
+                raise ValueError(f"Selected ONNX exceeds target.flash_budget_kb ({flash_budget_kb} KB)")
         for staged_path, final_path in staged_files:
             os.replace(staged_path, final_path)
         _rewrite_promoted_paths(export_metrics, artifact_mgr)
@@ -460,12 +488,7 @@ def run(
         "source_checkpoint": ckpt_path.name,
         "source_sha256": source_sha,
     }
-    export_metrics["artifact_sha256"] = {
-        Path(item[key]).name: file_sha256(artifact_mgr.artifact_path(Path(item[key]).name))
-        for item in export_metrics.values()
-        if isinstance(item, dict)
-        for key in _PATH_KEYS
-        if key in item
-    }
+    if "hardware" in export_metrics:
+        artifact_mgr.save_metrics("hardware_report.json", export_metrics["hardware"])
     artifact_mgr.save_metrics(metrics_name, export_metrics)
     return export_metrics
