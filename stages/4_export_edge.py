@@ -36,6 +36,7 @@ import torch.nn as nn
 from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
 from data import build_dataloaders
+from models.compact_qdq import compact_qdq
 from models.deployment import evaluate_deployment
 from models.imu_net import compute_conv1d_output_length
 from utils.artifacts import StageArtifactManager, file_sha256
@@ -1663,6 +1664,14 @@ def run(
                 )
             export_metrics["onnx_int8_qdq"] = qdq_info
             export_metrics["onnx"] = qdq_info
+            for profile in ("qdq", "trt_qdq"):
+                if profile == "trt_qdq" and "onnx_tensorrt_qdq" not in export_metrics:
+                    continue
+                dest = exp_dir / f"model_int8_compact_{profile}.onnx"
+                info = compact_qdq(exp_dir / f"model_int8_{profile}.onnx", dest)
+                if profile == "trt_qdq":
+                    _check_signed_qdq(onnx.load(dest))
+                export_metrics[f"onnx_compact_{profile}"] = info
 
         logger.info(
             "[Stage 4] GPU/SBC export complete | FP32 ONNX=%.2f KB | FP16 ONNX=%.2f KB | INT8 QDQ ONNX=%.2f KB (TFLite/C-array skipped)",

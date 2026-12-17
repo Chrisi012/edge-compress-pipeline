@@ -50,6 +50,7 @@ from torch.utils.data import DataLoader
 
 from data import build_dataloaders
 from models import build_model, profile_model
+from models.quant_diagnostics import layer_errors
 from utils.artifacts import StageArtifactManager, validate_checkpoint_contract
 from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
@@ -224,6 +225,7 @@ def calibrate_ptq(
     backend: str = "qnnpack",
     fold_bn: bool = True,
     coverage: dict[str, Any] | None = None,
+    per_channel: bool = False,
 ) -> nn.Module:
     """Fold Conv+BN, observe calibration activations, and convert to INT8 PTQ."""
     resolved_backend = resolve_quantization_backend(backend)
@@ -232,6 +234,14 @@ def calibrate_ptq(
     if fold_bn:
         ptq_model.fuse_model()
     ptq_model.qconfig = build_ptq_qconfig(observer_type, resolved_backend)
+    if per_channel:
+        lo, hi = _weight_bounds(resolved_backend)
+        weights = torch.ao.quantization.PerChannelMinMaxObserver.with_args(
+            dtype=torch.qint8, qscheme=torch.per_channel_symmetric,
+            quant_min=lo, quant_max=hi, ch_axis=0,
+        )
+        for block in ptq_model.blocks:
+            block.conv.qconfig = QConfig(activation=ptq_model.qconfig.activation, weight=weights)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
@@ -630,6 +640,27 @@ def run(
         "quant_params": quant_params,
         "checkpoint_path": str(ckpt_path),
     }
+    if cfg.get("optimization", {}).get("diagnostics", validation_only):
+        diagnostics = {
+            "split": "val",
+            "final_vs_retrained": layer_errors(fp32_model, final_int8_model, bundle.val_loader),
+            "per_tensor_ptq": evaluate_classifier(ptq_configured, bundle.val_loader, device="cpu"),
+        }
+        try:
+            channel_model = calibrate_ptq(
+                fp32_model, bundle.calibration_loader, observer_type, calibration_batches,
+                backend, fold_bn, per_channel=True,
+            )
+            result = evaluate_classifier(channel_model, bundle.val_loader, device="cpu")
+            result["scales_per_conv"] = [
+                len(block.conv.weight().q_per_channel_scales()) for block in channel_model.blocks
+            ]
+            diagnostics["per_channel_ptq"] = dict(status="supported", **result)
+        except (RuntimeError, NotImplementedError) as exc:
+            if "channel" not in str(exc).lower() and "qscheme" not in str(exc).lower():
+                raise
+            diagnostics["per_channel_ptq"] = dict(status="unsupported", reason=str(exc))
+        full_metrics["diagnostics"] = diagnostics
     artifact_mgr.save_metrics(metrics_name, full_metrics)
 
     logger.info(
