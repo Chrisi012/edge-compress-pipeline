@@ -27,7 +27,9 @@ def score_export(cfg, bundle, path, *, split, manager=None, eager=None):
             )
         else:
             if eager is None:
-                checkpoint = manager.load_checkpoint(cfg["stages"]["quantize_qat"]["checkpoint_name"])
+                checkpoint = manager.load_checkpoint(
+                    cfg["stages"]["quantize_qat"]["checkpoint_name"]
+                )
                 stage = importlib.import_module("stages.3_quantize_qat")
                 eager = stage.load_quantized_model_from_checkpoint(checkpoint)
             stats = evaluate_pytorch_classifier_diagnostics(eager, loader, n)

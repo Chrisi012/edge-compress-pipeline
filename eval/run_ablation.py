@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import importlib
 import json
 import shutil
@@ -38,6 +37,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from data import build_dataloaders
+from eval.ablation_cache import cache_identity, load_seed, save_seed
 from eval.benchmark import compute_classification_metrics, verify_tflite_litert
 from eval.runtime import score_export
 from eval.statistics import (
@@ -53,7 +53,6 @@ from utils.artifacts import (
     atomic_output_path,
     atomic_write_json,
     atomic_write_text,
-    file_sha256,
 )
 from utils.config import load_config, validate_config
 from utils.reproducibility import (
@@ -1227,48 +1226,17 @@ def run_ablation(
     resolved_out = Path(output_dir) if output_dir is not None else Path("artifacts") / exp_name
     resolved_out.mkdir(parents=True, exist_ok=True)
 
-    base_hash_cfg = copy.deepcopy(cfg)
-    base_hash_cfg["hardware_schema_version"] = 1
-    campaign = cfg.get("optimization", {}).get("measurements")
-    if campaign:
-        base_hash_cfg["measurements_sha256"] = file_sha256(Path(campaign))
-    base_hash_cfg["experiment"]["seed"] = 0
-    if isinstance(base_hash_cfg.get("data"), dict):
-        base_hash_cfg["data"].pop("dataset_path", None)
-        base_hash_cfg["data"].pop("geo_metadata_path", None)
-    ablation_cfg_hash = hashlib.sha256(
-        json.dumps(base_hash_cfg, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()[:16]
-
-    per_seed_list: list[dict[str, Any]] = []
-    per_seed_map: dict[str, Any] = {}
-    shared_bundle: Any | None = None
-    cached_class_names: list[str] | None = None
-    cached_split_audit: dict[str, Any] | None = None
-
+    shared_bundle = build_dataloaders(cfg)
+    identity = cache_identity(cfg, shared_bundle, effective_ratio, use_compact_scratch)
+    per_seed_list = []
+    per_seed_map = {}
     for seed in effective_seeds:
-        seed_cache_path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
-        reused = False
-        if resume and seed_cache_path.is_file():
-            try:
-                cached = json.loads(seed_cache_path.read_text(encoding="utf-8"))
-                if (
-                    cached.get("config_hash") == ablation_cfg_hash
-                    and abs(float(cached.get("pruning_ratio", -1.0)) - effective_ratio) < 1e-9
-                    and bool(cached.get("include_compact_scratch")) == use_compact_scratch
-                    and int(cached.get("seed", -1)) == seed
-                    and isinstance(cached.get("result"), dict)
-                ):
-                    seed_res = cached["result"]
-                    cached_class_names = list(cached.get("class_names", [])) or cached_class_names
-                    if isinstance(cached.get("split_audit"), dict):
-                        cached_split_audit = cached["split_audit"]
-                    reused = True
-            except (OSError, ValueError, KeyError, TypeError):
-                reused = False
-
-        if not reused:
-            seed_res, shared_bundle = _run_single_seed_ablation(
+        path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
+        seed_identity = dict(identity, seed=seed, order_seed=exp_cfg.get("order_seed", seed))
+        if resume and path.parent.exists():
+            seed_res = load_seed(path, cfg, seed_identity)
+        else:
+            seed_res, _ = _run_single_seed_ablation(
                 cfg=cfg,
                 pruning_ratio=effective_ratio,
                 seed=seed,
@@ -1276,34 +1244,12 @@ def run_ablation(
                 include_compact_scratch=use_compact_scratch,
                 shared_bundle=shared_bundle,
             )
-            cached_class_names = list(shared_bundle.class_names)
-            cached_split_audit = getattr(shared_bundle, "split_audit", {})
-            atomic_write_json(
-                seed_cache_path,
-                {
-                    "config_hash": ablation_cfg_hash,
-                    "pruning_ratio": effective_ratio,
-                    "include_compact_scratch": use_compact_scratch,
-                    "seed": seed,
-                    "class_names": cached_class_names,
-                    "split_audit": cached_split_audit,
-                    "result": seed_res,
-                },
-            )
-
+            save_seed(path, cfg, seed_identity, seed_res)
         per_seed_list.append(seed_res)
         per_seed_map[str(seed)] = seed_res
 
-    class_names = (
-        list(shared_bundle.class_names)
-        if shared_bundle is not None
-        else list(cached_class_names or cfg.get("dataset", {}).get("class_names", []))
-    )
-    split_audit = (
-        getattr(shared_bundle, "split_audit", {})
-        if shared_bundle is not None
-        else dict(cached_split_audit or {})
-    )
+    class_names = list(shared_bundle.class_names)
+    split_audit = getattr(shared_bundle, "split_audit", {})
     if any(s["validation_selection"]["selected_configuration"] is None for s in per_seed_list):
         report = dict(outcome="no_feasible_solution", per_seed=per_seed_map, seeds=effective_seeds,
                       validation_selection_summary={"selection_split": "val", "selected_counts": {}})
