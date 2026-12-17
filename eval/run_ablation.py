@@ -34,7 +34,7 @@ from typing import Any
 import matplotlib
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, SequentialSampler
 
 from data import build_dataloaders
 from eval.ablation_cache import cache_identity, load_seed, save_seed
@@ -45,6 +45,7 @@ from eval.statistics import (
     aggregate_confusion_matrices,
     summarize_metric,
 )
+from eval.subject_bootstrap import subject_bootstrap, subject_confusions
 from models import build_model
 from models.deployment import evaluate_checkpoint
 from models.profiler import profile_model
@@ -746,11 +747,25 @@ def _run_single_seed_ablation(
     # comparisons retain the original eager arms and report deployment separately.
     kd_minus_ce_pp = None
     winner = selection["selected_configuration"]
+    subject_counts = {}
     if winner is not None:
+        loader = data_bundle.test_loader
+        dataset = data_bundle.datasets["test"]
+        subjects = getattr(dataset, "subject_ids", None) if seed_cfg["dataset"]["type"] == "uci_har" else None
+        if subjects is not None and (
+            loader.dataset is not dataset or not isinstance(loader.sampler, SequentialSampler)
+        ):
+            raise ValueError("Subject scoring requires a sequential test loader")
         for row, model in zip(rows, final_models, strict=True):
-            diag, _, predictions = _evaluate_model_with_preds(
-                model, data_bundle.test_loader, num_classes, class_names
+            diag, labels, predictions = _evaluate_model_with_preds(
+                model, loader, num_classes, class_names
             )
+            if subjects is not None:
+                if labels != dataset.y.tolist():
+                    raise ValueError("Test labels do not align with subject IDs")
+                subject_counts[row["configuration"]] = subject_confusions(
+                    labels, predictions, subjects, num_classes
+                )
             acc, f1 = 100 * diag["accuracy"], 100 * diag["macro_f1"]
             if row is rows[0]:
                 baseline_acc, baseline_f1 = acc, f1
@@ -789,6 +804,7 @@ def _run_single_seed_ablation(
             "rows": rows,
             "validation_selection": selection,
             "litert_verification": litert_verification,
+            "subject_confusions": subject_counts,
         },
         data_bundle,
     )
@@ -1136,6 +1152,22 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                           "| Endpoint | Test | Margin (pp) | Lower 95% | Upper 95% | p raw / Holm | Established |",
                           "|---|---|---:|---:|---:|---:|---|", *margins])
 
+    cluster = report["subject_bootstrap"]
+    if cluster["status"] == "computed":
+        lines.extend([
+            "", "## Held-out subject uncertainty",
+            f"Paired 95% percentile intervals over {cluster['subjects']} subjects, "
+            f"{cluster['resamples']} resamples with fixed trained models. "
+            "These intervals describe subject sampling separately from seed variation.",
+            "", "| Contrast | Accuracy 95% CI (pp) | Macro-F1 95% CI (pp) |", "|---|---:|---:|",
+        ])
+        for key, metrics in cluster["comparisons_pp"].items():
+            intervals = [_interval(metrics[m]["ci_low"], metrics[m]["ci_high"])
+                         for m in ("accuracy", "macro_f1")]
+            lines.append(f"| {key} | {intervals[0]} | {intervals[1]} |")
+    elif cluster["status"] == "pending":
+        lines.append(f"Subject bootstrap pending ({cluster['reason']}).")
+
     val_sel = report.get("validation_selection_summary")
     if isinstance(val_sel, dict):
         lines.extend(
@@ -1309,6 +1341,10 @@ def run_ablation(
         "summary": summary,
         "analysis_plan": plan,
         "paired_comparisons": paired_comps,
+        "subject_bootstrap": (
+            subject_bootstrap(per_seed_list, plan)
+            if cfg["dataset"]["type"] == "uci_har" else {"status": "not_applicable"}
+        ),
         "pooled_confusion_matrices": pooled_cms,
         "validation_selection_summary": val_selection_summary,
     }
