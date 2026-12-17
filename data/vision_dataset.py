@@ -1020,6 +1020,8 @@ def group_stratified_vision_split(
     total_class_counts = np.bincount(y, minlength=num_classes).astype(np.float64)
     target_totals = proportions * float(len(y))
     target_class_matrix = np.outer(proportions, total_class_counts)  # (4, K)
+    total_denoms = np.maximum(target_totals, 1.0)
+    class_denoms = np.maximum(target_class_matrix, 1.0)
 
     assigned_totals = np.zeros(len(split_order), dtype=np.float64)
     assigned_class_matrix = np.zeros((len(split_order), num_classes), dtype=np.float64)
@@ -1038,14 +1040,17 @@ def group_stratified_vision_split(
         best_split = candidates[0]
         best_score = float("inf")
         for s_i in candidates:
-            new_tot = assigned_totals[s_i] + g_size
-            tot_err = (new_tot - target_totals[s_i]) / max(target_totals[s_i], 1.0)
-            new_cls = assigned_class_matrix[s_i] + g_cls
-            cls_deficit = np.sum(
-                np.square(new_cls - target_class_matrix[s_i])
-                / np.maximum(target_class_matrix[s_i], 1.0)
-            )
-            score = float(cls_deficit + 2.0 * (tot_err**2) + (assigned_totals[s_i] / max(target_totals[s_i], 1.0)))
+            # Compare changes in error so larger targets aren't penalized for their size.
+            total_diff = assigned_totals[s_i] - target_totals[s_i]
+            old_tot_err = total_diff**2 / total_denoms[s_i]
+            new_tot_err = (total_diff + g_size) ** 2 / total_denoms[s_i]
+            delta_tot = new_tot_err - old_tot_err
+
+            class_diff = assigned_class_matrix[s_i] - target_class_matrix[s_i]
+            old_cls_err = np.sum(np.square(class_diff) / class_denoms[s_i])
+            new_cls_err = np.sum(np.square(class_diff + g_cls) / class_denoms[s_i])
+            delta_cls = new_cls_err - old_cls_err
+            score = float(delta_cls + 2.0 * delta_tot)
             if score < best_score:
                 best_score = score
                 best_split = s_i
