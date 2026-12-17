@@ -127,17 +127,28 @@ Satellite image tiles suffer from both near-duplicate patches and spatial autoco
 - Every training stage (`0_train_base.py`, `2_retrain.py`, `3_quantize_qat.py`) selects its best checkpoint strictly by maximizing **validation** accuracy (`val_loader`).
 - In `eval/run_ablation.py`, only eligible exports enter the per-seed ranking by validation Macro-F1, validation accuracy and smaller model payload. Missing required evidence blocks selection. See [current selection rules](INTEGRITY_GATES.md) and the [historical EuroSAT results](BENCHMARK_PROTOCOL.md#eurosat-validation-results).
 
-### 6.2 Multi-Seed Confidence Intervals & Paired Tests
-Across $n \ge 5$ training seeds on identical fixed data splits, metric summaries report sample mean $\bar{x}$, unbiased standard deviation $s$ ($\text{ddof} = 1$), and the two-sided 95% Student-$t$ confidence interval:
+### 6.2 Paired inference on a fixed split
 
-$$\text{CI}_{95\%} = \bar{x} \pm t_{0.975,\, n-1}\, \frac{s}{\sqrt{n}}$$
+The `paired-v1` protocol in [eval/research.py](../eval/research.py) applies to new ablations. The historical RC1 comparisons used unadjusted tests. The new families were chosen after those results were public and cannot provide retroactive confirmation.
 
-For any two configurations $(A, B)$ evaluated on the same seed set $\{s_1, \dots, s_n\}$, let $d_i = x_{A,i} - x_{B,i}$ be the paired difference:
-1. **Paired Student-$t$ Test** (`scipy.stats.ttest_rel`) and 95% CI on $\bar{d}$.
-2. **Wilcoxon Signed-Rank Test** (`scipy.stats.wilcoxon`, exact/non-parametric) when $n \ge 5$ and $\exists i : d_i \neq 0$.
-3. **Decision rule**. The report uses `paired_difference_detected` when $n \ge 5$, the paired 95% CI excludes zero and the two-sided paired *t* test gives $p < 0.05$. The seven comparisons use unadjusted p-values. Wilcoxon results are reported separately.
+Each observation is one matched training seed. For each endpoint, subtract the reference score from the candidate score in percentage points before averaging. A two-sided paired Student *t* interval uses the mean difference plus or minus the 97.5th percentile of the *t* distribution with $n-1$ degrees of freedom times $s_d / \sqrt{n}$. The sample SD uses $n-1$ in the denominator. The standardized paired effect is Cohen's $d_z = \bar d / s_d$. Invert the noncentral *t* CDF at the observed statistic and divide the noncentrality bounds by $\sqrt n$ for its 95% interval. Intervals are pointwise. Estimates retain full precision for decisions. Normality of the seed differences is difficult to assess with five runs.
 
-In the [EuroSAT ablation](../README.md#eurosat-rgb-five-seed-results), both recovery arms used the same pruned initialization and eight epochs. Adding KD (`alpha=0.5`, `T=4.0`) reduced accuracy on every seed. The paired difference was −0.54 ± 0.25 pp (95% CI [−0.84, −0.23], paired *t* p = 0.0080, Wilcoxon p = 0.0625). This result applies to that schedule and fixed split. The intervals quantify training-seed variation and cannot establish generalization to unseen geographic regions.
+- **Primary family per dataset and study.** The two accuracy contrasts isolate the incremental contribution of distillation to CE recovery and of QAT to configured PTQ.
+- **Exploratory family.** All remaining accuracy contrasts and all Macro-F1 contrasts. This gives 12 exploratory tests with the eight-arm design and six when scratch training is omitted. Results generate hypotheses.
+- **Multiplicity.** Sort the planned family's raw two-sided *t* probabilities in ascending order. At rank $i$ starting at 1, multiply by $m-i+1$, take the running maximum, then cap at 1. Undefined tests retain a slot in $m$ and a null result. Apply Holm separately to the Wilcoxon sensitivity tests in each family. Report Wilcoxon only for at least five nonzero differences. It cannot replace a failed primary test. There is no study-wide error guarantee across different families, datasets or repeated experiments.
+- **Decisions.** A reported difference requires at least five paired seeds, a 95% paired interval excluding zero and Holm-adjusted *p* below 0.05. Its direction follows the sign. Small panels are descriptive. A singleton has no sample SD or interval. Constant paired differences have no estimable *t* statistic, *t* interval or standardized effect. Undefined values and unavailable numerical bounds are JSON null. A non-significant difference never establishes equivalence.
+
+### 6.3 Practical margins
+
+Both metrics reward higher scores. Before evaluation, justify any positive endpoint-specific margin $M$ in percentage points using the application's acceptable loss. There is no default. Equivalence uses two one-sided paired tests against $-M$ and $+M$. The raw *p* is the larger one-sided *p*. Both bounds of the 90% two-sided interval must be strictly inside the margins. Non-inferiority requires the one-sided 95% lower bound to exceed $-M$. Within each test kind, Holm corrects all declared endpoints together. Either claim also requires five or more seeds, estimable variance and adjusted *p* below 0.05. An unestablished claim is inconclusive.
+
+### 6.4 Held-out subject uncertainty
+
+The seed intervals condition on a fixed dataset and split. Repeated predictions on one subject do not create more independent subjects. For UCI-HAR, after selection, align the actual ordered held-out labels and eager predictions with the dataset's subject IDs. Store one confusion matrix per subject, arm and seed. These counts suffice to recompute accuracy and Macro-F1 while keeping individual predictions and identifiers out of the compact report.
+
+Draw as many subjects as observed, with replacement, 5,000 times using NumPy seed 1729. Each draw uses the same subject multiplicities for all arms and seeds. Sum whole-subject matrices, recompute window-weighted accuracy and fixed-class Macro-F1 per seed, then average over the fixed seeds. Absent classes contribute zero F1. Paired effects subtract scores within each draw. Report 2.5th and 97.5th percentiles. Fewer than two subjects or missing predictions leave subject inference pending. Degenerate draws have null bounds.
+
+These intervals describe sensitivity to the sampled people conditional on trained models. Nine held-out subjects give limited resolution. They exclude training variation, new acquisition conditions and geographic generalization. EuroSAT lacks the subject clusters required by this estimator. Neither pooled confusion matrices nor seed summaries recover the original clustering.
 
 ---
 
