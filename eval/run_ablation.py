@@ -39,7 +39,7 @@ from torch.utils.data import DataLoader, SequentialSampler
 from data import build_dataloaders
 from eval.ablation_cache import cache_identity, load_seed, save_seed
 from eval.benchmark import compute_classification_metrics, verify_tflite_litert
-from eval.research import METRICS, analysis_plan, compare_arms
+from eval.research import METRICS, analysis_plan, compare_arms, research_summary
 from eval.runtime import score_export
 from eval.statistics import (
     aggregate_confusion_matrices,
@@ -1277,11 +1277,12 @@ def run_ablation(
     identity["analysis_plan_sha256"] = _digest(plan)
     per_seed_list = []
     per_seed_map = {}
+    inventories = {}
     for seed in effective_seeds:
         path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
         seed_identity = dict(identity, seed=seed, order_seed=exp_cfg.get("order_seed", seed))
         if resume and path.parent.exists():
-            seed_res = load_seed(path, cfg, seed_identity)
+            seed_res, inventories[str(seed)] = load_seed(path, cfg, seed_identity)
         else:
             seed_res, _ = _run_single_seed_ablation(
                 cfg=cfg,
@@ -1291,15 +1292,22 @@ def run_ablation(
                 include_compact_scratch=use_compact_scratch,
                 shared_bundle=shared_bundle,
             )
-            save_seed(path, cfg, seed_identity, seed_res)
+            inventories[str(seed)] = save_seed(path, cfg, seed_identity, seed_res)
         per_seed_list.append(seed_res)
         per_seed_map[str(seed)] = seed_res
+
+    def publish_evidence(report):
+        atomic_write_json(
+            resolved_out / "research_summary.json",
+            research_summary(report, identity, inventories, shared_bundle, cfg),
+        )
 
     class_names = list(shared_bundle.class_names)
     split_audit = getattr(shared_bundle, "split_audit", {})
     if any(s["validation_selection"]["selected_configuration"] is None for s in per_seed_list):
         report = dict(outcome="no_feasible_solution", analysis_plan=plan, per_seed=per_seed_map, seeds=effective_seeds,
                       validation_selection_summary={"selection_split": "val", "selected_counts": {}})
+        publish_evidence(report)
         atomic_write_json(resolved_out / "ablation_table.json", report)
         atomic_write_text(resolved_out / "ablation_table.md", "# No feasible solution across all seeds\n")
         return report
@@ -1352,6 +1360,7 @@ def run_ablation(
     markdown = format_ablation_markdown(report)
     json_path = resolved_out / "ablation_table.json"
     md_path = resolved_out / "ablation_table.md"
+    publish_evidence(report)
     atomic_write_json(json_path, report)
     atomic_write_text(md_path, markdown + "\n", encoding="utf-8")
 

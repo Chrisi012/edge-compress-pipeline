@@ -1,5 +1,7 @@
 """Prospective ablation hypotheses and family-wise inference."""
 
+import numpy as np
+
 from eval.statistics import (
     adjust_comparisons,
     adjust_margin_tests,
@@ -76,3 +78,80 @@ def compare_arms(results, plan):
             family.append(result)
         adjust_margin_tests(family)
     return comparisons
+
+
+def research_summary(report, identity, inventories, bundle, cfg):
+    """Portable study evidence without paths, examples or per-subject counts."""
+    fields = (
+        "val_accuracy_pct",
+        "val_macro_f1_pct",
+        "accuracy_pct",
+        "macro_f1_pct",
+        "train_epochs",
+        "train_time_sec",
+        "estimated_train_gflops",
+        "cumulative_train_epochs",
+        "cumulative_time_sec",
+        "cumulative_train_gflops",
+    )
+    per_seed = {}
+    for key, result in report["per_seed"].items():
+        selection = result["validation_selection"]
+        rows = {}
+        for row in result["rows"]:
+            val = row.get("validation_runtime", {})
+            rows[row["configuration"]] = {
+                **{field: row.get(field) for field in fields},
+                "validation_runtime": val.get("runtime", "pytorch_cpu"),
+                "feasibility": row["hardware"]["compliance"]["status"],
+            }
+        per_seed[key] = dict(
+            order_seed=result["order_seed"],
+            arms=rows,
+            artifact_sha256=inventories[key],
+            selection={
+                k: v for k, v in selection.items() if k not in ("validation_ranking", "rejected")
+            },
+        )
+    run = identity["run"]
+    splits = {}
+    for name, info in run["splits"].items():
+        counts = None
+        if name != "test" or report["outcome"] == "selected":
+            counts = np.bincount(
+                bundle.datasets[name].y.numpy(), minlength=len(bundle.class_names)
+            ).tolist()
+        splits[name] = {**info, "class_counts": counts}
+    return dict(
+        schema="research-summary-v1",
+        experiment=cfg["experiment"]["name"],
+        outcome=report["outcome"],
+        target=cfg["target"]["name"],
+        intended_runtime=cfg["target"]["runtime"],
+        device_id=cfg.get("optimization", {}).get("device_id"),
+        dataset=run["dataset"],
+        split_seed=run["split_seed"],
+        split_policy=cfg["dataset"].get("split_policy"),
+        class_names=run["class_names"],
+        splits=splits,
+        test_arm_runtime="pytorch_cpu",
+        analysis_plan=report["analysis_plan"],
+        analysis_plan_sha256=identity["analysis_plan_sha256"],
+        configuration_sha256=identity["configuration_sha256"],
+        cache_schema=identity["schema"],
+        environment={
+            key: identity[key]
+            for key in (
+                "os",
+                "versions",
+                "quantization_backend",
+                "training_device",
+                "machine",
+                "cuda",
+                "gpu",
+            )
+        },
+        per_seed=per_seed,
+        paired_comparisons=report.get("paired_comparisons"),
+        subject_bootstrap=report.get("subject_bootstrap"),
+    )

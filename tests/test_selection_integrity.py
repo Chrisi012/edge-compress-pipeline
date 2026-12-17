@@ -70,6 +70,9 @@ def test_ablation_freezes_winner_before_test(tmp_path, monkeypatch, blocked):
     decision = report["per_seed"]["42"]["validation_selection"]
     if blocked:
         assert report["outcome"] == "no_feasible_solution"
+        evidence = json.loads((tmp_path / "research_summary.json").read_text())
+        assert evidence["paired_comparisons"] is None
+        assert evidence["splits"]["test"]["class_counts"] is None
         assert not guard["reads"] and not decision["selected_configuration"]
         assert {rec["status"] for rec in decision["rejected"]} == {"unverified"}
     else:
@@ -124,6 +127,27 @@ def test_resume_verifies_ordered_data_and_artifacts_across_moves(tmp_path, monke
         )
 
     initial = run(False)
+    summary = root / "research_summary.json"
+    evidence = json.loads(summary.read_text())
+    json.dumps(evidence, allow_nan=False)
+    assert evidence["schema"] == "research-summary-v1"
+    assert evidence["paired_comparisons"] == initial["paired_comparisons"]
+    assert evidence["subject_bootstrap"] == initial["subject_bootstrap"]
+    assert evidence["environment"]["os"]
+    assert evidence["environment"]["versions"]["torch"]
+    assert evidence["environment"]["quantization_backend"]
+    assert len(evidence["analysis_plan"]["families"]["exploratory"]) == 6
+    assert str(tmp_path) not in summary.read_text() and "subject_confusions" not in summary.read_text()
+    for split in evidence["splits"].values():
+        assert sum(split["class_counts"]) == split["samples"]
+        assert len(split["sha256"]) == 64
+    seed = evidence["per_seed"]["42"]
+    from utils.artifacts import file_sha256
+
+    for name, digest in seed["artifact_sha256"].items():
+        assert file_sha256(root / "ablation_runs/seed_42" / name) == digest
+    assert seed["arms"]["Baseline FP32"]["cumulative_train_gflops"] > 0
+    assert seed["selection"]["held_out_runtime"]
     monkeypatch.setattr(
         ablation, "_run_single_seed_ablation", lambda **kw: pytest.fail("re-trained")
     )
@@ -132,6 +156,7 @@ def test_resume_verifies_ordered_data_and_artifacts_across_moves(tmp_path, monke
     cfg["data"]["dataset_path"] = str(moved)
     cfg["experiment"]["artifacts_dir"] = str(tmp_path / "new")
     assert run()["summary"] == initial["summary"]
+    assert json.loads(summary.read_text()) == evidence
     folder = root / "ablation_runs/seed_42"
     for path in (
         folder / "00_base_fp32/base_fp32.pth",
