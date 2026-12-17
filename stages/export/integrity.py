@@ -6,7 +6,9 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from data import build_dataloaders
+from models.deployment import evaluate_deployment
 from utils.artifacts import StageArtifactManager, file_sha256
+from utils.hardware import deployment_name
 
 _BASE_KNOWN_EXPORT_FILES: frozenset[str] = frozenset(
     {
@@ -179,7 +181,7 @@ def verify_export_artifacts(
     if (
         not isinstance(exp_prov, dict)
         or exp_prov.get("stage") != "export_edge"
-        or exp_prov.get("run") != artifact_mgr.run_manifest
+        or not artifact_mgr.matches_run(exp_prov.get("run"))
         or exp_prov.get("stage_sha256") != artifact_mgr.stage_hash("export_edge")
         or exp_prov.get("ancestor_stage_hashes") != expected_ancestors
     ):
@@ -209,4 +211,8 @@ def verify_export_artifacts(
             f"Export provenance mismatch: unexpected stale artifact(s) on disk: {stale_files}. Rerun Stage 4."
         )
 
+    if deployment_name(cfg) in expected_files:
+        metrics["hardware"] = evaluate_deployment(
+            cfg, artifact_mgr.experiment_dir, metrics, bundle.input_shape
+        )
     return metrics

@@ -182,9 +182,6 @@ def run(
         data_bundle = data_bundle or build_dataloaders(cfg)
         metrics = verify_export_artifacts(cfg, artifact_mgr, data_bundle=data_bundle)
         if "hardware" in metrics:
-            metrics["hardware"] = evaluate_deployment(
-                cfg, artifact_mgr.experiment_dir, metrics, data_bundle.input_shape
-            )
             artifact_mgr.save_metrics("hardware_report.json", metrics["hardware"])
         logger.info("[Stage 4] Verified existing export metrics '%s'", metrics_name)
         return metrics

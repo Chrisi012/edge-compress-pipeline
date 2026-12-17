@@ -19,6 +19,7 @@ from typing import Any
 import torch
 
 from stages import STAGE_ORDER
+from utils.hardware import BUDGETS
 
 CHECKPOINT_SCHEMA_VERSION = "1.0"
 SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
@@ -534,6 +535,10 @@ def _normalized_stage_cfg(stage: str, settings: dict[str, Any], cfg: dict[str, A
 
 def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
     """Bind seeds, determinism, target, model, dataset settings, and ordered split data."""
+    target = _normalized_target_cfg(cfg["target"])
+    # Budgets constrain selection, not training identity. Reassess on every export read.
+    for key, _ in BUDGETS.values():
+        target.pop(key, None)
     splits = {}
     for name, dataset in bundle.datasets.items():
         digest = hashlib.sha256()
@@ -553,7 +558,7 @@ def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
         "dataset": str(cfg["dataset"]["type"]),
         "source": str(cfg.get("data", {}).get("source", "synthetic")),
         "target": str(cfg["target"]["name"]),
-        "target_sha256": _digest(_normalized_target_cfg(cfg["target"])),
+        "target_sha256": _digest(target),
         "model_sha256": _digest(_normalized_model_cfg(cfg["model"])),
         "dataset_config_sha256": _digest(_normalized_dataset_and_data_cfg(cfg)),
         "class_names": list(bundle.class_names),
@@ -599,9 +604,18 @@ class StageArtifactManager:
             raise ValueError(f"Artifact path escapes experiment directory: {candidate}")
         return candidate
 
+    def matches_run(self, stored: Any) -> bool:
+        """Also accept the original RC1 digest when all original budgets match."""
+        if self._manifest is None:
+            return False
+        return stored == self._manifest or stored == {
+            **self._manifest, "target_sha256": self._legacy_target_sha256
+        }
+
     def bind_run(self, cfg: dict[str, Any], bundle: Any) -> None:
         """Bind deterministic config/data manifest and stage hashes for this run."""
         self._manifest = _run_manifest(cfg, bundle)
+        self._legacy_target_sha256 = _digest(_normalized_target_cfg(cfg["target"]))
         self._parents = {}
         self._loaded_stages = {}
         self._ancestor_stage_hashes = {}
@@ -666,7 +680,7 @@ class StageArtifactManager:
             stage not in self._stage_hashes
             or stage not in STAGE_ORDER[:-1]
             or stage != self._filenames.get(filename)
-            or provenance.get("run") != self._manifest
+            or not self.matches_run(provenance.get("run"))
             or provenance.get("stage_sha256") != self._stage_hashes.get(stage)
             or payload.get("seed") != self._manifest["seed"]
             or extra.get("standardizer") != self._manifest["standardizer"]

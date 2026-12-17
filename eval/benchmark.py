@@ -789,6 +789,14 @@ def run(
         "stages": records,
         "markdown_table": markdown_table,
     }
+    if "hardware" in export:
+        hardware = report["hardware"] = export["hardware"]
+        resource = hardware["resources"]
+        diagnostics_md += (
+            f"\n\nSelected export `{resource['filename']}` occupies {resource['artifact_bytes']} bytes. "
+            f"Estimated peak live activations use {resource['memory']['peak_activation_bytes']} bytes. "
+            f"Hardware assessment is `{hardware['compliance']['status']}`."
+        )
     if litert is not None:
         report["litert_verification"] = litert
         if litert["verified"]:

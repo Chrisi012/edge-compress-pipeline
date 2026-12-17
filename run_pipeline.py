@@ -201,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     if args.experiment_name:
         cfg["experiment"]["name"] = args.experiment_name
-    validate_config(cfg)
+    reuse = all(not stage.get("enabled", True) for stage in cfg["stages"].values())
+    validate_config(cfg, search=reuse)
     summary = run_pipeline(cfg, dry_run=args.dry_run)
     return 0 if summary.get("hardware", {}).get("feasible", True) else 2
 
