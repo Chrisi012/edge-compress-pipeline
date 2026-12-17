@@ -1,0 +1,138 @@
+# Lightweight CI Smoke Profile: 2D Synthetic RGB Vision on Edge GPU / SBC
+# Designed for rapid deterministic CI validation; NOT for research reporting.
+
+experiment:
+  name: gpu_sbc_ci
+  seed: 42
+  deterministic: true
+  device: cpu
+  artifacts_dir: artifacts
+
+target:
+  name: gpu_sbc
+  runtime: tensorrt
+  sram_budget_kb: 4194304.0
+  arena_budget_kb: 524288.0
+  flash_budget_kb: 1048576.0
+  dtype_bytes_fp32: 4
+  dtype_bytes_int8: 1
+
+dataset:
+  type: synthetic_vision
+  num_channels: 3
+  image_size: 32
+  num_classes: 10
+  class_names:
+    - h_stripes
+    - v_stripes
+    - diag_pos
+    - diag_neg
+    - checkerboard
+    - rings
+    - circle
+    - square
+    - cross
+    - gradient
+  splits:
+    train: 160
+    val: 40
+    calibration: 32
+    test: 60
+  noise:
+    pixel_noise_std: 0.08
+    spike_prob: 0.15
+    spike_magnitude: 6.0
+    max_spikes_per_image: 4
+  normalize: true
+  dataloader:
+    batch_size: 32
+    num_workers: 0
+
+model:
+  architecture: edge_vision_2d_cnn
+  in_channels: 3
+  num_classes: 10
+  image_size: 32
+  conv_channels: [16, 32, 64]
+  kernel_sizes: [3, 3, 3]
+  strides: [2, 2, 2]
+  dropout: 0.10
+  use_relu6: true
+
+stages:
+  train_base:
+    enabled: true
+    epochs: 2
+    lr: 0.002
+    weight_decay: 0.0001
+    checkpoint_name: base_fp32.pth
+    metrics_name: base_metrics.json
+
+  prune:
+    enabled: true
+    method: structured_l1
+    target_ratio: 0.50
+    iterative_steps: 1
+    round_to: 4
+    min_channels: 8
+    protect_input_channels: true
+    protect_output_logits: true
+    checkpoint_name: pruned_model.pth
+    metrics_name: prune_metrics.json
+
+  retrain:
+    enabled: true
+    epochs: 2
+    lr: 0.001
+    weight_decay: 0.0001
+    distillation:
+      enabled: true
+      alpha: 0.5
+      temperature: 4.0
+    checkpoint_name: retrained_model.pth
+    metrics_name: retrain_metrics.json
+
+  quantize_qat:
+    enabled: true
+    backend: fbgemm
+    fold_bn: true
+    ptq:
+      observer: percentile
+      calibration_batches: 0
+    qat:
+      enabled: true
+      epochs: 2
+      lr: 0.0002
+      freeze_bn_after_epoch: 1
+      freeze_observer_after_epoch: 2
+    checkpoint_name: quantized_qat.pth
+    metrics_name: quant_metrics.json
+
+  export_edge:
+    enabled: true
+    export_onnx: true
+    export_onnx_fp16: true
+    export_tensorrt_qdq: true
+    onnx_opset: 17
+    export_tflite_int8: false
+    generate_c_array: false
+    parity:
+      onnx_fp32_max_abs_diff: 0.0001
+      onnx_fp16_max_abs_diff: 0.025
+      onnx_qdq_max_diff_steps: 2.5
+      eval_samples: 16
+    checkpoint_name: quantized_qat.pth
+    metrics_name: export_metrics.json
+
+benchmark:
+  enabled: true
+  warmup_runs: 2
+  timed_runs: 10
+  batch_size: 1
+  report_json: benchmark_report.json
+  report_markdown: benchmark_table.md
+
+research:
+  seeds: [42]
+  include_compact_scratch: true
+  pruning_ratio: 0.50

@@ -43,12 +43,21 @@ jobs:
       - name: Lint with ruff
         run: ruff check .
 
-      - name: Validate multi-target pipeline dry-run configs
+      - name: Validate multi-target, CI, and research dry-run configs
         run: |
           python run_pipeline.py --config configs/imu_esp32.yaml --dry-run
           python run_pipeline.py --config configs/gpu_sbc.yaml --dry-run
           python run_pipeline.py --config configs/imu_esp32_uci_har.yaml --dry-run
           python run_pipeline.py --config configs/gpu_sbc_eurosat.yaml --dry-run
+          python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml --dry-run
+          python run_pipeline.py --config configs/ci/gpu_sbc_ci.yaml --dry-run
+          python run_pipeline.py --config configs/research/imu_esp32_uci_har_research.yaml --dry-run
+          python run_pipeline.py --config configs/research/gpu_sbc_eurosat_research.yaml --dry-run
+
+      - name: Run lightweight CI end-to-end smoke experiments
+        run: |
+          python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml
+          python run_pipeline.py --config configs/ci/gpu_sbc_ci.yaml
 
       - name: Run full test suite
         run: pytest -v
