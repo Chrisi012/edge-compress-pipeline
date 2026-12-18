@@ -59,8 +59,7 @@ from utils.artifacts import (
 )
 from utils.config import load_config, validate_config
 from utils.reproducibility import (
-    make_torch_generator,
-    make_worker_init_fn,
+    make_loader,
     set_deterministic_seed,
 )
 from utils.training import load_model_from_checkpoint
@@ -301,21 +300,11 @@ def select_best_candidate_on_validation(
 
 def _reseed_train_loader(data_bundle: Any, cfg: dict[str, Any], order_seed: int) -> Any:
     """Reuse fixed-split datasets across seeds while refreshing only train batch order."""
-    dl_cfg = cfg["dataset"].get("dataloader", {})
-    batch_size = int(dl_cfg.get("batch_size", 64))
-    num_workers = int(dl_cfg.get("num_workers", 0))
     new_bundle = copy.copy(data_bundle)
-    new_loaders = dict(data_bundle.loaders)
-    new_loaders["train"] = DataLoader(
-        data_bundle.datasets["train"],
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        generator=make_torch_generator(int(order_seed)),
-        worker_init_fn=make_worker_init_fn(int(order_seed)) if num_workers > 0 else None,
-        drop_last=False,
-    )
-    new_bundle.loaders = new_loaders
+    settings = dict(cfg, experiment=dict(cfg["experiment"], order_seed=order_seed))
+    new_bundle.loaders = {
+        name: make_loader(ds, settings, name) for name, ds in data_bundle.datasets.items()
+    }
     return new_bundle
 
 
@@ -397,6 +386,10 @@ def _run_single_seed_ablation(
 
     rows: list[dict[str, Any]] = []
 
+    base_name, prune_name, retrain_name, quant_name = (
+        seed_cfg["stages"][key]["checkpoint_name"]
+        for key in ("train_base", "prune", "retrain", "quantize_qat")
+    )
     final_models = []
     exports = {}
 
@@ -409,10 +402,10 @@ def _run_single_seed_ablation(
     STAGE0_MOD.run(stage0_cfg, base_mgr, data_bundle=data_bundle, validation_only=True)
     t_base = time.perf_counter() - t0
 
-    base_ckpt = base_mgr.load_checkpoint("base_fp32.pth", map_location="cpu")
+    base_ckpt = base_mgr.load_checkpoint(base_name, map_location="cpu")
     base_model = load_model_from_checkpoint(base_ckpt, device="cpu")
     base_profile = profile_model(base_model, input_shape=input_shape)
-    base_hardware = evaluate_checkpoint(seed_cfg, base_mgr.checkpoint_path("base_fp32.pth"), base_profile)
+    base_hardware = evaluate_checkpoint(seed_cfg, base_mgr.checkpoint_path(base_name), base_profile)
     base_epochs = int(stage0_cfg["stages"]["train_base"].get("epochs", 30))
     base_gflops = _estimate_train_gflops(base_profile.total_macs, train_samples, base_epochs)
 
@@ -439,7 +432,7 @@ def _run_single_seed_ablation(
 
     # 2. + Structured Pruning (Stage 1)
     prune_mgr = StageArtifactManager(experiment_name="01_pruned", artifacts_root=seed_work_dir)
-    shutil.copy2(base_mgr.checkpoint_path("base_fp32.pth"), prune_mgr.checkpoint_path("base_fp32.pth"))
+    shutil.copy2(base_mgr.checkpoint_path(base_name), prune_mgr.checkpoint_path(base_name))
     stage1_cfg = copy.deepcopy(seed_cfg)
     stage1_cfg.setdefault("stages", {}).setdefault("prune", {})["enabled"] = True
     stage1_cfg["stages"]["prune"]["target_ratio"] = float(pruning_ratio)
@@ -448,10 +441,10 @@ def _run_single_seed_ablation(
     STAGE1_MOD.run(stage1_cfg, prune_mgr, data_bundle=data_bundle, validation_only=True)
     t_prune = time.perf_counter() - t0
 
-    pruned_ckpt = prune_mgr.load_checkpoint("pruned_model.pth", map_location="cpu")
+    pruned_ckpt = prune_mgr.load_checkpoint(prune_name, map_location="cpu")
     pruned_model = load_model_from_checkpoint(pruned_ckpt, device="cpu")
     pruned_profile = profile_model(pruned_model, input_shape=input_shape)
-    pruned_hardware = evaluate_checkpoint(seed_cfg, prune_mgr.checkpoint_path("pruned_model.pth"), pruned_profile)
+    pruned_hardware = evaluate_checkpoint(seed_cfg, prune_mgr.checkpoint_path(prune_name), pruned_profile)
     pruned_val_diag, _, _ = _evaluate_model_with_preds(
         pruned_model, data_bundle.val_loader, num_classes, class_names
     )
@@ -491,7 +484,7 @@ def _run_single_seed_ablation(
         STAGE0_MOD.run(scratch_cfg, scratch_mgr, data_bundle=data_bundle, validation_only=True)
         t_scratch = time.perf_counter() - t0
 
-        scratch_ckpt = scratch_mgr.load_checkpoint("base_fp32.pth", map_location="cpu")
+        scratch_ckpt = scratch_mgr.load_checkpoint(base_name, map_location="cpu")
         scratch_model = load_model_from_checkpoint(scratch_ckpt, device="cpu")
         scratch_profile = profile_model(scratch_model, input_shape=input_shape)
         _assert_shared_pruned_geometry(
@@ -503,7 +496,7 @@ def _run_single_seed_ablation(
             expected_params,
             expected_macs,
         )
-        scratch_hardware = evaluate_checkpoint(seed_cfg, scratch_mgr.checkpoint_path("base_fp32.pth"), scratch_profile)
+        scratch_hardware = evaluate_checkpoint(seed_cfg, scratch_mgr.checkpoint_path(base_name), scratch_profile)
         scratch_gflops = _estimate_train_gflops(
             scratch_profile.total_macs, train_samples, scratch_epochs
         )
@@ -531,12 +524,12 @@ def _run_single_seed_ablation(
     # 4. + Retrain (CE only, KD disabled)
     retrain_ce_mgr = StageArtifactManager(experiment_name="02_retrain_ce", artifacts_root=seed_work_dir)
     shutil.copy2(
-        base_mgr.checkpoint_path("base_fp32.pth"),
-        retrain_ce_mgr.checkpoint_path("base_fp32.pth"),
+        base_mgr.checkpoint_path(base_name),
+        retrain_ce_mgr.checkpoint_path(base_name),
     )
     shutil.copy2(
-        prune_mgr.checkpoint_path("pruned_model.pth"),
-        retrain_ce_mgr.checkpoint_path("pruned_model.pth"),
+        prune_mgr.checkpoint_path(prune_name),
+        retrain_ce_mgr.checkpoint_path(prune_name),
     )
     retrain_ce_cfg = _configure_stage2_kd(seed_cfg, kd_enabled=False)
     retrain_epochs = int(retrain_ce_cfg["stages"]["retrain"].get("epochs", 20))
@@ -545,7 +538,7 @@ def _run_single_seed_ablation(
     STAGE2_MOD.run(retrain_ce_cfg, retrain_ce_mgr, data_bundle=data_bundle, validation_only=True)
     t_ce = time.perf_counter() - t0
 
-    retrain_ce_ckpt = retrain_ce_mgr.load_checkpoint("retrained_model.pth", map_location="cpu")
+    retrain_ce_ckpt = retrain_ce_mgr.load_checkpoint(retrain_name, map_location="cpu")
     retrain_ce_model = load_model_from_checkpoint(retrain_ce_ckpt, device="cpu")
     retrain_ce_profile = profile_model(retrain_ce_model, input_shape=input_shape)
     _assert_shared_pruned_geometry(
@@ -557,7 +550,7 @@ def _run_single_seed_ablation(
         expected_params,
         expected_macs,
     )
-    retrain_ce_hardware = evaluate_checkpoint(seed_cfg, retrain_ce_mgr.checkpoint_path("retrained_model.pth"), retrain_ce_profile)
+    retrain_ce_hardware = evaluate_checkpoint(seed_cfg, retrain_ce_mgr.checkpoint_path(retrain_name), retrain_ce_profile)
     ce_gflops = _estimate_train_gflops(retrain_ce_profile.total_macs, train_samples, retrain_epochs)
     retrain_ce_val_diag, _, _ = _evaluate_model_with_preds(
         retrain_ce_model, data_bundle.val_loader, num_classes, class_names
@@ -583,12 +576,12 @@ def _run_single_seed_ablation(
     # 5. + Retrain (CE + KD) from the SAME pruned checkpoint
     retrain_kd_mgr = StageArtifactManager(experiment_name="03_retrain_kd", artifacts_root=seed_work_dir)
     shutil.copy2(
-        base_mgr.checkpoint_path("base_fp32.pth"),
-        retrain_kd_mgr.checkpoint_path("base_fp32.pth"),
+        base_mgr.checkpoint_path(base_name),
+        retrain_kd_mgr.checkpoint_path(base_name),
     )
     shutil.copy2(
-        prune_mgr.checkpoint_path("pruned_model.pth"),
-        retrain_kd_mgr.checkpoint_path("pruned_model.pth"),
+        prune_mgr.checkpoint_path(prune_name),
+        retrain_kd_mgr.checkpoint_path(prune_name),
     )
     retrain_kd_cfg = _configure_stage2_kd(seed_cfg, kd_enabled=True)
     set_deterministic_seed(seed, deterministic=deterministic)
@@ -596,7 +589,7 @@ def _run_single_seed_ablation(
     STAGE2_MOD.run(retrain_kd_cfg, retrain_kd_mgr, data_bundle=data_bundle, validation_only=True)
     t_kd = time.perf_counter() - t0
 
-    retrain_kd_ckpt = retrain_kd_mgr.load_checkpoint("retrained_model.pth", map_location="cpu")
+    retrain_kd_ckpt = retrain_kd_mgr.load_checkpoint(retrain_name, map_location="cpu")
     retrain_kd_model = load_model_from_checkpoint(retrain_kd_ckpt, device="cpu")
     retrain_kd_profile = profile_model(retrain_kd_model, input_shape=input_shape)
     _assert_shared_pruned_geometry(
@@ -608,7 +601,7 @@ def _run_single_seed_ablation(
         expected_params,
         expected_macs,
     )
-    retrain_kd_hardware = evaluate_checkpoint(seed_cfg, retrain_kd_mgr.checkpoint_path("retrained_model.pth"), retrain_kd_profile)
+    retrain_kd_hardware = evaluate_checkpoint(seed_cfg, retrain_kd_mgr.checkpoint_path(retrain_name), retrain_kd_profile)
     kd_gflops = _estimate_train_gflops(
         retrain_kd_profile.total_macs,
         train_samples,
@@ -636,7 +629,7 @@ def _run_single_seed_ablation(
         )
     )
 
-    retrained_src = retrain_kd_mgr.checkpoint_path("retrained_model.pth")
+    retrained_src = retrain_kd_mgr.checkpoint_path(retrain_name)
     non_minmax_obs, non_minmax_label = _resolve_non_minmax_observer(seed_cfg)
 
     quant_variants = [
@@ -652,7 +645,7 @@ def _run_single_seed_ablation(
 
     for subdir, label, observer, run_qat in quant_variants:
         q_mgr = StageArtifactManager(experiment_name=subdir, artifacts_root=seed_work_dir)
-        shutil.copy2(retrained_src, q_mgr.checkpoint_path("retrained_model.pth"))
+        shutil.copy2(retrained_src, q_mgr.checkpoint_path(retrain_name))
         q_cfg = _configure_stage3_quant(retrain_kd_cfg, observer=observer, run_qat=run_qat)
         q_epochs = int(q_cfg["stages"]["quantize_qat"].get("qat", {}).get("epochs", 0)) if run_qat else 0
 
@@ -661,7 +654,7 @@ def _run_single_seed_ablation(
         STAGE3_MOD.run(q_cfg, q_mgr, data_bundle=data_bundle, validation_only=True)
         t_q = time.perf_counter() - t0
 
-        q_ckpt = q_mgr.load_checkpoint("quantized_qat.pth", map_location="cpu")
+        q_ckpt = q_mgr.load_checkpoint(quant_name, map_location="cpu")
         fp32_equiv = build_model(seed_cfg, arch_config=q_ckpt["arch_config"])
         q_profile = profile_model(fp32_equiv, input_shape=input_shape)
         _assert_shared_pruned_geometry(
@@ -686,7 +679,7 @@ def _run_single_seed_ablation(
                 export_cfg, q_mgr, data_bundle=data_bundle, validation_only=True
             )
         except ExportQualityError as exc:
-            hardware = evaluate_checkpoint(seed_cfg, q_mgr.checkpoint_path("quantized_qat.pth"), q_profile)
+            hardware = evaluate_checkpoint(seed_cfg, q_mgr.checkpoint_path(quant_name), q_profile)
             hardware["compliance"].update(status="infeasible", reason=str(exc))
             q_val_diag, _, _ = _evaluate_model_with_preds(
                 q_model, data_bundle.val_loader, num_classes, class_names

@@ -207,3 +207,21 @@ def test_identity_covers_geo_backend_versions_and_preprocessing(tmp_path, monkey
         assert identity() != baseline
     cfg["dataset"]["normalize"] = not cfg["dataset"]["normalize"]
     assert identity() != baseline
+
+
+@pytest.mark.parametrize("profile", ["gpu_sbc", "imu_esp32"])
+def test_order_and_manifest_match_all_entrypoints(profile):
+    from utils.artifacts import _run_manifest
+
+    cfg = load_config(f"configs/ci/{profile}_ci.yaml")
+    cfg["experiment"]["order_seed"] = 91
+    bundle = build_dataloaders(cfg)
+    replay = ablation._reseed_train_loader(bundle, cfg, 91)
+    assert replay.train_loader.generator.initial_seed() == bundle.train_loader.generator.initial_seed() == 91
+    for a,b in zip(bundle.train_loader, replay.train_loader,strict=True):
+        assert torch.equal(a[0], b[0])
+    identity = _run_manifest(cfg, bundle)
+    assert identity["implementation"]["source_sha256"]
+    assert identity["samplers"]["train"]["generator_seed"] == 91
+    bundle.datasets["val"].source_indices = bundle.datasets["val"].source_indices[::-1]
+    assert identity["ordered_indices_sha256"] != _run_manifest(cfg, bundle)["ordered_indices_sha256"]

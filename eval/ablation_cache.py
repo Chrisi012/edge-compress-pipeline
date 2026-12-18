@@ -12,7 +12,7 @@ from stages.export.integrity import expected_export_filenames
 from utils.artifacts import _digest, _run_manifest, atomic_write_json, file_sha256
 from utils.training import resolve_device
 
-SCHEMA = 4
+SCHEMA = 5
 
 
 def _versions():
@@ -85,9 +85,10 @@ def _files(root, cfg):
             continue
         if folder.is_symlink():
             raise ValueError("Symlinked ablation directory")
-        names = {path.name for path in folder.glob("*.pth")}
+        names = {s["checkpoint_name"] for s in cfg["stages"].values()
+                 if (folder / s["checkpoint_name"]).is_file()}
         if folder.name.startswith(("04_", "05_", "06_")):
-            names.update({"quantized_qat.pth", "retrained_model.pth"})
+            names.update(cfg["stages"][k]["checkpoint_name"] for k in ("quantize_qat","retrain"))
             if (folder / metrics).is_file():
                 names.update(required | {metrics})
         for name in sorted(names):

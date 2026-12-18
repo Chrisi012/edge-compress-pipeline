@@ -29,7 +29,7 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from utils.reproducibility import make_torch_generator, make_worker_init_fn
+from utils.reproducibility import make_loader
 
 logger = logging.getLogger("edge_compress.vision_dataset")
 
@@ -1157,7 +1157,6 @@ def group_stratified_vision_split(
 def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     """Build deterministic ``train``, ``val``, ``calibration``, and ``test`` DataLoaders."""
     seed = int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]))
-    order_seed = int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]))
     data_cfg = cfg.get("data", {})
     source = str(data_cfg.get("source", "synthetic")).lower()
     ds_cfg = cfg["dataset"]
@@ -1170,9 +1169,6 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     geo_grid_deg = float(ds_cfg.get("geo_grid_deg", 0.05))
     geo_metadata_path = data_cfg.get("geo_metadata_path")
 
-    dl_cfg = ds_cfg.get("dataloader", {})
-    batch_size = int(dl_cfg.get("batch_size", 64))
-    num_workers = int(dl_cfg.get("num_workers", 0))
 
     from utils.config import validate_real_profile
     validate_real_profile(cfg)
@@ -1306,17 +1302,7 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
         dataset = VisionTensorDataset(x_arr, y_arr, standardizer=standardizer)
         dataset.source_indices = indices_by_split.get(split_name, np.arange(len(dataset)))
         datasets[split_name] = dataset
-        is_train = split_name == "train"
-        split_seed = order_seed + VISION_SPLIT_SEED_OFFSETS[split_name]
-        loaders[split_name] = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=is_train,
-            num_workers=num_workers,
-            generator=make_torch_generator(split_seed) if is_train else None,
-            worker_init_fn=make_worker_init_fn(split_seed) if num_workers > 0 else None,
-            drop_last=False,
-        )
+        loaders[split_name] = make_loader(dataset, cfg, split_name)
 
     return VisionDataBundle(
         datasets=datasets,

@@ -28,7 +28,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from utils.reproducibility import make_torch_generator, make_worker_init_fn
+from utils.reproducibility import make_loader
 
 CHANNEL_NAMES: tuple[str, ...] = ("ax", "ay", "az", "gx", "gy", "gz")
 DEFAULT_CLASS_NAMES: tuple[str, ...] = (
@@ -880,7 +880,6 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
         and split leakage audit metadata.
     """
     seed = int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]))
-    order_seed = int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]))
     ds_cfg = cfg["dataset"]
     data_cfg = cfg.get("data", {})
     source = str(data_cfg.get("source", ds_cfg.get("source", "synthetic"))).lower()
@@ -897,9 +896,6 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     split_policy = str(ds_cfg.get("split_policy", "subject_wise")).lower()
     indices_by_split = {}
 
-    dl_cfg = ds_cfg.get("dataloader", {})
-    batch_size = int(dl_cfg.get("batch_size", 64))
-    num_workers = int(dl_cfg.get("num_workers", 0))
 
     if source == "synthetic":
         generator = SyntheticIMUGenerator(
@@ -1032,17 +1028,7 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
         )
         dataset.source_indices = indices_by_split.get(split_name, np.arange(len(dataset)))
         datasets[split_name] = dataset
-        is_train = split_name == "train"
-        split_seed = order_seed + SPLIT_SEED_OFFSETS[split_name]
-        loaders[split_name] = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=is_train,
-            num_workers=num_workers,
-            generator=make_torch_generator(split_seed) if is_train else None,
-            worker_init_fn=make_worker_init_fn(split_seed) if num_workers > 0 else None,
-            drop_last=False,
-        )
+        loaders[split_name] = make_loader(dataset, cfg, split_name)
 
     return IMUDataBundle(
         datasets=datasets,

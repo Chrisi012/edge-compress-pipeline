@@ -537,14 +537,52 @@ def split_digest(dataset: Any) -> str:
     return digest.hexdigest()
 
 
+def implementation_identity(cfg):
+    """Hash only code involved in this study and the applicable CPU lock."""
+    import platform
+
+    from utils.training import resolve_device
+
+    root = Path(__file__).resolve().parents[1]
+    sources = [
+        "run_pipeline.py", "data/__init__.py", "models/__init__.py", "models/profiler.py",
+        "models/quant_diagnostics.py", "utils/artifacts.py", "utils/config.py",
+        "utils/training.py", "utils/reproducibility.py", "utils/hardware.py",
+        "eval/research.py", "eval/subject_bootstrap.py", "models/deployment.py",
+        "models/liveness.py", "models/compact_qdq.py", "eval/run_ablation.py", "eval/ablation_cache.py", "eval/benchmark.py",
+        "eval/runtime.py", "eval/statistics.py", "eval/robustness.py", "eval/pareto_sweep.py",
+    ]
+    family = "imu" if cfg["target"]["name"] == "esp32" else "vision"
+    sources.extend([f"data/{family}_dataset.py", f"models/{family}_net.py"])
+    sources.extend(p.relative_to(root).as_posix() for p in (root / "stages").rglob("*.py"))
+    sources.extend(p.relative_to(root).as_posix() for p in (root / "eval").glob("*study*.py"))
+    lock = {"Linux": "x86_64-unknown-linux-gnu.txt", "Windows": "x86_64-pc-windows-msvc.txt"}.get(platform.system())
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        lock = None
+
+    def digest(rel):
+        return hashlib.sha256((root / rel).read_text(encoding="utf-8").encode()).hexdigest()
+
+    stage3 = importlib.import_module("stages.3_quantize_qat")
+    backend = cfg["stages"]["quantize_qat"].get("backend", "qnnpack")
+    return dict(source_sha256=_digest({path: digest(path) for path in sources}),
+                lock=lock, lock_sha256=digest("locks/"+lock) if lock else None,
+                torch=str(torch.__version__), training_device=str(resolve_device(cfg["experiment"].get("device","cpu"))),
+                quantization_backend=stage3.resolve_quantization_backend(backend, warn=False))
+
+
 def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
     """Bind seeds, determinism, target, model, dataset settings, and ordered split data."""
     target = _normalized_target_cfg(cfg["target"])
     # Budgets constrain selection, not training identity. Reassess on every export read.
     for key, _ in BUDGETS.values():
         target.pop(key, None)
+    from utils.reproducibility import loader_settings
     splits = {}
+    ordered_indices = {}
     for name, dataset in bundle.datasets.items():
+        indices = getattr(dataset, "source_indices", None)
+        ordered_indices[name] = _digest(indices.tolist() if indices is not None else list(range(len(dataset))))
         splits[name] = {"samples": len(dataset), "sha256": split_digest(dataset)}
     return {
         "seed": int(cfg["experiment"]["seed"]),
@@ -560,6 +598,11 @@ def _run_manifest(cfg: dict[str, Any], bundle: Any) -> dict[str, Any]:
         "class_names": list(bundle.class_names),
         "standardizer": bundle.standardizer.to_dict() if bundle.standardizer else None,
         "splits": splits,
+        "ordered_indices_sha256": ordered_indices,
+        "samplers": {k:loader_settings(cfg,k) for k in splits},
+        "implementation": implementation_identity(cfg),
+        "geo_sha256": file_sha256(Path(cfg["data"]["geo_metadata_path"]))
+        if cfg.get("data",{}).get("geo_metadata_path") else None,
     }
 
 

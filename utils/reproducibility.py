@@ -85,3 +85,22 @@ def reset_training_rng(loader: torch.utils.data.DataLoader, seed: int) -> None:
     torch.manual_seed(seed_int)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed_int)
+
+
+def loader_settings(cfg, split):
+    """Sample order is independent of synthetic generation and model RNG streams."""
+    dl = cfg["dataset"].get("dataloader", {})
+    exp = cfg["experiment"]
+    seed = int(exp.get("order_seed", exp["seed"]))
+    offset = {"train": 0, "val": 10000, "calibration": 20000, "test": 30000}[split]
+    return dict(batch_size=int(dl.get("batch_size", 64)), num_workers=int(dl.get("num_workers", 0)),
+                shuffle=split == "train", drop_last=False, generator_seed=seed + offset)
+
+
+def make_loader(dataset, cfg, split):
+    settings = loader_settings(cfg, split)
+    seed = settings.pop("generator_seed")
+    return torch.utils.data.DataLoader(
+        dataset, **settings, generator=make_torch_generator(seed),
+        worker_init_fn=make_worker_init_fn(seed) if settings["num_workers"] else None,
+    )
