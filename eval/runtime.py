@@ -12,6 +12,7 @@ from eval.benchmark import (
     verify_tflite_litert,
 )
 from utils.artifacts import file_sha256, split_digest
+from utils.hardware import measurement_context
 
 
 def score_export(cfg, bundle, path, *, split, manager=None, eager=None):
@@ -69,6 +70,7 @@ def runtime_score(cfg, bundle, digest, host):
         target=target["name"],
         runtime=target["runtime"],
         device_id=opt["device_id"],
+        batch_size=1, context=measurement_context(cfg),
         split="val",
         split_sha256=split_digest(dataset),
     )

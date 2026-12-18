@@ -1,0 +1,86 @@
+# RC1 robustness and hardware acceptance
+
+**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. The example live firmware exceeds the configured Flash limit on both builds. Physical acceptance remains blocked.
+
+## EuroSAT diagnosis
+
+The historical five-seed report used the first 1,000 test images and one perturbation draw. Re-averaging the recorded ratios across 18 non-clean conditions gives **52.56%** mean retention for eager QAT INT8 (clean Macro-F1 92.5547%, mean perturbed 48.6403%). At Gaussian σ = 0.10 the **6.1717%** figure is absolute Macro-F1. ORT QDQ scored 6.1664%, base FP32 5.4979% and retrained FP32 6.1022%. The legacy evaluator could intersect runtime panels and did not retain per-image decisions. These aggregate results remain historical.
+
+A separate, read-only diagnostic used the original training seed 42, stratified 300 validation images, and sampling and noise seed 1729. It checked the QAT checkpoint, retrained parent, affine QDQ graph, splits, labels and standardization against saved provenance. Run `python -m eval.radiometric_audit --plot artifacts/validation.svg` with the original local research data and `gpu_sbc_eurosat_research_v1/ablation_runs/seed_42/06_qat_int8` snapshot. Redirect stdout to JSON for per-class and layer details. Graph SHA-256 `2fd69627a51f9582a34ee89a43dd4ba7b389d1ca092b2df74566a63e9b21c4eb` and validation SHA-256 `66c2a20242f15151077ea12c056861b59f7519ded00e8b4fdbbab4204ce1d296` identify this comparison.
+
+| Gaussian σ | Retrained FP32 F1 % | QAT INT8 F1 % | ORT QDQ F1 % | INT8 top-1 matches | Outside [0,1] before clipping |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 92.203 | 92.221 | 92.221 | 300/300 | 0% |
+| 0.02 | 59.275 | 59.167 | 58.870 | 299/300 | 0.4100% |
+| 0.05 | 18.762 | 18.245 | 18.245 | 300/300 | 0.5573% |
+| 0.10 | 9.956 | 9.956 | 9.956 | 300/300 | 1.5544% |
+
+![Validation Macro-F1 falls across runtimes as simulated noise and INT8 saturation rise](assets/radiometric_validation.svg)
+
+- **Scale and clipping.** The loader divides byte RGB by 255 once. Undoing the train-fitted z-score recovered [0.03137, 1], with a maximum standardized round-trip error of 4.77 × 10⁻⁷. The stress adds independent Gaussian values to RGB channel elements. σ = 0.10 is 25.5 byte levels, about 0.49, 0.73 and 0.87 training SDs (channel SDs 0.20229, 0.13666 and 0.11539). Removing clipping at 0.10 left all three F1 scores at 9.956%.
+- **Range shift.** First FP32 convolution SD was 1.113 on calibration, 1.083 on clean validation and 2.205 at 0.10. Estimated INT8 saturation at input, last convolution and classifier rose from 0.269%, 0.284% and 0.233% clean to 6.600%, 4.262% and 5.567%. Calibration references were 0.179%, 0.244% and 0.282%. These are reconstructed out-of-range codes, distinct from endpoint occupancy. Existing scales were held fixed.
+- **Failures.** At 0.10, eager INT8 called 282/300 images Residential. F1 was 0.727 Industrial, 0.210 Residential, 0.059 HerbaceousVegetation and zero for the other seven classes.
+- **Interpretation.** The shared FP32 collapse and unclipped control support sensitivity to simulated distribution shift. The audit found no double scaling or large runtime divergence. Quantization can contribute, especially at intermediate severity. One seed cannot resolve every historical error, establish the real sensor noise distribution or demonstrate geographic generalization.
+
+## Validation-only compression screen
+
+Run once per synthetic CI profile, seed 42, with an explicit 0.5 percentage point maximum loss on **each** clean metric. These are engineering checks on small datasets. They provide no recommendation for the two real datasets.
+
+```bash
+python -m eval.adaptive --config configs/ci/imu_esp32_ci.yaml --output artifacts/screen-imu --clean-limit-pp 0.5
+python -m eval.adaptive --config configs/ci/gpu_sbc_ci.yaml --output artifacts/screen-vision --clean-limit-pp 0.5
+```
+
+Use fresh output directories. `plan.json` fixes the search and validation probes. `screen.json` records every candidate, stress scores, timings, estimated costs and failures. Exit 2 with `no_feasible_solution` indicates no eligible export. The [methodology](METHODOLOGY.md#adaptive-screen) explains the unequal budgets.
+
+| CI profile and runtime | Clean accuracy % | Clean Macro-F1 % | Mean stress Macro-F1 % | Estimated training GFLOPs |
+|---|---:|---:|---:|---:|
+| IMU base | 60 | 50 | 49.778 | 0.382 |
+| IMU compact scratch CE | 20 | 6.809 | 6.809 | 0.116 |
+| IMU pruned before recovery | 32.5 | 22.826 | 23.379 | 0.382 |
+| IMU pruned CE | 60 | 53.111 | 54.095 | 0.498 |
+| IMU pruned KD (0.25, 2) | 60 | 53.111 | 54.112 | 0.625 |
+| IMU per-channel Histogram, eager | 60 | 53.111 | 55.048 | 0.625 |
+| IMU LiteRT MinMax | 60 | 52.989 | 54.494 | 0.625 |
+| IMU LiteRT Histogram | 60 | 53.111 | 53.460 | 0.625 |
+| IMU LiteRT Percentile | 60 | 52.989 | 57.360 | 0.625 |
+| IMU LiteRT QAT | 77.5 | 69.905 | 69.774 | 0.742 |
+| Vision base | 45 | 41.268 | 48.901 | 1.346 |
+| Vision augmented pruned KD (0.5, 2) | 32.5 | 23.476 | 23.926 | 2.185 |
+| Vision QAT, eager | 47.5 | 39.706 | 39.381 | 2.574 |
+
+IMU selected QAT provisionally with estimated feasibility. The 0.017 pp KD advantage over CE in the parent screen gives little reason to pay for a teacher without replication. The vision screen found no qualifying recovery. Diagnostic exports also failed the FP16 top-1 gate (97.5% vs 99.9% required). Keep the gate unchanged. Synthetic vision artifacts can exceed [0,1], so clipping contributes to that simulated stress. No held-out results informed these choices.
+
+## Hardware evidence
+
+**ESP-IDF v5.3.2, synthetic IMU CI model.** The 6,960-byte FlatBuffer SHA-256 is `a4617bc5831e05d2fd900a59a5496b3b2ac66c2d0b2ffd9f37d2d3d7a24ee6e3`. LiteRT identified PAD, CONV_2D, AVERAGE_POOL_2D, RESHAPE and FULLY_CONNECTED, all registered by the firmware. Validation vector indices were 0, 13, 26 and 39. The model has 60,536 MACs, 2,460 estimated weight bytes, 1,280 adjacent activation bytes and 1,572 estimated live bytes including known workspace.
+
+| Live build | Application binary bytes | Over 262,144-byte Flash cap |
+|---|---:|---:|
+| ESP32 | 307,328 | 45,184 |
+| ESP32-C3 | 309,392 | 47,248 |
+
+The linked images alone exceed the cap, even before partition overhead. Do not equate model storage with complete firmware or live tensors with measured RAM. Reduce the image or qualify a different hardware profile before deployment. No budget changed.
+
+**Host only.** A separate manifest-verified EuroSAT bundle (`eurosat-review`) ran on RTX 3050 Laptop, TensorRT 10.13.3.9, batch one, 128 MiB builder workspace limit, 10 warmups and 100 synchronized runs with resident buffers. Each plan matched all 16 validation classes predicted by its corresponding ORT graph. Context bytes describe the engine requirement. Neither context bytes nor workspace limits measure peak system memory.
+
+| Mode and ONNX SHA-256 prefix | Max logit error | P50 / P95 / P99 ms | Inferences/s | Plan / context bytes |
+|---|---:|---|---:|---:|
+| FP32 `7e08c4781fe3` | 0.00000572 | 0.1129 / 0.1775 / 0.2035 | 8,021 | 1,168,260 / 131,072 |
+| FP16 `673945ba2d8d` | 0.015625 | 0.0998 / 0.1253 / 0.1457 | 9,960 | 660,628 / 98,304 |
+| INT8 request `0dd91db1382d` | 0.179377 | 0.1352 / 0.2013 / 0.3214 | 6,873 | 718,476 / 49,152 |
+
+FP32 and FP16 matched visible compute formats. The INT8 error fell within two output steps plus epsilon (0.358763), but `/global_pool/GlobalAveragePool` used floating point. Exclude this mixed execution from strict INT8 acceptance. Host timings are diagnostic only. The power and clock campaign was uncontrolled.
+
+## Acceptance checklist and traceability
+
+| Status | Requirement and evidence |
+|---|---|
+| VERIFIED | Historical arithmetic and single-seed validation controls above. `tests/test_robustness.py` covers paired draws, sampling, class metrics and incomplete panels. |
+| VERIFIED | Synthetic selection and abstention, clean floors, training-only augmentation and test isolation in `tests/test_adaptive.py`. Both CI bundles ran host inference. |
+| VERIFIED | Projected footprint groups and duplicate isolation in `tests/test_data_leakage_and_splits.py`. Hardware context rejection and rescore tests in `tests/test_hardware.py` and `tests/test_deployment.py`. |
+| UNVERIFIED | Geographic transfer, corrected multi-seed estimates and benefits of augmentation, KD or quantization on real data. Original JPEGs lack coordinates and CRS. |
+| UNRESOLVED | Vision screen rejection, both live firmware Flash overruns and host INT8 pooling fallback. |
+| BLOCKED | ESP32 and ESP32-C3 boards and sensors unavailable. Require on-device operator allocation, all golden vectors, recorded preprocessing replay, arena, stack, heap, total SRAM, actual Flash, latency percentiles, jitter, gaps, drops, end-to-end delay and energy where measurable. |
+| BLOCKED | Jetson unavailable. Require native FP32/FP16/INT8 builds, parity, precision/fallback review, workspace, peak memory, sustained throughput, latency, throttling, temperature and power. |
+| BLOCKED | Compare like-for-like physical costs with analytical predictions and rescore on matching target validation predictions before promotion. See [deployment](DEPLOYMENT_GUIDE.md) and [campaign contract](hardware_optimization.md). |

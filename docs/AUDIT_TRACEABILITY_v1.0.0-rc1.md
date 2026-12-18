@@ -1,6 +1,6 @@
 # Repository Audit & Requirement Traceability Matrix (`v1.0.0-rc1`)
 
-The [integration addendum](RC1_INTEGRATION.md) tracks work after the audited release snapshot. The original findings and evidence below remain historical.
+The [robustness and hardware checklist](ROBUSTNESS_ACCEPTANCE.md#acceptance-checklist-and-traceability) records current verification and blockers. The [integration addendum](RC1_INTEGRATION.md) tracks work after the audited release snapshot. The original findings and evidence below remain historical.
 
 **Audit Date**: 2026-12-17  
 **Branch**: `feat/scientific-validation-release` (branched from `main` after PR #3 `64aa7ce`)  

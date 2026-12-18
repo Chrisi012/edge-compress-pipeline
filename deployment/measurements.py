@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from deployment.telemetry import parse_log
-from utils.hardware import validate_campaign
+from utils.hardware import validate_campaign, validate_context
 
 
 def campaign(reports: list[dict]) -> dict:
@@ -17,11 +17,22 @@ def campaign(reports: list[dict]) -> dict:
     if not isinstance(device, str) or not device.strip():
         raise ValueError("Specify --device-id when collecting reports")
     target, runtime = first["target"], first["runtime"]
+    context = first.get("context")
+    if (
+        not isinstance(context, dict)
+        or context.get("protocol") != "edge-p95-v1"
+        or context.get("precision") != "int8"
+    ):
+        raise ValueError("Missing or incompatible physical benchmark context")
+    fields = context.copy()
+    shape = fields.pop("input_shape", None)
+    validate_context(fields, shape, target == "esp32")
     records = []
     hardware = set()
     for report in reports:
         if (
             report["device_id"] != device
+            or report.get("context") != context
             or report["target"] != target
             or report["runtime"] != runtime
             or type(report["batch_size"]) is not int
@@ -33,6 +44,11 @@ def campaign(reports: list[dict]) -> dict:
             if type(raw["vectors"]) is not int or raw["vectors"] < 2:
                 raise ValueError("Multiple golden vectors required")
             row = parse_log("EDGE_BENCH " + json.dumps(raw), raw["artifact_sha256"], raw["vectors"])
+            if (
+                context["hardware"] != row["chip"]
+                or context["input_shape"] != report["input_shape"]
+            ):
+                raise ValueError("Incompatible firmware context")
             hardware.add(row["chip"])
             records.append(
                 {
@@ -48,12 +64,39 @@ def campaign(reports: list[dict]) -> dict:
                 }
             )
         elif (target, runtime) == ("gpu_sbc", "tensorrt"):
+            parity = report["parity"]
+            precision = report["precision"]
             if (
                 report["mode"] != "int8"
-                or report["parity"]["passed"] is not True
-                or report["precision"]["verified_formats"] is not True
+                or parity["passed"] is not True
+                or type(parity.get("samples")) is not int
+                or parity["samples"] < 2
+                or parity.get("top1_matches") != parity["samples"]
+                or parity.get("mismatches") != []
+                or parity.get("out_of_tolerance") != 0
+                or precision["verified_formats"] is not True
+                or precision.get("fallback") != []
+                or not precision.get("layers")
+                or any(row.get("status") != "matched" for row in precision["layers"])
             ):
                 raise ValueError("Verified INT8 precision and numerical parity required")
+            if (
+                context["hardware"] != report["device"]
+                or context["runtime_version"] != report["tensorrt"]
+                or context["input_shape"] != report["input_shape"]
+                or not any(
+                    name in report["device"].lower() for name in ("jetson", "orin", "xavier")
+                )
+            ):
+                raise ValueError("Only matching Jetson measurements qualify")
+            latency = report["latency"]
+            if not (
+                latency["runs"] >= 10
+                and 0 < latency["p50_ms"] <= latency["p95_ms"] <= latency["p99_ms"]
+                and latency["warmup"] >= 10
+                and latency["throughput_hz"] > 0
+            ):
+                raise ValueError("Incomplete TensorRT protocol")
             hardware.add((report["device"], report["tensorrt"]))
             records.append(
                 dict(
@@ -66,8 +109,15 @@ def campaign(reports: list[dict]) -> dict:
             raise ValueError("Unknown deployment runtime")
     if len(hardware) != 1:
         raise ValueError("Mixed device or runtime versions")
-    doc = dict(target=target, runtime=runtime, device_id=device, batch_size=1, records=records)
-    validate_campaign(doc, {"name": target, "runtime": runtime}, device)
+    doc = dict(
+        target=target,
+        runtime=runtime,
+        device_id=device,
+        batch_size=1,
+        context=context,
+        records=records,
+    )
+    validate_campaign(doc, {"name": target, "runtime": runtime}, device, context)
     return doc
 
 

@@ -152,7 +152,7 @@ Perturbations are injected into raw unstandardized held-out test inputs prior to
 
 ### EuroSAT robustness results
 
-The completed run used `--max-samples 1000` and perturbation seed 42. Each of the 18 conditions used the same first 1,000 test images across all five seeds and all five models. Clean scores use that same subset. ONNX Runtime used the CPU execution provider. The [full curves](assets/robustness_eurosat.png) show how mean Macro-F1 changed with severity.
+The historical run used `--max-samples 1000` and perturbation seed 42. Each of the 18 conditions used the same first 1,000 test images across all five seeds and all five models. Clean scores use that same subset. ONNX Runtime used the CPU execution provider. The [full curves](assets/robustness_eurosat.png) show how mean Macro-F1 changed with severity.
 
 | Condition | PyTorch INT8 QAT Macro-F1 (%) | ONNX INT8 QDQ Macro-F1 (%) |
 |---|---:|---:|
@@ -172,6 +172,8 @@ The local evidence directory `artifacts/gpu_sbc_eurosat_research_v1/` contains `
 
 ## 6. Running the prospective protocol
 
+Predeclare the sample cap, split, draws, runtime panel and clean loss limits. Diagnose with `--split val`. Freeze all choices before the final test commands below. A missing artifact, mismatched provenance or incomplete runtime panel invalidates a comparison. Use `--eager-only` solely for a separately identified eager study. New capped runs are stratified and cannot reproduce the legacy first-N subset by cap alone. See [simulation methods](METHODOLOGY.md#prospective-simulations) and [RC1 acceptance](ROBUSTNESS_ACCEPTANCE.md).
+
 Use separate directories for the corrected studies to preserve the original reports and plots. Run robustness only after successful ablation and export checks.
 
 ```bash
@@ -186,6 +188,7 @@ Use separate directories for the corrected studies to preserve the original repo
   --plot-out artifacts/uci_har_paired_v1/ablation.png
 
 .venv/bin/python -m eval.robustness \
+  --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 \
   --config configs/research/imu_esp32_uci_har_research.yaml \
   --experiment-dirs artifacts/uci_har_paired_v1/ablation_runs/seed_{42,123,456,789,999} \
   --output-dir artifacts/uci_har_paired_v1 \
@@ -198,6 +201,7 @@ Use separate directories for the corrected studies to preserve the original repo
   --plot-out artifacts/eurosat_paired_v1/ablation.png
 
 .venv/bin/python -m eval.robustness \
+  --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 \
   --config configs/research/gpu_sbc_eurosat_research.yaml \
   --experiment-dirs artifacts/eurosat_paired_v1/ablation_runs/seed_{42,123,456,789,999} \
   --output-dir artifacts/eurosat_paired_v1 \

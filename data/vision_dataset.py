@@ -780,6 +780,8 @@ def _quantize_lat_lon_groups(
         raise ValueError("Geographic latitude/longitude metadata contains non-finite values.")
     if grid_deg <= 0.0:
         raise ValueError(f"geo_grid_deg must be > 0.0, got {grid_deg}")
+    if lats.ndim != 1 or lats.shape != lons.shape or np.any(abs(lats)>90) or np.any(abs(lons)>180):
+        raise ValueError("Invalid geographic coordinates")
     lat_cell = np.floor(lats / float(grid_deg)).astype(np.int64)
     lon_cell = np.floor(lons / float(grid_deg)).astype(np.int64)
     cell_map: dict[tuple[int, int], int] = {}
@@ -805,6 +807,44 @@ def _encode_group_array(raw_values: Sequence[Any]) -> np.ndarray:
     return out
 
 
+def _footprint_groups(payload, dataset_path, n):
+    """Union touching or nearby axis-aligned patch bounds in one WGS84 UTM zone."""
+    from utils.artifacts import file_sha256
+
+    if not Path(dataset_path).is_file() or file_sha256(Path(dataset_path)) != payload.get("dataset_sha256"):
+        raise ValueError("Footprint order requires a matching dataset_sha256")
+    crs = payload.get("epsg")
+    gap = payload.get("separation_m")
+    boxes = np.asarray(payload["footprints_m"], dtype=float)
+    if (type(crs) is not int or crs//100 not in (326,327) or not 1 <= crs%100 <= 60
+            or type(gap) not in (int,float) or not np.isfinite(gap) or gap < 0
+            or boxes.shape != (n,4) or not np.isfinite(boxes).all()
+            or np.any(boxes[:, :2] >= boxes[:, 2:])):
+        raise ValueError("Invalid projected footprints, UTM EPSG or separation_m")
+    uf = _UnionFind(n)
+    active = []
+    for i in np.argsort(boxes[:,0]).tolist():
+        x, y, _, top = boxes[i]
+        active = [j for j in active if boxes[j,2] + gap >= x]
+        for j in active:
+            dx = max(0, x-boxes[j,2])
+            dy = max(0, y-boxes[j,3], boxes[j,1]-top)
+            if np.hypot(dx,dy) <= gap:
+                uf.union(i,j)
+        active.append(i)
+    groups = uf.normalized_labels()
+    for key in ("tile_ids","region_ids","geo_groups"):
+        if key in payload:
+            if len(payload[key]) != n:
+                raise ValueError("Unaligned geographic groups")
+            groups = merge_group_labels(groups, _encode_group_array(payload[key]))
+    count = int(len(np.unique(groups)))
+    if count < 4:
+        raise ValueError("Insufficient independent footprint groups for four splits")
+    return groups, dict(geo_metadata_available=True, field="footprints_m", epsg=crs,
+                        separation_m=gap, unique_geo_groups=count, dataset_sha256=payload["dataset_sha256"])
+
+
 def load_vision_geo_groups(
     dataset_path: str | Path,
     num_samples: int,
@@ -827,6 +867,8 @@ def load_vision_geo_groups(
             payload = json.loads(meta_p.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError(f"Geographic metadata JSON must be an object: {meta_p}")
+            if "footprints_m" in payload:
+                return _footprint_groups(payload, dataset_path, num_samples)
             for g_key in ("geo_groups", "geo_group", "tile_ids", "tile_id", "region_ids", "region_id"):
                 if g_key in payload:
                     vals = payload[g_key]
@@ -1184,6 +1226,7 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
                 "geo_metadata_available": bool(geo_info.get("geo_metadata_available", False)),
                 "geo_split_status": geo_split_status,
                 "geo_metadata": geo_info,
+                "footprint_separation": "verified" if geo_info.get("field") == "footprints_m" else "unavailable",
                 "exact_duplicate_groups": int(dup_info["exact_duplicate_groups"]),
                 "exact_duplicate_samples": int(dup_info["exact_duplicate_samples"]),
                 "near_or_exact_duplicate_groups": int(dup_info["near_or_exact_duplicate_groups"]),

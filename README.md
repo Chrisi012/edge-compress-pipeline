@@ -10,6 +10,12 @@ A modular, reproducible PyTorch repository implementing an end-to-end Edge AI mo
 
 Set `enabled: false` to reuse a stage checkpoint. Keep the original data available for resume, export and evaluation. Use `--dry-run` to inspect the plan without loading data.
 
+## Robustness and release decision
+
+**Retain RC1.** A [300-image EuroSAT validation diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md) reproduced the noise sensitivity across FP32, QAT INT8 and ORT. The historical 52.56% retention averages 18 stresses. At σ = 0.10 the historical 6.17% is absolute Macro-F1. See the [validation curves](docs/assets/radiometric_validation.svg) and [adaptive screen](docs/METHODOLOGY.md#adaptive-screen) before interpreting either number.
+
+Both live ESP32 builds exceeded the 256 KiB example Flash constraint. The RTX 3050 host showed floating-point pooling in an INT8 request. Physical ESP32, ESP32-C3 and Jetson acceptance remains blocked. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
+
 ## Statistical reporting for new studies
 
 The [prospective protocol](docs/BENCHMARK_PROTOCOL.md#prospective-analysis-and-evidence) defines two primary accuracy comparisons before evaluation. The report separates these from exploratory endpoints, reports raw and Holm-adjusted probabilities, and gives paired effects with confidence intervals. UCI-HAR also reports uncertainty across held-out subjects separately from training-seed variability. Equivalence and non-inferiority require prespecified margins.

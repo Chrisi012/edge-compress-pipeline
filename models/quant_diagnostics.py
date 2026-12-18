@@ -47,9 +47,20 @@ def layer_errors(reference, quantized, loader):
             limits = torch.iinfo(q.dtype)
             error = (output.dequantize() - baseline[name]).abs()
             item = stats.setdefault(
-                name, dict(elements=0, abs_sum=0.0, max_abs=0.0, endpoints=0, saturated=0)
+                name,
+                dict(
+                    elements=0,
+                    abs_sum=0.0,
+                    max_abs=0.0,
+                    endpoints=0,
+                    saturated=0,
+                    ref_sum=0.0,
+                    ref_sq_sum=0.0,
+                ),
             )
             item["elements"] += q.numel()
+            item["ref_sum"] += baseline[name].sum().item()
+            item["ref_sq_sum"] += baseline[name].square().sum().item()
             item["abs_sum"] += error.sum().item()
             item["max_abs"] = max(error.max().item(), item["max_abs"])
             item["endpoints"] += int(((q == limits.min) | (q == limits.max)).sum())
@@ -77,6 +88,10 @@ def layer_errors(reference, quantized, loader):
             handle.remove()
     for item in stats.values():
         n = item["elements"]
+        item["reference_mean"] = item.pop("ref_sum") / n
+        item["reference_sd"] = (
+            max(0, item.pop("ref_sq_sum") / n - item["reference_mean"] ** 2) ** 0.5
+        )
         item["mae"] = item.pop("abs_sum") / n
         item["saturation_rate"] = item["saturated"] / n
         item["endpoint_rate"] = item["endpoints"] / n

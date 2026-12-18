@@ -1,5 +1,7 @@
 # Edge Deployment Guide
 
+See [RC1 build sizes, host precision and blockers](ROBUSTNESS_ACCEPTANCE.md#hardware-evidence) before deployment. Both live images exceed the example Flash limit. Capture [campaign context](hardware_optimization.md#re-score-hardware-results) before collecting target evidence.
+
 This guide documents end-to-end artifact generation, host-side runtime parity checks, and target deployment procedures for both supported hardware classes in `edge-compress-pipeline`:
 
 1. **Microcontroller Target (`esp32`)**: Xtensa ESP32 / RISC-V ESP32-C3 running TensorFlow Lite for Microcontrollers (TFLM / `esp-tflite-micro`).
@@ -128,5 +130,9 @@ trtexec \
 ### 2.5 Pending On-Device Edge GPU / TensorRT Validation Checklist
 Before promoting physical Edge GPU performance claims:
 - [ ] `trtexec` parses `model_fp32.onnx`, `model_fp16.onnx`, and the selected signed QDQ export without unsupported layer fallbacks.
-- [ ] TensorRT engine accuracy and Macro-F1 on the held-out EuroSAT test split match ONNX Runtime parity within configured tolerances.
-- [ ] On-device latency (`p50`/`p95` ms), throughput (FPS), peak device memory (MB), and power telemetry (`tegrastats` / `nvidia-smi`) are measured on target silicon.
+- [ ] Match ORT on validation probes, verify precision and freeze the selected engine before final held-out evaluation.
+- [ ] On-device latency (`p50`/`p95`/`p99` ms), throughput (FPS), peak device memory (MB), and power telemetry (`tegrastats` / `nvidia-smi`) are measured on target silicon.
+
+For each MCU, retain a build manifest, measured application size and logs from repeated boots. Confirm the full operator resolver, every golden vector and replayed preprocessing on recorded sensor inputs. Compare measured arena with the live-buffer estimate and measure total SRAM separately. Capture both inference and live-window P50/P95/P99, stack watermarks, minimum heap, jitter, gaps, acquisition errors and dropped samples. Distinguish the full window duration from delay after the last sample. Integrate synchronized rail data only when available. See the [firmware procedure](../examples/esp32_imu/README.md).
+
+For Jetson, retain all three plans, layer reports, parity vectors and power/thermal time series under fixed clocks. Inspect peak memory and actual workspace separately from the builder limit. Keep host results outside target campaigns. Require compatible resource evidence and target validation predictions before accepting a Pareto winner.

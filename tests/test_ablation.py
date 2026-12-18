@@ -166,6 +166,12 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, mo
         "+ QAT INT8",
     ]
     assert loaded["configurations"] == expected_configs
+    from eval.robustness import run_robustness_suite
+
+    replay = run_robustness_suite(smoke_cfg, experiment_dirs=[out_dir/"ablation_runs/seed_42"],
+                                  output_dir=out_dir, split="val", perturbations={"gaussian_noise":[0.1]},
+                                  eager_only=True)
+    assert replay["split"] == "val" and replay["num_test_samples"] is None
     assert report["seeds"] == [42]
     assert len(orders) == 8  # two epochs each of base, CE, KD, QAT
     assert orders[2:4] == orders[4:6]

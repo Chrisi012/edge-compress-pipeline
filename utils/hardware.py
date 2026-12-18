@@ -39,6 +39,7 @@ def validate_hardware(cfg: dict) -> None:
         "metric",
         "require_measured",
         "measurements",
+        "measurement_context",
         "runtime_validation",
         "device_id",
         "macs_per_ms",
@@ -76,6 +77,8 @@ def validate_hardware(cfg: dict) -> None:
             raise ValueError(f"Invalid {key}")
     if ("measurements" in opt or "runtime_validation" in opt) and "device_id" not in opt:
         raise ValueError("Hardware measurements require device_id")
+    if any(key in opt for key in ("measurements", "runtime_validation", "measurement_context")):
+        measurement_context(cfg)
     if target["name"] != "esp32" and (
         "firmware_flash_budget_kb" in target or "firmware_flash_bytes" in objs
     ):
@@ -96,21 +99,48 @@ def deployment_name(cfg: dict) -> str:
     return f"model_int8_{mode}.onnx" if gpu else "model_int8.tflite"
 
 
+def measurement_context(cfg):
+    """Match the requested physical experiment, including the runtime input layout."""
+    context = cfg.get("optimization", {}).get("measurement_context")
+    ds = cfg["dataset"]
+    esp = cfg["target"]["name"] == "esp32"
+    shape = ([1, 1, ds["window_length"], ds["num_channels"]] if esp else
+             [1, ds["num_channels"], ds["image_size"], ds["image_size"]])
+    return validate_context(context, shape, esp)
+
+
+def validate_context(context, shape, esp):
+    if (not isinstance(shape, list) or len(shape) != 4 or shape[0] != 1
+            or any(type(dim) is not int or dim < 1 for dim in shape)
+            or (esp and shape[1] != 1) or (not esp and shape[2] != shape[3])):
+        raise ValueError("Invalid physical input_shape")
+    fields = {"hardware", "runtime_version", "precision", "power_mode", "clocks",
+              "protocol", "campaign_id"}
+    if (not isinstance(context, dict) or set(context) != fields
+            or any(not isinstance(value, str) or not value.strip() for value in context.values())
+            or context["precision"] != "int8" or context["protocol"] != "edge-p95-v1"
+            or (esp and context["hardware"] not in {"esp32", "esp32c3"})
+            or (not esp and not re.search(r"jetson|orin|xavier", context["hardware"], re.I))):
+        raise ValueError("Invalid or missing physical measurement_context")
+    return dict(context, input_shape=shape)
+
+
 def read_measurements(cfg: dict) -> dict:
     """One hardware campaign per JSON file. Never transfer evidence across binaries."""
     opt = cfg.get("optimization", {})
     if "measurements" not in opt:
         return {}
     doc = json.loads(Path(opt["measurements"]).read_text(encoding="utf-8"))
-    return validate_campaign(doc, cfg["target"], opt["device_id"])
+    return validate_campaign(doc, cfg["target"], opt["device_id"], measurement_context(cfg))
 
 
-def validate_campaign(doc: dict, target: dict, device_id: str) -> dict:
+def validate_campaign(doc: dict, target: dict, device_id: str, context: dict) -> dict:
     """Validate both imported files and campaigns produced by deployment tools."""
     identity = dict(
         target=target["name"],
         runtime=target["runtime"],
         device_id=device_id,
+        context=context,
         batch_size=1,
     )
     if (
@@ -118,7 +148,7 @@ def validate_campaign(doc: dict, target: dict, device_id: str) -> dict:
         or set(doc) != {*identity, "records"}
         or any(doc[k] != v for k, v in identity.items())
         or type(doc["batch_size"]) is not int
-        or not isinstance(doc["records"], list)
+        or not isinstance(doc["records"], list) or not doc["records"]
     ):
         raise ValueError("Invalid hardware measurement identity or format")
     result = {}
@@ -228,6 +258,9 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
         status=status,
         feasible=status in ("estimated_feasible", "measured_feasible"),
         checks=checks,
+        measurement_context=measurement_context(cfg) if measured and "measurements" in opt else None,
+        measured_minus_estimate={k: v-estimates[k] for k,v in measured.items()
+                                 if k in estimates and k != "flash_bytes"},
         estimates=estimates,
         measured=measured,
     )
