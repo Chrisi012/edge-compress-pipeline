@@ -41,3 +41,23 @@ def test_clean_floors_and_simple_tie_break():
     assert select([dict(complex_model, stress_f1_pct=61), simple], simple, 0.5)["name"] == "kd"
     with pytest.raises(ValueError):
         select([], simple, -1)
+
+
+def test_screen_never_reads_test_and_reports_no_solution(tmp_path, monkeypatch):
+    from eval import adaptive
+    from tests.test_selection_integrity import guard_test_data
+
+    cfg = load_config("configs/ci/imu_esp32_ci.yaml")
+    cfg["target"]["latency_budget_ms"] = 1  # No timing evidence for this campaign.
+    cfg["stages"]["retrain"]["epochs"] = 1
+    bundle = build_dataloaders(cfg)
+    guard = guard_test_data(bundle, monkeypatch)
+    monkeypatch.setattr(adaptive, "build_dataloaders", lambda _: bundle)
+    report = adaptive.run_screen(cfg, tmp_path / "study", 0.5)
+    assert guard["reads"] == 0
+    assert report["selected"] is None and report["outcome"] == "no_feasible_solution"
+    assert len(report["recovery"]) == 20
+    assert all(not row["eligible"] for row in report["exports"])
+    assert {"minmax", "histogram", "percentile", "qat"} <= {
+        row["name"] for row in report["comparisons"]
+    }
