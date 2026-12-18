@@ -145,21 +145,21 @@ def test_benchmark_run_logs_diagnostics_json_and_markdown(tmp_path: Path) -> Non
         "weight_flash_kb",
         "macs",
         "peak_sram_kb",
-        "test_accuracy_pct",
+        "val_accuracy_pct",
         "cpu_latency_ms",
         "cpu_latency_p95_ms",
     ):
         assert legacy_key in rec
 
     assert 0.0 <= rec["accuracy"] <= 1.0
-    assert rec["test_accuracy_pct"] == pytest.approx(round(100.0 * rec["accuracy"], 2))
+    assert rec["val_accuracy_pct"] == pytest.approx(round(100.0 * rec["accuracy"], 2))
     assert 0.0 <= rec["macro_f1"] <= 1.0
     assert rec["macro_f1_pct"] == pytest.approx(round(100.0 * rec["macro_f1"], 2))
     assert list(rec["per_class"].keys()) == list(cfg["dataset"]["class_names"])
 
     cm = np.asarray(rec["confusion_matrix"], dtype=np.int64)
     assert cm.shape == (5, 5)
-    assert int(cm.sum()) == len(bundle.datasets["test"])
+    assert int(cm.sum()) == len(bundle.datasets["val"])
     for idx, cls_name in enumerate(cfg["dataset"]["class_names"]):
         assert rec["per_class"][cls_name]["support"] == int(cm[idx].sum())
 

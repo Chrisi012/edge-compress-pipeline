@@ -50,10 +50,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Validate configuration and print the resolved execution plan without running stages.",
     )
+    parser.add_argument("--final-test",action="store_true",
+                        help="Verify and score a frozen single-seed deployment without retraining")
     return parser.parse_args(argv)
 
 
-def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
+def run_pipeline(cfg: dict[str, Any], dry_run: bool = False, *, final_test: bool = False) -> dict[str, Any]:
     """Execute enabled stages in order while loading checkpoints for skipped stages.
 
     Args:
@@ -90,6 +92,25 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     }
 
     stages_cfg = cfg["stages"]
+    if final_test:
+        if not cfg.get("benchmark",{}).get("enabled",False):
+            raise ValueError("Final scoring requires an enabled benchmark")
+        if not dry_run:
+            benchmark = importlib.import_module("eval.benchmark")
+            result = benchmark.run(cfg,artifact_mgr,split="test")
+            summary["benchmark"] = dict(status="completed",result=result)
+            return summary
+    if not dry_run and any(s["enabled"] for s in stages_cfg.values()):
+        root = artifact_mgr.experiment_dir
+        if any((root/name).exists() for name in (
+            "validation_freeze.json","ablation_runs","ablation_table.md","robustness_report.json"
+        )) or any(
+            stage["enabled"] and (
+                (root/stage["metrics_name"]).exists()
+                or (key != "export_edge" and (root/stage["checkpoint_name"]).exists())
+            ) for key,stage in stages_cfg.items()
+        ):
+            raise FileExistsError("Refusing to overwrite an existing run. Use a fresh experiment name.")
     bundle = None if dry_run else build_dataloaders(cfg)
     for stage_name in STAGE_ORDER:
         stage_cfg = stages_cfg[stage_name]
@@ -178,6 +199,16 @@ def run_pipeline(cfg: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
         summary["hardware"] = deployment["compliance"]
         logger.info("Hardware compliance: %s", summary["hardware"]["status"])
 
+    if deployment and deployment["compliance"]["feasible"] and not dry_run:
+        from eval.study import single_panel
+
+        if all(s.get("enabled", True) for s in stages_cfg.values()):
+            try:
+                summary["validation_freeze_sha256"] = single_panel(
+                    cfg,artifact_mgr,bundle,summary["stages"]["export_edge"]["result"],create=True)
+            except ValueError as exc:
+                summary["final_test_blocked"] = str(exc)
+                logger.warning("Final scoring blocked: %s", exc)
     benchmark_cfg = cfg.get("benchmark", {})
     if benchmark_cfg.get("enabled", False):
         if dry_run:
@@ -205,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg["experiment"]["name"] = args.experiment_name
     reuse = all(not stage.get("enabled", True) for stage in cfg["stages"].values())
     validate_config(cfg, search=reuse)
-    summary = run_pipeline(cfg, dry_run=args.dry_run)
+    summary = run_pipeline(cfg, dry_run=args.dry_run,final_test=args.final_test)
     return 0 if summary.get("hardware", {}).get("feasible", True) else 2
 
 

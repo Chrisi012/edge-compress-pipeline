@@ -320,7 +320,7 @@ def test_gpu_sbc_end_to_end_pipeline_and_benchmark(tmp_path: Path) -> None:
     paired = int8_ort_row["parity"]
     assert paired["eager_vs_symmetric_ort"]["runtime"] == "onnxruntime_cpu"
     for pair in paired.values():
-        assert pair["samples"] == cfg["dataset"]["splits"]["test"]
+        assert pair["samples"] == cfg["dataset"]["splits"]["val"]
         assert pair["disagreements"] >= pair["candidate_only_correct"] + pair["reference_only_correct"]
     assert paired["eager_vs_ort"]["top1_agreement_pct"] >= 95.0
     assert int8_ort_row["cpu_latency_ms"] > 0.0
