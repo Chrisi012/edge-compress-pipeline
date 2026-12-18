@@ -363,8 +363,11 @@ def _eval_pytorch_numpy(
     for xb, _ in loader:
         logits = model(xb.to("cpu"))
         preds.extend(int(v) for v in logits.argmax(dim=1).tolist())
-    return compute_classification_metrics(
-        y_true=y_true, y_pred=preds, num_classes=num_classes, class_names=class_names
+    return dict(
+        predictions=preds,
+        **compute_classification_metrics(
+            y_true=y_true, y_pred=preds, num_classes=num_classes, class_names=class_names
+        ),
     )
 
 
@@ -395,8 +398,11 @@ def _eval_litert_numpy(
         interp.invoke()
         out_q = interp.get_tensor(out_det["index"]).reshape(-1)
         preds.append(int(np.argmax(out_q)))
-    return compute_classification_metrics(
-        y_true=y_true, y_pred=preds, num_classes=num_classes, class_names=class_names
+    return dict(
+        predictions=preds,
+        **compute_classification_metrics(
+            y_true=y_true, y_pred=preds, num_classes=num_classes, class_names=class_names
+        ),
     )
 
 
@@ -420,8 +426,11 @@ def _eval_ort_numpy(
         arr = np.ascontiguousarray(x_norm[i : i + 1], dtype=dtype)
         logits = session.run(None, {in_name: arr})[0]
         preds.append(int(np.argmax(logits, axis=1)[0]))
-    return compute_classification_metrics(
-        y_true=y_true, y_pred=preds, num_classes=num_classes, class_names=class_names
+    return dict(
+        predictions=preds,
+        **compute_classification_metrics(
+            y_true=y_true, y_pred=preds, num_classes=num_classes, class_names=class_names
+        ),
     )
 
 
@@ -526,6 +535,16 @@ def run_robustness_suite(
     x_test_norm, y_test = x_test_norm[indices], y_test[indices]
 
     x_test_raw = _unstandardize_tensor(x_test_norm, bundle.standardizer)
+    if not np.allclose(
+        _standardize_tensor(x_test_raw, bundle.standardizer), x_test_norm, atol=1e-5
+    ):
+        raise ValueError("Invalid preprocessing round trip")
+    if (
+        target == "gpu_sbc"
+        and cfg.get("data", {}).get("source") == "file"
+        and (x_test_raw.min() < -1e-5 or x_test_raw.max() > 1 + 1e-5)
+    ):
+        raise ValueError("Expected unstandardized RGB in [0,1]")
     if bundle.standardizer is not None:
         ch_std = np.asarray(bundle.standardizer.std, dtype=np.float32).reshape(-1)
     else:
@@ -551,7 +570,8 @@ def run_robustness_suite(
             res = _eval_litert_numpy(
                 obj, x_eval, y_test, num_classes=num_classes, class_names=class_names
             )
-            assert res is not None
+            if res is None:
+                raise ValueError(f"Missing LiteRT artifact {obj}")
             return res
         res = _eval_ort_numpy(
             obj,
@@ -561,7 +581,8 @@ def run_robustness_suite(
             class_names=class_names,
             fp16=(kind_tag == "ort_fp16"),
         )
-        assert res is not None
+        if res is None:
+            raise ValueError(f"Missing ONNX artifact {obj}")
         return res
 
     # Build perturbation schedule starting with clean baseline
@@ -570,6 +591,8 @@ def run_robustness_suite(
         for sev in severities:
             schedule.append((p_kind, float(sev)))
 
+    if len(schedule) < 2 or len(set(schedule)) != len(schedule):
+        raise ValueError("Require distinct nonempty perturbations")
     results = []
     paired = []
     clean = {}
@@ -599,8 +622,22 @@ def run_robustness_suite(
                 raw = apply_vision_perturbation(x_test_raw, p_kind, sev, seed=p_seed)
                 x = _standardize_tensor(raw, bundle.standardizer)
             for i, ev_map in enumerate(loaded_per_dir):
+                predictions = {}
                 for name in model_names:
                     diag = _eval_one(*ev_map[name], x)
+                    predictions[name] = np.asarray(diag.pop("predictions"))
+                    if ev_map[name][0] != "pytorch":
+                        ref = (
+                            "Retrained (CE+KD)"
+                            if ev_map[name][0] == "ort_fp16"
+                            else "INT8 QAT (PyTorch)"
+                        )
+                        diag.update(
+                            reference=ref,
+                            agreement_pct=float(
+                                100 * np.mean(predictions[name] == predictions[ref])
+                            ),
+                        )
                     observations[name][i].append(dict(draw=draw, **diag))
 
         per_model_stats = {}
@@ -665,7 +702,7 @@ def run_robustness_suite(
         "provenance": list(provenance),
         "perturbation_seeds": seeds,
         "eager_only": eager_only,
-        "perturbation_seed": int(seed),
+        "perturbation_seed": seeds[0] if len(seeds) == 1 else None,
         "models": model_names,
         "overall_summary": overall_perturbed,
         "results": results,
@@ -748,8 +785,8 @@ def plot_robustness_results(report: dict[str, Any], output_path: Path) -> Path:
             y_vals = [clean_row["models"][m_name]["macro_f1_pct"]["mean"]] + [
                 r["models"][m_name]["macro_f1_pct"]["mean"] for r in fam_rows
             ]
-            y_errs = [clean_row["models"][m_name]["macro_f1_pct"]["std"]] + [
-                r["models"][m_name]["macro_f1_pct"]["std"] for r in fam_rows
+            y_errs = [clean_row["models"][m_name]["macro_f1_pct"]["ci_half_width"]] + [
+                r["models"][m_name]["macro_f1_pct"]["ci_half_width"] for r in fam_rows
             ]
             color = palette[m_idx % len(palette)]
             ax.plot(x_pos, y_vals, marker="o", linewidth=1.8, color=color, label=m_name)
@@ -769,7 +806,8 @@ def plot_robustness_results(report: dict[str, Any], output_path: Path) -> Path:
 
     handles, labels = axes_flat[0].get_legend_handles_labels()
     fig.suptitle(
-        f"{report['experiment']} — Perturbation Robustness ({report['num_seeds_evaluated']} seed(s))",
+        f"{report['experiment']} — Simulated {report['split']} robustness "
+        f"({report['num_seeds_evaluated']} seed(s), 95% seed CI where defined)",
         y=0.995,
         fontsize=12.0,
         fontweight="semibold",

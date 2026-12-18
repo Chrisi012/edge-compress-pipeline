@@ -139,6 +139,8 @@ def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
     assert gpu_rep["samples"] == 12 and len(set(gpu_rep["sample_indices"])) == 12
     assert min(gpu_rep["class_counts"]) >= 1
     stats = gpu_rep["results"][1]["models"]["FP32 Base"]
+    runtime = gpu_rep["results"][1]["models"]["ONNX INT8 QDQ (ORT)"]["observations"][0]
+    assert len(runtime) == 2 and 0 <= runtime[0]["agreement_pct"] <= 100
     assert stats["paired_vs_clean_pp"]["n"] == 1
     assert stats["paired_vs_clean_pp"]["t_pvalue_adjusted"] is None
     assert len(stats["observations"][0]) == 2

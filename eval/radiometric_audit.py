@@ -95,7 +95,53 @@ def diagnose(root, cfg, n=300, seed=1729):
     return report
 
 
+def plot_diagnostic(report, path):
+    import matplotlib.pyplot as plt
+
+    xs = [0, 0.02, 0.05, 0.10]
+    cases = [report["cases"][str(s)] for s in xs]
+    with plt.rc_context({"svg.fonttype": "none", "svg.hashsalt": "eurosat-validation"}):
+        fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), layout="constrained")
+        fig.suptitle(
+            f"EuroSAT RGB  ·  simulated noise  ·  {report['samples']} validation images",
+            weight="bold",
+        )
+        colors = ["#075985", "#c2410c", "#0f766e"]
+        for i, (name, label) in enumerate(
+            (("fp32", "Retrained FP32"), ("int8", "QAT INT8"), ("ort", "ORT QDQ"))
+        ):
+            values = [100 * c["metrics"][name]["macro_f1"] for c in cases]
+            axes[0].plot(
+                xs, values, color=colors[i], marker="o", ms=9 - 3 * i, lw=3 - i, label=label
+            )
+        for i, (name, label) in enumerate(
+            (("input", "Input"), ("conv_3", "Last convolution"), ("classifier", "Classifier"))
+        ):
+            axes[1].plot(
+                xs,
+                [100 * c["layers"][name]["saturation_rate"] for c in cases],
+                marker="o",
+                color=colors[i],
+                label=label,
+            )
+        for ax, title in zip(axes, ("Macro-F1 (%)", "Saturation (%)"), strict=True):
+            ax.set(xticks=xs, xlabel="Gaussian σ in [0, 1] RGB units", ylabel=title, ylim=(0, None))
+            ax.grid(axis="y", alpha=0.25)
+            ax.spines[["top", "right"]].set_visible(False)
+            ax.legend(frameon=False, fontsize=9)
+        fig.savefig(path, metadata={"Date": None})
+        plt.close(fig)
+
+
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plot", type=Path)
+    args = parser.parse_args()
     cfg = load_config("configs/research/gpu_sbc_eurosat_research.yaml")
     root = Path("artifacts/gpu_sbc_eurosat_research_v1/ablation_runs/seed_42/06_qat_int8")
-    print(json.dumps(diagnose(root, cfg), allow_nan=False))
+    result = diagnose(root, cfg)
+    if args.plot:
+        plot_diagnostic(result, args.plot)
+    print(json.dumps(result, allow_nan=False))
