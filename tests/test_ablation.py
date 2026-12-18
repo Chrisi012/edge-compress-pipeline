@@ -167,6 +167,12 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, mo
         "+ PTQ INT8 (Histogram)",
         "+ QAT INT8",
     ]
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        assert loaded["outcome"] == "no_feasible_solution"
+        assert not (out_dir / "validation_freeze.json").exists()
+        assert [r["configuration"] for r in loaded["per_seed"]["42"]["rows"]] == expected_configs
+        assert len(orders) == 8 and orders[2:4] == orders[4:6]
+        return
     assert loaded["configurations"] == expected_configs
     from eval.robustness import run_robustness_suite
 
@@ -174,6 +180,9 @@ def test_run_ablation_single_seed_shared_geometry_and_reports(tmp_path: Path, mo
                                   output_dir=out_dir, split="val", perturbations={"gaussian_noise":[0.1]},
                                   eager_only=True)
     assert replay["split"] == "val" and replay["num_test_samples"] is None
+    selected = report["per_seed"]["42"]["validation_selection"]
+    assert replay["provenance"][0]["winner"] == selected["selected_configuration"]
+    assert selected["deployment"].endswith(replay["provenance"][0]["deployment"])
     assert report["seeds"] == [42]
     assert len(orders) == 8  # two epochs each of base, CE, KD, QAT
     assert orders[2:4] == orders[4:6]
@@ -262,6 +271,12 @@ def test_run_ablation_multi_seed_and_file_source_cli(tmp_path: Path) -> None:
             str(out_dir),
         ]
     )
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        assert rc == 2
+        report = json.loads((out_dir / "ablation_table.json").read_text())
+        assert report["outcome"] == "no_feasible_solution" and report["seeds"] == [42,123]
+        assert all("accuracy_pct" not in row for seed in report["per_seed"].values() for row in seed["rows"])
+        return
     assert rc == 0
 
     json_path = out_dir / "ablation_table.json"
