@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from eval.robustness import (
     apply_imu_perturbation,
     apply_vision_perturbation,
     run_robustness_suite,
+    stratified_indices,
 )
 from run_pipeline import run_pipeline
 from utils import load_config
@@ -100,6 +102,7 @@ def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
         output_dir=tmp_path / "rob_esp_out",
         perturbations={"gaussian_noise": [0.2], "mounting_rotation": [15.0]},
         plot_path=esp_plot,
+        eager_only=importlib.util.find_spec("ai_edge_litert") is None,
     )
     assert esp_plot.is_file() and esp_plot.stat().st_size > 5_000
     assert (tmp_path / "rob_esp_out" / "robustness_table.md").is_file()
@@ -127,6 +130,37 @@ def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
         output_dir=tmp_path / "rob_gpu_out",
         perturbations={"brightness_shift": [0.1], "contrast_haze": [0.3]},
         plot_path=gpu_plot,
+        max_samples=12,
+        perturbation_seeds=[4, 9],
     )
     assert gpu_plot.is_file() and gpu_plot.stat().st_size > 5_000
     assert {"FP32 Base", "ONNX FP16 (ORT)", "ONNX INT8 QDQ (ORT)"} <= set(gpu_rep["models"])
+
+    assert gpu_rep["samples"] == 12 and len(set(gpu_rep["sample_indices"])) == 12
+    assert min(gpu_rep["class_counts"]) >= 1
+    stats = gpu_rep["results"][1]["models"]["FP32 Base"]
+    assert stats["paired_vs_clean_pp"]["n"] == 1
+    assert stats["paired_vs_clean_pp"]["t_pvalue_adjusted"] is None
+    assert len(stats["observations"][0]) == 2
+    assert sum(map(sum, stats["observations"][0][0]["confusion_matrix"])) == 12
+    assert len(stats["observations"][0][0]["per_class"]) == 10
+    kwargs = dict(experiment_dirs=[tmp_path / "rob_gpu"], output_dir=tmp_path / "out")
+    with pytest.raises(ValueError, match="Repeated"):
+        run_robustness_suite(
+            cfg_gpu, **{**kwargs, "experiment_dirs": kwargs["experiment_dirs"] * 2}
+        )
+    (tmp_path / "rob_gpu/model_fp16.onnx").unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        run_robustness_suite(cfg_gpu, **kwargs)
+
+
+def test_sampling_is_stratified_and_spreads_windows_over_subjects():
+    y = np.repeat([0, 1], [60, 20])
+    subjects = np.tile([11, 12, 13, 14], 20)
+    ids = stratified_indices(y, 16, 185, subjects)
+    np.testing.assert_array_equal(ids, stratified_indices(y, 16, 185, subjects))
+    assert len(set(ids)) == 16 and np.bincount(y[ids]).tolist() == [12, 4]
+    assert len(set(subjects[ids[y[ids] == 1]])) == 4
+    assert not np.array_equal(ids, stratified_indices(y, 16, 186, subjects))
+    with pytest.raises(ValueError):
+        stratified_indices(y, 1, 0)

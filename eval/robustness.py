@@ -13,6 +13,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib
 import importlib.util
 import math
@@ -29,12 +30,15 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from data import build_dataloaders
 from eval.benchmark import compute_classification_metrics
-from eval.statistics import summarize_metric
+from eval.statistics import adjust_comparisons, paired_comparison, summarize_metric
 from utils.artifacts import (
     StageArtifactManager,
+    _digest,
     atomic_output_path,
     atomic_write_json,
     atomic_write_text,
+    file_sha256,
+    split_digest,
 )
 from utils.config import load_config, validate_config
 from utils.training import load_model_from_checkpoint
@@ -61,6 +65,46 @@ DEFAULT_VISION_PERTURBATIONS: dict[str, list[float]] = {
     "channel_gain": [0.08, 0.18, 0.30],
     "hot_pixels": [0.002, 0.010, 0.025],
 }
+
+
+def stratified_indices(labels, limit, seed, subjects=None):
+    """Allocate proportional class quotas, then spread each quota over subjects."""
+    labels = np.asarray(labels)
+    if (
+        labels.ndim != 1
+        or not labels.size
+        or (limit is not None and (type(limit) is not int or limit < 1))
+    ):
+        raise ValueError("Invalid sample limit or labels")
+    if subjects is not None and np.shape(subjects) != labels.shape:
+        raise ValueError("Unaligned subject IDs")
+    if limit is None or limit >= labels.size:
+        return np.arange(labels.size)
+    rng = np.random.default_rng(seed)
+    classes, sizes = np.unique(labels, return_counts=True)
+    if limit < len(classes):
+        raise ValueError("Sample limit must cover every class")
+    targets = sizes * (limit / len(labels))
+    quotas = np.maximum(1, targets.astype(int))
+    while quotas.sum() != limit:
+        direction = 1 if quotas.sum() < limit else -1
+        allowed = quotas < sizes if direction > 0 else quotas > 1
+        quotas[np.argmax(np.where(allowed, direction * (targets - quotas), -np.inf))] += direction
+    ids = []
+    for label, count in zip(classes, quotas, strict=True):
+        group = np.flatnonzero(labels == label)
+        if subjects is None:
+            ids.extend(rng.choice(group, count, replace=False))
+        else:
+            sub = np.asarray(subjects)[group]
+            pools = [rng.permutation(group[sub == v]).tolist() for v in np.unique(sub)]
+            while count:
+                rng.shuffle(pools)
+                for pool in pools:
+                    if pool and count:
+                        ids.append(pool.pop())
+                        count -= 1
+    return rng.permutation(ids)
 
 
 def _random_so3_rotation(angle_deg: float, rng: np.random.Generator) -> np.ndarray:
@@ -313,60 +357,66 @@ def _eval_ort_numpy(
     )
 
 
-def _load_models_from_dir(
-    cfg: dict[str, Any],
-    exp_dir: Path,
-) -> dict[str, tuple[str, Any]]:
-    """Load available FP32 Base, Retrained FP32, INT8 QAT, and exported runtime evaluators."""
-    target = str(cfg["target"]["name"]).lower()
-    evaluators: dict[str, tuple[str, Any]] = {}
+def _load_models_from_dir(cfg, exp_dir, bundle, eager_only):
+    """Require one complete deployment and its matching training parents."""
+    from stages.export.integrity import verify_export_artifacts
 
-    def _find_ckpt(filename: str, alt_subdir: str | None = None) -> Path | None:
-        direct = exp_dir / filename
-        if direct.is_file():
-            return direct
-        if alt_subdir is not None:
-            alt = exp_dir / alt_subdir / filename
-            if alt.is_file():
-                return alt
-        return None
+    settings = copy.deepcopy(cfg)
+    base_dir = retrain_dir = quant_dir = exp_dir
+    if (exp_dir / "06_qat_int8").is_dir():
+        from eval.run_ablation import _configure_stage2_kd, _configure_stage3_quant
 
-    base_p = _find_ckpt("base_fp32.pth", "00_base_fp32")
-    if base_p is not None:
-        mgr = StageArtifactManager(base_p.parent.name, artifacts_root=base_p.parent.parent)
-        ckpt = mgr.load_checkpoint(base_p.name, map_location="cpu")
-        evaluators["FP32 Base"] = ("pytorch", load_model_from_checkpoint(ckpt, device="cpu"))
-
-    retrain_p = _find_ckpt("retrained_model.pth", "03_retrain_kd")
-    if retrain_p is not None:
-        mgr = StageArtifactManager(retrain_p.parent.name, artifacts_root=retrain_p.parent.parent)
-        ckpt = mgr.load_checkpoint(retrain_p.name, map_location="cpu")
-        evaluators["Retrained (CE+KD)"] = ("pytorch", load_model_from_checkpoint(ckpt, device="cpu"))
-
-    qat_p = _find_ckpt("quantized_qat.pth", "06_qat_int8")
-    if qat_p is not None:
-        mgr = StageArtifactManager(qat_p.parent.name, artifacts_root=qat_p.parent.parent)
-        ckpt = mgr.load_checkpoint(qat_p.name, map_location="cpu")
-        evaluators["INT8 QAT (PyTorch)"] = (
-            "pytorch",
-            STAGE3_MOD.load_quantized_model_from_checkpoint(ckpt),
+        base_dir = exp_dir / "00_base_fp32"
+        retrain_dir = exp_dir / "03_retrain_kd"
+        quant_dir = exp_dir / "06_qat_int8"
+        settings["dataset"].setdefault("split_seed", cfg["experiment"]["seed"])
+        settings["stages"]["prune"]["target_ratio"] = cfg.get("research", {}).get(
+            "pruning_ratio", settings["stages"]["prune"]["target_ratio"]
         )
+        settings = _configure_stage3_quant(
+            _configure_stage2_kd(settings, kd_enabled=True), observer=None, run_qat=True
+        )
+    manager = StageArtifactManager(quant_dir.name, quant_dir.parent)
+    stage = settings["stages"]["export_edge"]
+    meta = manager.load_metrics(stage["metrics_name"])
+    run = meta["provenance"]["run"]
+    settings["experiment"]["seed"] = run["seed"]
+    export = verify_export_artifacts(settings, manager, bundle)
+    hashes = dict(export["artifact_sha256"])
 
-    if target == "esp32":
-        tfl_p = _find_ckpt("model_int8.tflite", "06_qat_int8")
-        if tfl_p is not None and importlib.util.find_spec("ai_edge_litert") is not None:
-            evaluators["LiteRT INT8 (.tflite)"] = ("litert", tfl_p)
-    else:
-        fp16_p = _find_ckpt("model_fp16.onnx", "06_qat_int8")
-        if fp16_p is not None:
-            evaluators["ONNX FP16 (ORT)"] = ("ort_fp16", fp16_p)
-        qdq_p = _find_ckpt("model_int8_qdq.onnx", "06_qat_int8")
-        if qdq_p is not None:
-            evaluators["ONNX INT8 QDQ (ORT)"] = ("ort_qdq", qdq_p)
+    def load(folder, key):
+        mgr = StageArtifactManager(folder.name, folder.parent)
+        mgr.bind_run(settings, bundle)
+        name = settings["stages"][key]["checkpoint_name"]
+        hashes[name] = file_sha256(folder / name)
+        return mgr.load_checkpoint(name, map_location="cpu")
 
-    if not evaluators:
-        raise FileNotFoundError(f"No supported checkpoints or exports found under {exp_dir}")
-    return evaluators
+    base = load(base_dir, "train_base")
+    retrained = load(retrain_dir, "retrain")
+    qat = load(quant_dir, "quantize_qat")
+    for folder, key in ((retrain_dir, "train_base"), (quant_dir, "retrain")):
+        name = settings["stages"][key]["checkpoint_name"]
+        if file_sha256(folder / name) != hashes[name]:
+            raise ValueError("Mixed robustness checkpoints")
+    evaluators = {
+        "FP32 Base": ("pytorch", load_model_from_checkpoint(base, device="cpu")),
+        "Retrained (CE+KD)": ("pytorch", load_model_from_checkpoint(retrained, device="cpu")),
+        "INT8 QAT (PyTorch)": ("pytorch", STAGE3_MOD.load_quantized_model_from_checkpoint(qat)),
+    }
+    if not eager_only:
+        if cfg["target"]["name"] == "esp32":
+            if importlib.util.find_spec("ai_edge_litert") is None:
+                raise RuntimeError(
+                    "LiteRT unavailable. Use --eager-only for a separate eager study."
+                )
+            evaluators["LiteRT INT8 (.tflite)"] = ("litert", quant_dir / "model_int8.tflite")
+        else:
+            evaluators["ONNX FP16 (ORT)"] = ("ort_fp16", quant_dir / "model_fp16.onnx")
+            evaluators["ONNX INT8 QDQ (ORT)"] = ("ort", quant_dir / "model_int8_qdq.onnx")
+        for kind, path in evaluators.values():
+            if kind != "pytorch" and path.name not in hashes:
+                raise ValueError(f"Incomplete runtime comparison: {path.name}")
+    return evaluators, dict(training_seed=run["seed"], artifact_sha256=hashes)
 
 
 def run_robustness_suite(
@@ -377,6 +427,10 @@ def run_robustness_suite(
     perturbations: dict[str, Sequence[float]] | None = None,
     seed: int = 42,
     max_samples: int | None = None,
+    perturbation_seeds: Sequence[int] | None = None,
+    sampling_seed: int = 1729,
+    eager_only: bool = False,
+    split: str = "test",
     data_bundle: Any | None = None,
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -384,22 +438,31 @@ def run_robustness_suite(
     validate_config(cfg)
     target = str(cfg["target"]["name"]).lower()
     bundle = data_bundle or build_dataloaders(cfg)
-    test_ds = bundle.datasets["test"]
+    if split not in ("val", "test") or not experiment_dirs:
+        raise ValueError("Expected validation or final test and at least one experiment")
+    loaded = [_load_models_from_dir(cfg, Path(d), bundle, eager_only) for d in experiment_dirs]
+    loaded_per_dir, provenance = zip(*loaded, strict=True)
+    model_names = list(loaded_per_dir[0])
+    if len({r["training_seed"] for r in provenance}) != len(provenance):
+        raise ValueError("Repeated training seed")
+    if any(list(panel) != model_names for panel in loaded_per_dir):
+        raise ValueError("Incomplete runtime comparison")
+    test_ds = bundle.datasets[split]
     class_names = list(bundle.class_names)
     num_classes = len(class_names)
 
     x_test_norm = test_ds.x.detach().cpu().numpy()
     y_test = test_ds.y.detach().cpu().numpy()
-    if max_samples is not None and max_samples < len(y_test):
-        x_test_norm = x_test_norm[: int(max_samples)]
-        y_test = y_test[: int(max_samples)]
+    subjects = getattr(test_ds, "subject_ids", None)
+    indices = stratified_indices(y_test, max_samples, sampling_seed, subjects)
+    x_test_norm, y_test = x_test_norm[indices], y_test[indices]
 
     x_test_raw = _unstandardize_tensor(x_test_norm, bundle.standardizer)
     if bundle.standardizer is not None:
         ch_std = np.asarray(bundle.standardizer.std, dtype=np.float32).reshape(-1)
     else:
         axes = (0, 2) if x_test_raw.ndim == 3 else (0, 2, 3)
-        ch_std = np.maximum(x_test_raw.std(axis=axes).astype(np.float32), 1e-6)
+        ch_std = np.maximum(bundle.datasets["train"].x.numpy().std(axis=axes), 1e-6)
 
     suite = (
         dict(perturbations)
@@ -410,11 +473,6 @@ def run_robustness_suite(
             else dict(DEFAULT_VISION_PERTURBATIONS)
         )
     )
-
-    loaded_per_dir = [_load_models_from_dir(cfg, Path(d)) for d in experiment_dirs]
-    model_names = list(loaded_per_dir[0].keys())
-    for ev_map in loaded_per_dir[1:]:
-        model_names = [m for m in model_names if m in ev_map]
 
     def _eval_one(kind_tag: str, obj: Any, x_eval: np.ndarray) -> dict[str, Any]:
         if kind_tag == "pytorch":
@@ -444,68 +502,101 @@ def run_robustness_suite(
         for sev in severities:
             schedule.append((p_kind, float(sev)))
 
-    results: list[dict[str, Any]] = []
-    clean_macro_f1_by_model: dict[str, list[float]] = {}
-
-    for step_idx, (p_kind, sev) in enumerate(schedule):
-        p_seed = int(seed) + 1009 * (step_idx + 1)
-        if target == "esp32":
-            x_pert_raw = apply_imu_perturbation(
-                x_test_raw, p_kind, sev, channel_std=ch_std, seed=p_seed
-            )
-        else:
-            x_pert_raw = apply_vision_perturbation(x_test_raw, p_kind, sev, seed=p_seed)
-        x_pert_norm = _standardize_tensor(x_pert_raw, bundle.standardizer)
-
-        per_model_stats: dict[str, Any] = {}
-        for m_name in model_names:
-            accs: list[float] = []
-            f1s: list[float] = []
-            for ev_map in loaded_per_dir:
-                kind_tag, obj = ev_map[m_name]
-                diag = _eval_one(kind_tag, obj, x_pert_norm)
-                accs.append(100.0 * float(diag["accuracy"]))
-                f1s.append(100.0 * float(diag["macro_f1"]))
+    results = []
+    paired = []
+    clean = {}
+    seeds = [seed] if perturbation_seeds is None else list(perturbation_seeds)
+    if (
+        not seeds
+        or len(set(seeds)) != len(seeds)
+        or any(type(v) is not int or v < 0 for v in seeds)
+    ):
+        raise ValueError("Expected distinct nonnegative perturbation seeds")
+    for p_kind, sev in schedule:
+        observations = {name: [[] for _ in loaded_per_dir] for name in model_names}
+        if not math.isfinite(sev) or sev < 0:
+            raise ValueError("Invalid severity")
+        for draw in seeds[:1] if p_kind == "clean" else seeds:
+            # Common random numbers across severities. Adding another family
+            # never changes existing draws.
+            p_seed = int(_digest([draw, p_kind])[:16], 16)
             if p_kind == "clean":
-                clean_macro_f1_by_model[m_name] = list(f1s)
-            acc_stat = summarize_metric(accs)
-            f1_stat = summarize_metric(f1s)
-            clean_refs = clean_macro_f1_by_model[m_name]
-            retention = [
-                (f1_v / max(c_v, 1e-6)) * 100.0 for f1_v, c_v in zip(f1s, clean_refs)
-            ]
-            ret_stat = summarize_metric(retention)
-            per_model_stats[m_name] = {
-                "accuracy_pct": acc_stat,
-                "macro_f1_pct": f1_stat,
-                "macro_f1_retention_pct": ret_stat,
-            }
+                x = x_test_norm
+            elif target == "esp32":
+                raw = apply_imu_perturbation(
+                    x_test_raw, p_kind, sev, channel_std=ch_std, seed=p_seed
+                )
+                x = _standardize_tensor(raw, bundle.standardizer)
+            else:
+                raw = apply_vision_perturbation(x_test_raw, p_kind, sev, seed=p_seed)
+                x = _standardize_tensor(raw, bundle.standardizer)
+            for i, ev_map in enumerate(loaded_per_dir):
+                for name in model_names:
+                    diag = _eval_one(*ev_map[name], x)
+                    observations[name][i].append(dict(draw=draw, **diag))
 
-        results.append(
-            {
-                "perturbation": p_kind,
-                "severity": sev,
-                "models": per_model_stats,
-            }
-        )
+        per_model_stats = {}
+        for name, panel in observations.items():
+            f1 = [float(100 * np.mean([d["macro_f1"] for d in runs])) for runs in panel]
+            acc = [float(100 * np.mean([d["accuracy"] for d in runs])) for runs in panel]
+            if p_kind == "clean":
+                clean[name] = f1
+            retention = [
+                100 * value / ref for value, ref in zip(f1, clean[name], strict=True) if ref
+            ]
+            entry = dict(
+                accuracy_pct=summarize_metric(acc),
+                macro_f1_pct=summarize_metric(f1),
+                macro_f1_retention_pct=summarize_metric(retention)
+                if len(retention) == len(f1)
+                else None,
+                observations=panel,
+            )
+            if p_kind != "clean":
+                entry["paired_vs_clean_pp"] = paired_comparison(f1, clean[name])
+                paired.append(entry["paired_vs_clean_pp"])
+            per_model_stats[name] = entry
+        results.append(dict(perturbation=p_kind, severity=sev, models=per_model_stats))
+    adjust_comparisons(paired)
 
     # Aggregate mean Macro-F1 across all non-clean perturbations per model
     non_clean = [r for r in results if r["perturbation"] != "clean"]
     overall_perturbed: dict[str, Any] = {}
     for m_name in model_names:
         mean_f1_vals = [r["models"][m_name]["macro_f1_pct"]["mean"] for r in non_clean]
-        mean_ret_vals = [r["models"][m_name]["macro_f1_retention_pct"]["mean"] for r in non_clean]
+        mean_ret_vals = [
+            r["models"][m_name]["macro_f1_retention_pct"]["mean"]
+            for r in non_clean
+            if r["models"][m_name]["macro_f1_retention_pct"] is not None
+        ]
         overall_perturbed[m_name] = {
             "clean_macro_f1_pct": results[0]["models"][m_name]["macro_f1_pct"]["mean"],
-            "mean_perturbed_macro_f1_pct": round(float(np.mean(mean_f1_vals)), 4) if mean_f1_vals else 0.0,
-            "mean_macro_f1_retention_pct": round(float(np.mean(mean_ret_vals)), 4) if mean_ret_vals else 100.0,
+            "mean_perturbed_macro_f1_pct": round(float(np.mean(mean_f1_vals)), 4)
+            if mean_f1_vals
+            else 0.0,
+            "mean_macro_f1_retention_pct": round(float(np.mean(mean_ret_vals)), 4)
+            if mean_ret_vals
+            else None,
         }
 
     report: dict[str, Any] = {
         "experiment": str(cfg["experiment"]["name"]),
         "target": target,
         "num_seeds_evaluated": len(experiment_dirs),
-        "num_test_samples": int(len(y_test)),
+        "num_test_samples": len(y_test) if split == "test" else None,
+        "samples": len(y_test),
+        "sample_indices": indices.tolist(),
+        "split": split,
+        "sampling_seed": sampling_seed,
+        "split_sha256": split_digest(test_ds),
+        "class_counts": np.bincount(y_test, minlength=num_classes).tolist(),
+        "class_names": class_names,
+        "subjects": None if subjects is None else int(len(np.unique(subjects[indices]))),
+        "standardizer": bundle.standardizer.to_dict() if bundle.standardizer else None,
+        "evidence": "simulated",
+        "provenance": list(provenance),
+        "perturbation_seeds": seeds,
+        "eager_only": eager_only,
         "perturbation_seed": int(seed),
         "models": model_names,
         "overall_summary": overall_perturbed,
@@ -531,7 +622,7 @@ def format_robustness_markdown(report: dict[str, Any]) -> str:
         f"# Perturbation Robustness Evaluation ({report['experiment']})",
         "",
         f"- **Target**: `{report['target']}` | **Evaluated Seeds**: `{report['num_seeds_evaluated']}` | "
-        f"**Test Samples**: `{report['num_test_samples']}`",
+        f"**Simulated** on {report['split']} ({report['samples']} samples)",
         "",
         "| Perturbation | Severity | " + " | ".join(f"{m} Macro-F1 (%)" for m in models) + " |",
         "|---|---:|" + "|".join("---:" for _ in models) + "|",
@@ -556,9 +647,11 @@ def format_robustness_markdown(report: dict[str, Any]) -> str:
     )
     for m in models:
         ov = report["overall_summary"][m]
+        retention = ov["mean_macro_f1_retention_pct"]
+        value = f"{retention:.2f}%" if retention is not None else "n/a"
         lines.append(
             f"| {m} | {ov['clean_macro_f1_pct']:.2f} | {ov['mean_perturbed_macro_f1_pct']:.2f} | "
-            f"{ov['mean_macro_f1_retention_pct']:.2f}% |"
+            f"{value} |"
         )
     return "\n".join(lines)
 
@@ -648,6 +741,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         required=True,
         help="Directory for robustness_report.json and robustness_table.md.",
     )
+    parser.add_argument("--sampling-seed", type=int, default=1729)
+    parser.add_argument("--perturbation-seeds", type=int, nargs="+")
+    parser.add_argument("--split", choices=["val", "test"], default="test")
+    parser.add_argument("--eager-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42, help="Perturbation RNG seed.")
     parser.add_argument(
         "--max-samples",
@@ -668,6 +765,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         experiment_dirs=args.experiment_dirs,
         output_dir=args.output_dir,
         seed=args.seed,
+        split=args.split,
+        sampling_seed=args.sampling_seed,
+        perturbation_seeds=args.perturbation_seeds,
+        eager_only=args.eager_only,
         max_samples=args.max_samples,
         plot_path=args.plot_out,
     )
