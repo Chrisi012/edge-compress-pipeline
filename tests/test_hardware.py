@@ -11,6 +11,10 @@ from models.liveness import Op, live_memory
 from utils.config import load_config, validate_config
 from utils.hardware import assess, rank_candidates, read_measurements
 
+CONTEXT = dict(hardware="esp32", runtime_version="test", precision="int8",
+               power_mode="test", clocks="fixed", protocol="edge-p95-v1", campaign_id="one")
+BOUND = dict(CONTEXT, input_shape=[1, 1, 128, 6])
+
 
 def profile():
     cfg = load_config("configs/imu_esp32.yaml")
@@ -129,9 +133,9 @@ def test_latency_energy_objectives_and_missing_evidence():
 def test_read_measurements_rejects_ambiguous_evidence(tmp_path):
     cfg = profile()
     path = tmp_path / "measurements.json"
-    cfg["optimization"].update(device_id="fixture", measurements=str(path))
+    cfg["optimization"].update(device_id="fixture", measurements=str(path), measurement_context=CONTEXT)
     row = dict(artifact_sha256="b" * 64, latency_ms=3)
-    doc = dict(target="esp32", runtime="tflm", device_id="fixture", batch_size=1, records=[row])
+    doc = dict(target="esp32", runtime="tflm", device_id="fixture", batch_size=1, context=BOUND, records=[row])
     path.write_text(json.dumps(doc))
     values = read_measurements(cfg)
     assert assess(cfg, candidate()["resources"], values)["feasible"]
@@ -141,6 +145,8 @@ def test_read_measurements_rejects_ambiguous_evidence(tmp_path):
         dict(target="gpu_sbc"),
         dict(device_id="other"),
         dict(batch_size=2),
+        *(dict(context=dict(BOUND, **{k:"changed"})) for k in BOUND),
+        dict(context=None),
         dict(records=[row, row]),
         dict(records=[dict(row, energy_mj=float("nan"))]),
         dict(records=[dict(row, artifact_sha256="x")]),
@@ -197,12 +203,12 @@ def test_cold_sweep_never_iterates_test_and_can_rescore(tmp_path, monkeypatch):
                 target="esp32",
                 runtime="tflm",
                 batch_size=1,
-                device_id="fixture",
+                device_id="fixture", context=BOUND,
                 records=[dict(artifact_sha256=p["resources"]["sha256"], latency_ms=2)],
             )
         )
     )
-    cfg["optimization"].update(measurements=str(measurements), device_id="fixture")
+    cfg["optimization"].update(measurements=str(measurements), device_id="fixture", measurement_context=CONTEXT)
     source = root / "pareto_sweep.json"
     snapshot = source.read_bytes()
     replay = sweep.run_pareto_sweep(cfg, rescore=source)
@@ -304,12 +310,12 @@ def test_runtime_campaign_recomputes_scores_and_excludes_missing_device_records(
     bundle = sweep.build_dataloaders(cfg)
     ds = bundle.datasets["val"]
     path = tmp_path / "validation.json"
-    cfg["optimization"].update(runtime_validation=str(path), device_id="device-a")
+    cfg["optimization"].update(runtime_validation=str(path), device_id="device-a", measurement_context=CONTEXT)
     records = [
         dict(artifact_sha256="b" * 64, predictions=ds.y.tolist()),
         dict(artifact_sha256="a" * 64, predictions=((ds.y + 1) % 5).tolist()),
     ]
-    doc = dict(records=records, split="val", split_sha256=split_digest(ds),
+    doc = dict(records=records, context=BOUND,batch_size=1, split="val", split_sha256=split_digest(ds),
                target="esp32", runtime="tflm", device_id="device-a")
     path.write_text(json.dumps(doc))
     points = [candidate("a", 0.9), candidate("b", 0.8), candidate("c", 1.0)]

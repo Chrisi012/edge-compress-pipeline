@@ -27,7 +27,13 @@ from stages.export.integrity import resolve_parity_thresholds
 from stages.export.quality import ExportQualityError
 from utils.artifacts import StageArtifactManager, file_sha256, split_digest
 from utils.config import load_config, validate_config
-from utils.hardware import BUDGETS, deployment_name, rank_candidates, read_measurements
+from utils.hardware import (
+    BUDGETS,
+    deployment_name,
+    measurement_context,
+    rank_candidates,
+    read_measurements,
+)
 from utils.reproducibility import set_deterministic_seed
 from utils.training import evaluate_classifier, load_model_from_checkpoint
 
@@ -220,6 +226,7 @@ def _finish(cfg, report, root, manager, plot_path):
         runtime=cfg["target"]["runtime"],
         device_id=cfg.get("optimization", {}).get("device_id", ""),
         batch_size=1,
+        context=measurement_context(cfg) if "measurement_context" in cfg.get("optimization", {}) else None,
         records=[
             dict(artifact_sha256=key) for key in sorted({p["resources"]["sha256"] for p in points})
         ],

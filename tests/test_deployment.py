@@ -232,6 +232,8 @@ def test_telemetry_rejects_stale_incomplete_or_unverified():
     report = dict(
         device_id="board", runtime="tflm", target="esp32", batch_size=1, benchmark=parse()
     )
+    from tests.test_hardware import BOUND
+    report.update(context=dict(BOUND, hardware="esp32c3"), input_shape=BOUND["input_shape"])
     assert campaign([report])["records"] == [
         dict(artifact_sha256="a" * 64, latency_ms=0.16, arena_bytes=1000, flash_bytes=5000)
     ]
@@ -309,7 +311,7 @@ def test_preparation_layout_and_normalization():
 def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
     report = dict(
         device_id="test",
-        device="fixture",
+        device="Jetson Orin fixture",
         tensorrt="10",
         target="gpu_sbc",
         runtime="tensorrt",
@@ -318,14 +320,19 @@ def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
         model_sha256="b" * 64,
         plan_bytes=1000,
         context_bytes=12,
-        latency={"p95_ms": 1.2},
+        latency=dict(p95_ms=1.2,p50_ms=1.0,p99_ms=1.4,warmup=10,runs=100,throughput_hz=800),
         parity={"passed": True},
         precision={"verified_formats": True},
     )
     path = tmp_path / "measurements.json"
+    from tests.test_hardware import CONTEXT
+    context = dict(CONTEXT, hardware=report["device"], runtime_version="10")
+    report.update(input_shape=[1,3,32,32], context=dict(context, input_shape=[1,3,32,32]))
+    with pytest.raises(ValueError,match="Jetson"):
+        campaign([{**report, "device":"RTX 3050"}])
     path.write_text(json.dumps(campaign([report])))
     cfg = load_config("configs/gpu_sbc.yaml")
-    cfg["optimization"].update(device_id="test", measurements=str(path))
+    cfg["optimization"].update(device_id="test", measurements=str(path),measurement_context=context)
     assert read_measurements(cfg) == {"b" * 64: {"flash_bytes": 1000, "latency_ms": 1.2}}
     for change in (dict(precision={"verified_formats": False}), dict(parity={"passed": False})):
         with pytest.raises(ValueError, match="Verified"):
