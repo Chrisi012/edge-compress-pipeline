@@ -246,6 +246,18 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib):
     )
 
 
+def sensor_snapshot(temperature, power):
+    """Optional operator-selected Linux hwmon readings, outside timed invocations."""
+    result = {"timestamp_ns": time.time_ns()}
+    for key, path in (("temperature_millicelsius", temperature), ("power_microwatts", power)):
+        if path is not None:
+            value = int(path.read_text().strip())
+            if key == "power_microwatts" and value < 0:
+                raise ValueError("Invalid power sensor reading")
+            result[key] = {"value": value, "path": str(path)}
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", type=Path, help="Predeclared physical campaign context JSON")
@@ -255,6 +267,8 @@ def main():
     parser.add_argument("--workspace-mib", type=int, default=512)
     parser.add_argument("--device-id", help="Unique device identifier for optimization records")
     parser.add_argument("--strict-precision", action="store_true")
+    parser.add_argument("--temperature", type=Path, help="Temperature sensor in millidegrees C")
+    parser.add_argument("--power", type=Path, help="Power sensor in microwatts")
     args = parser.parse_args()
     if args.runs < 1 or args.workspace_mib < 1:
         parser.error("Positive run count and workspace required")
@@ -264,7 +278,13 @@ def main():
     success = True
     modes = {"both": ["fp16", "int8"], "all": ["fp32", "fp16", "int8"]}
     for mode in modes.get(args.mode, [args.mode]):
+        before = sensor_snapshot(args.temperature, args.power)
         report = build_and_run(root, meta, mode, args.output, args.runs, args.workspace_mib)
+        if args.temperature or args.power:
+            report["build_and_run_snapshots"] = [
+                before,
+                sensor_snapshot(args.temperature, args.power),
+            ]
         report.update(device_id=args.device_id, runtime="tensorrt", target="gpu_sbc")
         if args.context:
             report["context"] = json.loads(args.context.read_text(encoding="utf-8"))

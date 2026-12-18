@@ -339,3 +339,24 @@ def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
             campaign([{**report, **change}])
     with pytest.raises(ValueError, match="duplicate"):
         campaign([report, report])
+
+
+def test_live_latency_and_sensor_snapshots(tmp_path):
+    from deployment.telemetry import stream_summary
+    from deployment.tensorrt_runner import sensor_snapshot
+
+    assert stream_summary("EDGE_BENCH") is None
+    row = ("class=walk seq=127 dropped=2 errors=0 gaps=1 jitter_abs_mean_us=5 "
+           "jitter_max_us=90 queue=0 last_sample_to_result_us=1350 window_to_result_us=1271350")
+    log = row + "\nEDGE_MEMORY phase=stream min_free_internal=31000 stack_watermark=2048"
+    out = stream_summary(log)
+    assert out["window_to_result_us"]["p95"] == 1271350 and out["dropped"] == 2
+    assert out["last_sample_to_result_us"]["p99"] == 1350 and out["min_stack_watermark"] == 2048
+    with pytest.raises(ValueError):
+        stream_summary(row)
+    power = tmp_path / "power"
+    power.write_text("2500000")
+    assert sensor_snapshot(None,power)["power_microwatts"]["value"] == 2500000
+    power.write_text("-1")
+    with pytest.raises(ValueError):
+        sensor_snapshot(None,power)

@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -86,6 +87,57 @@ def parse_log(text, digest, vectors):
     return row
 
 
+def stream_summary(text):
+    """Summarize live windows separately from inference-only EDGE_BENCH."""
+    rows = []
+    memory = []
+    for line in text.splitlines():
+        if "EDGE_MEMORY phase=stream " in line:
+            memory.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
+        if "jitter_abs_mean_us=" in line:
+            row = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+            required = {
+                "seq",
+                "dropped",
+                "errors",
+                "gaps",
+                "jitter_abs_mean_us",
+                "jitter_max_us",
+                "window_to_result_us",
+                "last_sample_to_result_us",
+            }
+            if (
+                not required <= row.keys()
+                or row["window_to_result_us"] < row["last_sample_to_result_us"]
+                or row["jitter_abs_mean_us"] > row["jitter_max_us"]
+                or rows
+                and row["seq"] <= rows[-1]["seq"]
+            ):
+                raise ValueError("Invalid live telemetry")
+            rows.append(row)
+    if not rows:
+        return None
+    if len(memory) != len(rows) or any(
+        not {"stack_watermark", "min_free_internal"} <= r.keys() for r in memory
+    ):
+        raise ValueError("Incomplete live memory telemetry")
+    return dict(
+        windows=len(rows),
+        min_stack_watermark=min(r["stack_watermark"] for r in memory),
+        min_free_internal=min(r["min_free_internal"] for r in memory),
+        **{
+            key: max(r[key] for r in rows) for key in ("dropped", "errors", "gaps", "jitter_max_us")
+        },
+        **{
+            key: {
+                f"p{q}": int(np.percentile([r[key] for r in rows], q, method="inverted_cdf"))
+                for q in (50, 95, 99)
+            }
+            for key in ("window_to_result_us", "last_sample_to_result_us")
+        },
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -111,6 +163,7 @@ def main():
     report = dict(
         device_id=args.device_id, runtime="tflm", target="esp32", batch_size=1, benchmark=row
     )
+    report["stream"] = stream_summary(args.log.read_text(encoding="utf-8"))
     report["input_shape"] = [1, 1, meta["input_shape"][2], meta["input_shape"][1]]
     if args.context:
         report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
