@@ -21,15 +21,17 @@ The default model matches the hardware report. The compact graphs have modes `co
 ## Jetson acceptance procedure
 
 1. Record Jetson SKU, JetPack, CUDA, TensorRT, power mode, clocks, ambient conditions and cooling. Stabilize the board and monitor throttling with `tegrastats`. Use TensorRT 10, matching CUDA Python bindings, NumPy and ONNX Runtime for the target Python ABI. Prefer the JetPack TensorRT installation. Use a compatible ARM64 ORT build if a wheel is unavailable.
-2. Run the CPU smoke test. Build both plans **on this GPU** from the packaged ONNX files. Never transfer an engine from a different host as validation evidence.
+2. Run the CPU smoke test. Build all three plans **on this GPU** from the packaged ONNX files. Never transfer an engine from a different host as validation evidence.
 
    ```bash
-   python tensorrt_runner.py --output ../jetson-run-01 --runs 1000 --device-id orin-01-build-A --strict-precision
+   python tensorrt_runner.py --output ../jetson-run-01 --mode all --runs 1000 --device-id orin-01-build-A --strict-precision
    ```
 
-3. Keep the serialized plans, detailed inspector JSON, per-mode reports and device logs together. Compare model and plan hashes. Check all validation vectors against the matching ORT graph. Require identical top-1 and every logit within `atol=0.025, rtol=0.02` for FP16 or two output quantization steps plus `1e-5` for INT8. Nonfinite values, a missing QDQ graph, build errors and parity failures fail the run.
+3. Keep the serialized plans, detailed inspector JSON, per-mode reports and device logs together. Compare model and plan hashes. Check all validation vectors against the matching ORT graph. Require identical top-1 and every logit within `atol=0.0001, rtol=0.00001` for FP32, `atol=0.025, rtol=0.02` for FP16 or two output quantization steps plus `1e-5` for INT8. Nonfinite values, a missing QDQ graph, build errors and parity failures fail the run.
 4. Review the [engine inspector](https://docs.nvidia.com/deeplearning/tensorrt/latest/_static/python-api/infer/Core/EngineInspector.html) compute input formats and reported weight types. The report covers convolutions, pooling and matrix operations, including fused classifiers identified by ONNX metadata. Mixed compute inputs are reported as fallback, even when the graph deliberately specifies floating-point pooling. Explicit quantize/dequantize conversions are excluded. Opaque or missing evidence stays unresolved. Strict mode fails on either. These observations do not establish internal accumulator precision. Use `--mode fp16` or `--mode int8` to isolate failures.
 5. The runner replays batch one, warms up ten times, then times enqueue and stream synchronization with resident device buffers. Percentiles use nearest ranks. Throughput includes loop overhead. Host transfers, model loading and preprocessing are excluded. Compare repeated runs in the same power mode. The reported workspace limit is a builder setting and context bytes are an engine requirement. Measure system memory separately on the board.
+
+For optimization, collect `--mode int8 --context context.json` into a fresh output directory with strict precision. Follow the [campaign contract](../docs/hardware_optimization.md#re-score-hardware-results). Optional `--temperature` and `--power` take readable hwmon paths in millidegrees Celsius and microwatts. They capture snapshots before and after each build and run. Retain timestamped continuous traces for thermal stability, power and throttling. Two snapshots cannot establish energy per inference.
 
 Convert verified reports with [the campaign importer](../docs/RC1_INTEGRATION.md#measurement-campaigns). A class mismatch fails parity even if every logit passes its tolerance. Mismatch indices are positions in the bundle's `sample_indices` list.
 

@@ -71,12 +71,17 @@ Host-only rankings are provisional, even with target latency telemetry. To score
 | Field | Required contents |
 | --- | --- |
 | `target`, `runtime`, `device_id` | Exact target profile and device used for inference |
+| `batch_size`, `context` | 1 and the identical campaign context including input shape shown below |
 | `split`, `split_sha256` | `val` and the sweep's `validation_sha256` or run manifest's `splits.val.sha256` |
 | `records` | Array of unique `artifact_sha256` and `predictions` pairs. Each prediction list contains one integer class ID per validation sample in dataset order. |
 
 The scorer recomputes accuracy and Macro-F1 using local labels. Missing target rows block those exports to avoid mixing host and device scores. Device identity and prediction provenance rely on the operator. Supply resource measurements separately. A new parity policy requires fresh export checks before rescoring.
 
 ## Re-score hardware results
+
+Predeclare `optimization.measurement_context` in the YAML used for collection and rescoring. Copy the seven string fields from the example `context` below, omitting `input_shape`. The pipeline derives the batch-one input layout from the dataset ([1,1,T,C] for TFLM or [1,C,H,W] for TensorRT). Use `esp32`, `esp32c3` or the exact Jetson CUDA device name and record the actual build or TensorRT version. Rotate `campaign_id` on any hardware, software, workload, protocol or environment change. Never backfill missing historical context.
+
+Pass the complete context object including `input_shape` as `--context context.json` to the telemetry or INT8 engine runner. Use `--device-id` consistently. The `edge-p95-v1` protocol uses batch-one warm inference P95, five warmups for the firmware and ten for TensorRT. Retain the full report including run count, other percentiles, precision and parity. Convert matching reports with `python -m deployment.measurements report.json --output board-results.json`. Only matching INT8 records qualify. The operator must verify declared clocks, power mode, build and source logs. Campaign IDs provide explicit invalidation, without cryptographic attestation or automatic expiry.
 
 Each search writes `measurement_template.json` with the target, runtime, batch size and unique artifact digests. Copy it, set a specific `device_id`, remove unmeasured records and add positive numeric fields from the board. The following fixture illustrates the schema only.
 
@@ -86,6 +91,16 @@ Each search writes `measurement_template.json` with the target, runtime, batch s
   "runtime": "tflm",
   "device_id": "example-board-build-A",
   "batch_size": 1,
+  "context": {
+    "hardware": "esp32",
+    "runtime_version": "example-tflm-build-A",
+    "precision": "int8",
+    "input_shape": [1, 1, 128, 6],
+    "power_mode": "example-fixed",
+    "clocks": "example-160MHz",
+    "protocol": "edge-p95-v1",
+    "campaign_id": "example-run-01"
+  },
   "records": [
     {
       "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -108,7 +123,7 @@ python -m eval.pareto_sweep --config configs/imu_esp32.yaml \
   --latency-budget-ms 5 --energy-budget-mj 1 --require-measured
 ```
 
-Set `optimization.measurements` and `optimization.device_id` for the same behavior in the single-run pipeline. Strict mode requires measurements for all required physical fields, including file storage, total SRAM and arena. Without strict mode, partial records can be combined with estimates. The report lists any unmatched measurement digests. Re-scoring checks the saved validation record and binary hash, then recomputes memory and ranks without retraining. Keep the candidate directories together with the original report.
+Set `optimization.measurements` and `optimization.device_id` for the same behavior in the single-run pipeline. Strict mode requires measurements for all required physical fields, including file storage, total SRAM and arena. Without strict mode, partial records can be combined with estimates. Unmatched measurement digests are listed and excluded. `measured_minus_estimate` compares corresponding costs where available. Application and plan sizes remain distinct from model storage. Re-scoring checks the saved validation record and binary hash, then recomputes memory and ranks without retraining. Keep the candidate directories together with the original report.
 
 ## Reports and diagnostics
 

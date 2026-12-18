@@ -19,6 +19,8 @@ The [five-seed results at the audit commit](https://github.com/Chrisi012/edge-co
 
 ## Measurement campaigns
 
+**Current prerequisite.** Add the [campaign context](hardware_optimization.md#re-score-hardware-results) to the YAML and pass `--context context.json` during collection. Reports from the original integration lack that identity and cannot be used directly.
+
 Follow the [ESP32 procedure](../examples/esp32_imu/README.md) or [TensorRT procedure](../deployment/README.md). Use one device ID per board, software build and power setting. Retain the source reports, engine or firmware hashes and raw logs. From the repository root, convert one or more reports for the same device.
 
 ```bash
