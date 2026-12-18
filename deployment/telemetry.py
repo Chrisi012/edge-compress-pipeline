@@ -91,6 +91,7 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("--power", type=Path)
     parser.add_argument("--device-id", required=True)
+    parser.add_argument("--context", type=Path, help="Predeclared physical campaign context JSON")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
@@ -110,6 +111,9 @@ def main():
     report = dict(
         device_id=args.device_id, runtime="tflm", target="esp32", batch_size=1, benchmark=row
     )
+    report["input_shape"] = [1, 1, meta["input_shape"][2], meta["input_shape"][1]]
+    if args.context:
+        report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2, allow_nan=False)
 

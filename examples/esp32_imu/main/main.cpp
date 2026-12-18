@@ -223,18 +223,27 @@ void Infer(void* context) {
 #endif
     int8_t sample[kInputChannels];
     filter.Convert(item.raw, sample, input->params.scale, input->params.zero_point);
+    static int64_t timestamps[kWindowLength] = {};
+    static size_t cursor = 0;
+    timestamps[cursor] = item.time_us;
+    cursor = (cursor + 1) % kWindowLength;
     if (!ring.Push(sample, input->data.int8)) continue;
+    const int64_t first_sample_us = timestamps[cursor];
     if (interpreter.Invoke() != kTfLiteOk) {
       ESP_LOGE(kTag, "Live inference failed");
       continue;
     }
     const auto prediction = ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses);
+    const int64_t result_us = esp_timer_get_time();
     ESP_LOGI(kTag, "class=%s seq=%u dropped=%u errors=%u gaps=%u "
-             "jitter_abs_mean_us=%lld jitter_max_us=%lld queue=%u",
+             "jitter_abs_mean_us=%lld jitter_max_us=%lld queue=%u "
+             "last_sample_to_result_us=%lld window_to_result_us=%lld",
              kClassNames[prediction], unsigned(prev), unsigned(item.dropped),
              unsigned(item.errors), unsigned(gaps),
              static_cast<long long>(intervals ? sum_jitter / intervals : 0),
-             static_cast<long long>(max_jitter), unsigned(uxQueueMessagesWaiting(queue)));
+             static_cast<long long>(max_jitter), unsigned(uxQueueMessagesWaiting(queue)),
+             static_cast<long long>(result_us - item.time_us),
+             static_cast<long long>(result_us - first_sample_us));
     LogMemory("stream");
     max_jitter = sum_jitter = intervals = 0;
   }
