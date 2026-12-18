@@ -10,6 +10,10 @@ A modular, reproducible PyTorch repository implementing an end-to-end Edge AI mo
 
 Set `enabled: false` to reuse a stage checkpoint. Keep the original data available for resume, export and evaluation. Use `--dry-run` to inspect the plan without loading data.
 
+## Experimental integrity
+
+**RC1 results are historical.** New standard and research profiles share the official UCI-HAR holdout and duplicate-isolated EuroSAT splits. Geographic transfer remains unverified. Training stages, benchmarking and robustness diagnostics use validation by default. See [final scoring and resume](docs/INTEGRITY_GATES.md#study-wide-validation-freeze) for the required runtime checks, frozen winners and new artifact directories. Old results cannot qualify a new run.
+
 ## Robustness and release decision
 
 **Retain RC1.** A [300-image EuroSAT validation diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md) reproduced the noise sensitivity across FP32, QAT INT8 and ORT. The historical 52.56% retention averages 18 stresses. At σ = 0.10 the historical 6.17% is absolute Macro-F1. See the [validation curves](docs/assets/radiometric_validation.svg) and [adaptive screen](docs/METHODOLOGY.md#adaptive-screen) before interpreting either number.
@@ -238,16 +242,18 @@ Stage 4 writes `hardware_report.json` with file size, theoretical weight storage
 | `configs/ci/imu_esp32_ci.yaml` | ESP32 (CI smoke) | `IMUNet` 1D-CNN / TFLM (Synthetic IMU) | Active (CI) |
 | `configs/ci/gpu_sbc_ci.yaml` | Edge GPU SBC (CI smoke) | `EdgeVisionNet` 2D-CNN / ORT (Synthetic RGB) | Active (CI) |
 | `configs/imu_esp32.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash) | `IMUNet` 1D-CNN / TFLM (Synthetic IMU) | Active |
-| `configs/imu_esp32_uci_har.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash) | `IMUNet` 1D-CNN / TFLM (UCI-HAR Subject-Wise) | Active |
-| `configs/research/imu_esp32_uci_har_research.yaml` | ESP32 (5-seed research) | `IMUNet` / TFLM (UCI-HAR `official_subject_holdout`) | Verified (5 seeds) |
+| `configs/imu_esp32_uci_har.yaml` | ESP32 (256 KB SRAM / 64 KB Arena / 256 KB Flash) | `IMUNet` 1D-CNN / TFLM (UCI-HAR official holdout) | Active |
+| `configs/research/imu_esp32_uci_har_research.yaml` | ESP32 (5-seed research) | `IMUNet` / TFLM (UCI-HAR `official_subject_holdout`) | Historical (5 seeds) |
 | `configs/gpu_sbc.yaml` | Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / ORT & TRT (Synthetic RGB) | Active |
 | `configs/gpu_sbc_eurosat.yaml` | Edge GPU SBC (4 GB SRAM / 512 MB Workspace) | `EdgeVisionNet` 2D-CNN / ORT & TRT (EuroSAT RGB) | Active |
-| `configs/research/gpu_sbc_eurosat_research.yaml` | Edge GPU SBC (5-seed research) | `EdgeVisionNet` / ORT (EuroSAT deduplicated split) | [Verified (5 seeds)](#eurosat-rgb-five-seed-results) |
+| `configs/research/gpu_sbc_eurosat_research.yaml` | Edge GPU SBC (5-seed research) | `EdgeVisionNet` / ORT (EuroSAT deduplicated split) | [Historical (5 seeds)](#eurosat-rgb-five-seed-results) |
 
 <details>
 <summary>Historical benchmarks through v0.7.0 (earlier export and calibration settings)</summary>
 
 ## Real-World Benchmark (UCI-HAR, Subject-Wise Split)
+
+> Historical standard-profile evidence. The former subject-wise split differed from the research holdout. Do not compare these results as if they shared the current test partition.
 
 Measured end-to-end compression on the public **UCI HAR Dataset** (`10,299` windows across `30` subjects, `6` body accel/gyro channels, `T = 128` @ `50 Hz`, `6` activity classes: `walking`, `walking_upstairs`, `walking_downstairs`, `sitting`, `standing`, `laying`) using `configs/imu_esp32_uci_har.yaml` (`seed = 42`):
 
@@ -328,9 +334,11 @@ End-to-end 2D `(3, 32, 32)` RGB classification (10 synthetic classes with hot-pi
 
 ## Real-World Vision Benchmark (EuroSAT RGB, 64×64 Stratified Split)
 
+> Historical standard-profile evidence. The original stratifier lacked the current duplicate isolation checks. Neither the old nor the current JPEG split establishes geographic independence.
+
 Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 satellite dataset (`27,000` `(3, 64, 64)` images across `10` land-use classes, packed from Zenodo `EuroSAT_RGB.zip` with verified `MD5` / `SHA-256` checksums) using `configs/gpu_sbc_eurosat.yaml` (`seed = 42`, `target_ratio = 0.50`, `round_to = 4`, `min_channels = 8`, `fbgemm` + `percentile` observer, static `(1, 3, 64, 64)` ONNX exports):
 
-- **Strict Stratified Split & Zero Leakage**: `18,900` images for training, `2,700` for validation, `1,350` for PTQ calibration, and `4,050` unseen images for test evaluation, with per-channel RGB standardization fit strictly on the training split.
+- **Historical stratified split**: `18,900` images for training, `2,700` for validation, `1,350` for PTQ calibration, and `4,050` unseen images for test evaluation, with per-channel RGB standardization fit strictly on the training split.
 - **Reproducibility**:
 
 ```bash
