@@ -892,7 +892,10 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
     num_classes = int(ds_cfg.get("num_classes", len(class_names)))
     splits_cfg: dict[str, int] = ds_cfg["splits"]
     normalize = bool(ds_cfg.get("normalize", True))
+    from utils.config import validate_real_profile
+    validate_real_profile(cfg)
     split_policy = str(ds_cfg.get("split_policy", "subject_wise")).lower()
+    indices_by_split = {}
 
     dl_cfg = ds_cfg.get("dataloader", {})
     batch_size = int(dl_cfg.get("batch_size", 64))
@@ -942,6 +945,18 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
                         f"Real IMU labels must be in [0, {num_classes - 1}] to match "
                         "dataset.num_classes"
                     )
+            if ds_cfg["type"].lower() == "uci_har":
+                labels_file = _uci_har_root(ds_path) / "activity_labels.txt"
+                if labels_file.exists():
+                    labels = labels_file.read_text(encoding="utf-8").lower().split()
+                    if labels != [v for i, name in enumerate(class_names, 1) for v in (str(i), name)]:
+                        raise ValueError("UCI-HAR activity_labels.txt disagrees with class_names")
+                if len(set(tr_s) | set(te_s)) >= 30 or splits_cfg["test"] == 2947:
+                    official = {2, 4, 9, 10, 12, 13, 18, 20, 24}
+                    if (len(tr_y) != 7352 or len(te_y) != 2947 or set(te_s) != official
+                            or set(tr_s) != set(range(1, 31)) - official
+                            or splits_cfg != dict(train=5600, val=1050, calibration=700, test=2947)):
+                        raise ValueError("Unexpected UCI-HAR partition identity or split targets")
             train_sub_splits = subject_wise_split(
                 tr_s,
                 split_sizes={
@@ -955,6 +970,7 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
                 for name, indices in train_sub_splits.items()
             }
             raw_splits["test"] = (te_x, te_y, te_s)
+            indices_by_split = dict(train_sub_splits, test=len(tr_y) + np.arange(len(te_y)))
         elif split_policy == "subject_wise":
             x_arr, y_arr, subject_ids = RealIMUDatasetLoader(
                 dataset_path,
@@ -971,7 +987,7 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
                     f"Real IMU labels must be in [0, {num_classes - 1}] to match "
                     "dataset.num_classes"
                 )
-            split_indices = subject_wise_split(
+            indices_by_split = split_indices = subject_wise_split(
                 subject_ids,
                 split_sizes={
                     name: int(splits_cfg[name])
@@ -1000,6 +1016,9 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
             f"Unsupported data.source '{source}'; expected 'synthetic' or 'file'"
         )
 
+    if ds_cfg["type"].lower() == "uci_har" and split_audit["missing_classes"]:
+        raise ValueError(f"UCI-HAR missing class coverage: {split_audit['missing_classes']}")
+
     # Fit channel statistics exclusively on train to avoid val/cal/test leakage
     standardizer = (
         ChannelStandardizer.fit(raw_splits["train"][0]) if normalize else None
@@ -1011,6 +1030,7 @@ def build_imu_dataloaders(cfg: dict[str, Any]) -> IMUDataBundle:
         dataset = IMUWindowDataset(
             x_arr, y_arr, standardizer=standardizer, subject_ids=subject_ids
         )
+        dataset.source_indices = indices_by_split.get(split_name, np.arange(len(dataset)))
         datasets[split_name] = dataset
         is_train = split_name == "train"
         split_seed = order_seed + SPLIT_SEED_OFFSETS[split_name]

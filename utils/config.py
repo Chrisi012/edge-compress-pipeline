@@ -256,6 +256,32 @@ def load_config(path: str | Path) -> dict[str, Any]:
     return data
 
 
+def validate_real_profile(cfg):
+    """Named study datasets must never silently become synthetic or random partitions."""
+    ds = cfg["dataset"]
+    kind = ds.get("type", "").lower()
+    if kind not in {"uci_har", "eurosat"}:
+        return
+    if cfg.get("data", {}).get("source", "").lower() != "file":
+        raise ValueError(f"{kind} requires data.source=file")
+    if ds.get("split_seed") != 42:
+        raise ValueError("Dataset provenance mismatch: canonical real-data split_seed must be 42")
+    policy = ds.get("split_policy")
+    if kind == "uci_har":
+        if policy != "official_subject_holdout":
+            raise ValueError("UCI-HAR dataset.split_policy must preserve official_subject_holdout")
+        names = ("walking", "walking_upstairs", "walking_downstairs", "sitting", "standing", "laying")
+    else:
+        from data.vision_dataset import EUROSAT_CLASS_NAMES
+        names = EUROSAT_CLASS_NAMES
+        if policy not in {"geographic_or_deduplicated", "geographic_strict"}:
+            raise ValueError("EuroSAT dataset.split_policy requires duplicate isolation")
+        if ds.get("deduplicate") is not True or ds.get("near_duplicate_hamming", 2) != 2:
+            raise ValueError("EuroSAT requires deduplicate and canonical near_duplicate_hamming=2")
+    if tuple(ds.get("class_names", ())) != names or ds["num_classes"] != len(names):
+        raise ValueError(f"Dataset provenance mismatch: {kind} class_names must match canonical label order")
+
+
 def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
     """Validate required sections, stage flags, compatibility, budgets, and ranges."""
     if not isinstance(cfg, dict):
@@ -356,6 +382,7 @@ def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
             f"dataset.type must be one of {sorted(VALID_DATASET_TYPES)}, got {raw_ds_type!r}"
         )
     ds_type = raw_ds_type.lower()
+    validate_real_profile(cfg)
 
     if ds_type in VISION_DATASET_TYPES:
         img_sz = dataset.get("image_size")

@@ -248,3 +248,63 @@ def test_projected_footprints_merge_overlap_and_buffer_across_boundaries(tmp_pat
     data.write_bytes(b"reordered")
     with pytest.raises(ValueError,match="dataset_sha256"):
         load()
+
+
+def test_profile_identity_and_official_coverage(tmp_path):
+    root = _write_mock_uci_har_tree(tmp_path)
+    profiles = [load_config(f"configs/{name}.yaml") for name in
+                ("imu_esp32_uci_har","research/imu_esp32_uci_har_research")]
+    assert profiles[0]["dataset"]["splits"] == profiles[1]["dataset"]["splits"]
+    indices = []
+    for cfg in profiles:
+        cfg["data"]["dataset_path"] = str(root)
+        cfg["dataset"]["splits"] = dict(train=18, val=6, calibration=6, test=18)
+        cfg["experiment"]["seed"] += len(indices)
+        b = build_dataloaders(cfg)
+        indices.append({k:d.source_indices.tolist() for k,d in b.datasets.items()})
+        assert b.split_audit["subjects_per_split"]["test"] == [2,4,24]
+    assert indices[0] == indices[1]
+    for field,value in (("split_policy","subject_wise"),("split_seed",123)):
+        bad = copy.deepcopy(cfg)
+        bad["dataset"][field] = value
+        with pytest.raises(ValueError):
+            validate_config(bad)
+    y = root / "test/y_test.txt"
+    labels = np.loadtxt(y,dtype=int)
+    np.savetxt(y,np.where(labels==6,1,labels),fmt="%d")
+    with pytest.raises(ValueError,match="coverage"):
+        build_dataloaders(cfg)
+
+
+@pytest.mark.parametrize("pair", [False, True])
+def test_explicit_cap_and_original_group_ids(pair):
+    x = np.arange(80).reshape(-1,1,1,1)
+    groups = np.arange(80)+100
+    if pair:
+        groups[0] = groups[1]
+    parts, actual = group_stratified_vision_split(
+        x,np.arange(80)%4,groups,split_counts=dict(train=24,val=6,calibration=4,test=6))
+    assert sum(len(y) for _,y in parts.values()) == 40
+    for name,(images,_) in parts.items():
+        np.testing.assert_array_equal(actual[name],groups[images.ravel()])
+
+
+def test_duplicate_union_invalidates_geography(tmp_path):
+    x = np.random.default_rng(42).integers(0,256,(80,3,64,64),dtype=np.uint8)
+    x[20] = x[0]
+    p = tmp_path / "patches.npz"
+    np.savez(p,X=x,y=np.arange(80)%10,tile_ids=np.arange(80)//20)
+    for name in ("gpu_sbc_eurosat","research/gpu_sbc_eurosat_research"):
+        cfg = load_config(f"configs/{name}.yaml")
+        cfg["data"]["dataset_path"] = str(p)
+        cfg["dataset"]["splits"] = dict(train=50,val=10,calibration=10,test=10)
+        audit = build_dataloaders(cfg).split_audit
+        assert audit["geo_split_status"] == "deduplicated_stratified_fallback"
+        assert audit["footprint_separation"] == "unavailable"
+        assert audit["cross_split_group_overlaps"] == 0
+        cfg["dataset"]["split_policy"] = "geographic_strict"
+        with pytest.raises(ValueError,match="strict"):
+            build_dataloaders(cfg)
+        cfg["dataset"]["deduplicate"] = False
+        with pytest.raises(ValueError,match="deduplicate"):
+            validate_config(cfg)

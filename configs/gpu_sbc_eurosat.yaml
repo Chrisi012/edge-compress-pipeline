@@ -24,6 +24,11 @@ data:
 
 dataset:
   type: eurosat
+  split_policy: geographic_or_deduplicated
+  split_seed: 42
+  deduplicate: true
+  near_duplicate_hamming: 2
+  geo_grid_deg: 0.05
   num_channels: 3            # Sentinel-2 optical RGB patches (3, 64, 64)
   image_size: 64
   num_classes: 10

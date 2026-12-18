@@ -42,8 +42,8 @@ def _write_mock_uci_har_tree(root: Path, window_length: int = 128) -> Path:
         for axis in ("x", "y", "z")
     )
     split_specs = {
-        "train": np.array([1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4], dtype=np.int64),
-        "test": np.array([5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8], dtype=np.int64),
+        "train": np.repeat([1, 3, 5, 6], 6),
+        "test": np.repeat([2, 4, 9, 10], 6),
     }
 
     for split, subjects in split_specs.items():

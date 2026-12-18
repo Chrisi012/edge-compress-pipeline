@@ -105,6 +105,8 @@ def _shrink_cfg_for_smoke(cfg: dict, exp_name: str, *, qat_epochs: int = 2) -> d
         splits["calibration"] = 32
         splits["test"] = 60
 
+    if dataset_cfg.get("type") == "uci_har":
+        dataset_cfg["splits"] = dict(train=18, val=6, calibration=6, test=18)
     stages = out["stages"]
     stages["train_base"]["epochs"] = 2
     stages["retrain"]["epochs"] = 2
