@@ -180,6 +180,16 @@ def apply_imu_perturbation(
                 t_idx = int(rng.integers(0, t_len))
                 sign = float(rng.choice([-1.0, 1.0]))
                 out[i, ch, t_idx] += sign * 5.0 * float(ch_scale[0, ch, 0])
+    elif kind == "timing_jitter":
+        if not 0 <= severity < 1:
+            raise ValueError("Fractional interval jitter must be in [0,1)")
+        grid = np.arange(t_len)
+        for i in range(n):
+            steps = rng.uniform(1 - severity, 1 + severity, t_len - 1)
+            times = np.r_[0, steps.cumsum()]
+            times *= (t_len - 1) / times[-1]
+            for j in range(c):
+                out[i, j] = np.interp(times, grid, x_raw[i, j])
     elif kind == "sample_dropout":
         prob = min(max(float(severity), 0.0), 0.95)
         mask = rng.random(size=(n, t_len)) < prob
@@ -225,6 +235,16 @@ def apply_vision_perturbation(
             return out
         signs = rng.choice([-1.0, 1.0], size=(n, 1, 1, 1)).astype(np.float32)
         out = out + signs * float(severity)
+    elif kind == "translation":
+        pixels = int(severity)
+        if not 0 <= pixels < min(h, w):
+            raise ValueError("Invalid spatial shift")
+        padded = np.pad(out, ((0, 0), (0, 0), (pixels, pixels), (pixels, pixels)), mode="reflect")
+        for i, (dy, dx) in enumerate(rng.integers(0, 2 * pixels + 1, (n, 2))):
+            out[i] = padded[i, :, dy : dy + h, dx : dx + w]
+    elif kind == "contrast":
+        center = out.mean((2, 3), keepdims=True)
+        out = center + (out - center) * rng.uniform(1 - severity, 1 + severity, (n, 1, 1, 1))
     elif kind == "contrast_haze":
         s = min(max(float(severity), 0.0), 0.95)
         # Atmospheric scattering compresses dynamic range and adds an additive veil.
@@ -251,6 +271,54 @@ def apply_vision_perturbation(
         raise ValueError(f"Unsupported vision perturbation kind: {kind!r}")
 
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+# Mild, single-transform policies. No flips or rotations that exchange synthetic labels.
+VISION_TRAIN = {
+    "brightness_shift": 0.04,
+    "contrast": 0.12,
+    "radiometric_noise": 0.015,
+    "channel_gain": 0.08,
+    "translation": 1,
+}
+IMU_TRAIN = {
+    "bias_drift": 0.1,
+    "mounting_rotation": 5,
+    "gaussian_noise": 0.08,
+    "transient_spikes": 1,
+    "axis_scale": 0.08,
+    "sample_dropout": 0.03,
+    "timing_jitter": 0.1,
+}
+
+
+def perturb_normalized(x, standardizer, kind, severity, seed):
+    raw = _unstandardize_tensor(x, standardizer)
+    if raw.ndim == 3:
+        if standardizer is None:
+            raise ValueError("IMU augmentation requires training-fitted channel statistics")
+        changed = apply_imu_perturbation(
+            raw, kind, severity, channel_std=standardizer.std, seed=seed
+        )
+    else:
+        changed = apply_vision_perturbation(raw, kind, severity, seed=seed)
+    return _standardize_tensor(changed, standardizer)
+
+
+def augment_training_batch(x, standardizer, seed):
+    """Use one mild perturbation or identity per training sample."""
+    rng = np.random.default_rng(seed)
+    policy = IMU_TRAIN if x.ndim == 3 else VISION_TRAIN
+    choice = rng.integers(0, len(policy) + 1, len(x))
+    output = x.clone()
+    for i, (kind, severity) in enumerate(policy.items()):
+        selected = np.flatnonzero(choice == i)
+        if selected.size:
+            values = perturb_normalized(
+                x[selected].numpy(), standardizer, kind, severity, int(rng.integers(2**32))
+            )
+            output[selected] = torch.from_numpy(values)
+    return output
 
 
 def _unstandardize_tensor(x_norm: np.ndarray, standardizer: Any | None) -> np.ndarray:

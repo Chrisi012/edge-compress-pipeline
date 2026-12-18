@@ -581,6 +581,9 @@ def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
             f"upstream stage checkpoint ({sorted(seen_ckpts)})"
         )
 
+    for key in ("compact_scratch", "robust_augmentation"):
+        if type(stages["retrain"].get(key, False)) is not bool:
+            raise ValueError(f"retrain.{key} must be a boolean")
     for train_stage in ("train_base", "retrain"):
         t_cfg = stages[train_stage]
         epochs = t_cfg.get("epochs", 1)

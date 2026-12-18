@@ -1,0 +1,43 @@
+"""Train-only augmentation and validation gate invariants."""
+
+import numpy as np
+import pytest
+import torch
+
+from data import build_dataloaders
+from eval.adaptive import select
+from eval.robustness import IMU_TRAIN, VISION_TRAIN, augment_training_batch, perturb_normalized
+from utils.config import load_config
+
+
+@pytest.mark.parametrize("profile,policy", [("imu_esp32", IMU_TRAIN), ("gpu_sbc", VISION_TRAIN)])
+def test_policy_is_reproducible_in_raw_domain(profile, policy):
+    bundle = build_dataloaders(load_config(f"configs/ci/{profile}_ci.yaml"))
+    x = bundle.datasets["train"].x[:32]
+    original = x.clone()
+    for name, value in policy.items():
+        y = perturb_normalized(x.numpy(), bundle.standardizer, name, value, 82)
+        assert np.isfinite(y).all() and y.shape == tuple(x.shape)
+        assert not np.array_equal(y, x.numpy())
+        if name == "timing_jitter":
+            np.testing.assert_allclose(y[:, :, [0, -1]], x.numpy()[:, :, [0, -1]], atol=1e-5)
+    out = augment_training_batch(x, bundle.standardizer, [42, 1, 1])
+    assert torch.equal(out, augment_training_batch(x, bundle.standardizer, [42, 1, 1]))
+    assert not torch.equal(out, augment_training_batch(x, bundle.standardizer, [42, 2, 1]))
+    assert torch.equal(x, original)
+
+
+def test_clean_floors_and_simple_tie_break():
+    clean = dict(accuracy=90, macro_f1=88)
+    simple = dict(name="ce", clean=clean, complexity=0, train_gflops=3, stress_f1_pct=60)
+    complex_model = dict(simple, name="kd", complexity=1)
+    rows = [
+        dict(simple, name="bad", clean=dict(clean, accuracy=89.4), stress_f1_pct=85),
+        dict(simple, name="bad2", clean=dict(clean, macro_f1=87), stress_f1_pct=90),
+        dict(simple, name="blocked", eligible=False, stress_f1_pct=99),
+    ]
+    assert select(rows, simple, 0.5) is None
+    assert select(rows + [complex_model, simple], simple, 0.5) is simple
+    assert select([dict(complex_model, stress_f1_pct=61), simple], simple, 0.5)["name"] == "kd"
+    with pytest.raises(ValueError):
+        select([], simple, -1)

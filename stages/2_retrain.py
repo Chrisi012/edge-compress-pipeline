@@ -28,7 +28,7 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from data import build_dataloaders
-from models import profile_model
+from models import build_model, profile_model
 from utils.artifacts import StageArtifactManager, file_sha256
 from utils.reproducibility import reset_training_rng, set_deterministic_seed
 from utils.training import (
@@ -151,7 +151,12 @@ def run(
             f"No upstream checkpoint found prior to 'retrain' in {artifact_mgr.experiment_dir}"
         )
     student_ckpt = artifact_mgr.load_checkpoint(upstream_path.name, map_location=device)
-    student = load_model_from_checkpoint(student_ckpt, device=device)
+    scratch = stage_cfg.get("compact_scratch", False)
+    if scratch:
+        # Use the pruned geometry only. The teacher remains the original full network.
+        student = build_model(cfg, arch_config=student_ckpt["arch_config"]).to(device)
+    else:
+        student = load_model_from_checkpoint(student_ckpt, device=device)
     pre_retrain_score = evaluate_classifier(student, bundle.val_loader, device=device)
 
     kd_cfg = stage_cfg.get("distillation", {})
@@ -195,7 +200,11 @@ def run(
         running_correct = 0
         running_total = 0
 
-        for x_batch, y_batch in bundle.train_loader:
+        for batch_index, (x_batch, y_batch) in enumerate(bundle.train_loader):
+            if stage_cfg.get("robust_augmentation", False):
+                from eval.robustness import augment_training_batch
+
+                x_batch = augment_training_batch(x_batch, bundle.standardizer, [seed, epoch, batch_index])
             x_dev = x_batch.to(device)
             y_dev = y_batch.to(device)
 
@@ -291,6 +300,8 @@ def run(
         extra={
             "source_checkpoint": str(upstream_path),
             "standardizer": standardizer_meta,
+            "compact_scratch": scratch,
+            "robust_augmentation": stage_cfg.get("robust_augmentation", False),
             "distillation": {
                 "enabled": kd_enabled and alpha > 0.0,
                 "alpha": alpha,
