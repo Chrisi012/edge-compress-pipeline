@@ -483,9 +483,11 @@ def run(
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
     *,
-    validation_only: bool = False,
+    validation_only: bool = True,
 ) -> dict[str, Any]:
     """Execute Stage 3 Conv+BN folding, PTQ comparison, and INT8 QAT."""
+    if not validation_only:
+        raise ValueError("Final scoring requires a frozen study, not a training stage")
     exp_cfg = cfg["experiment"]
     seed = int(exp_cfg["seed"])
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -501,7 +503,7 @@ def run(
                 f"Stage 'quantize_qat' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
-        split = "val" if validation_only else "test"
+        split = "val"
         bundle = data_bundle or build_dataloaders(cfg)
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location="cpu")
@@ -530,14 +532,14 @@ def run(
                 "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
             }
         logger.info(
-            "[Stage 3] Loaded existing quantized checkpoint '%s' (test_acc=%.2f%%)",
+            "[Stage 3] Loaded existing quantized checkpoint '%s' (val_acc=%.2f%%)",
             ckpt_name,
-            100.0 * float(metrics.get("test_accuracy", 0.0)),
+            100.0 * float(metrics.get("val_accuracy", 0.0)),
         )
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    score_split = "val" if validation_only else "test"
+    score_split = "val"
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
 
@@ -698,10 +700,6 @@ def run(
         final_int8_model = ptq_configured
 
     val_final = evaluate_classifier(final_int8_model, bundle.val_loader, device="cpu")
-    score = val_final if validation_only else evaluate_classifier(final_int8_model, bundle.test_loader, device="cpu")
-    held_out = {} if validation_only else {
-        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
-    }
     quant_params = extract_quant_params(final_int8_model)
     folded_fp32_sd = extract_folded_fp32_state_dict(final_int8_model)
 
@@ -709,7 +707,6 @@ def run(
         "best_epoch": best_epoch,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
-        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "peak_sram_kb_int8": profile.peak_sram_kb_int8,
@@ -777,7 +774,6 @@ def run(
         "calibration_coverage": coverage,
         "val_accuracy": float(val_final["accuracy"]),
         "val_loss": float(val_final["loss"]),
-        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "weight_kb_int8_est": profile.weight_kb_int8_est,
@@ -821,7 +817,7 @@ def run(
         ptq_comparison["scale_inflation_ratio"],
         "+QAT" if qat_enabled else "",
         score_split,
-        100.0 * float(score["accuracy"]),
+        100.0 * float(val_final["accuracy"]),
         profile.peak_sram_kb_int8,
     )
     return full_metrics

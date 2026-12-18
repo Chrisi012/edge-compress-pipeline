@@ -44,7 +44,7 @@ def run(
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
     *,
-    validation_only: bool = False,
+    validation_only: bool = True,
 ) -> dict[str, Any]:
     """Execute Stage 0 deterministic FP32 baseline training.
 
@@ -55,8 +55,10 @@ def run(
             avoid regenerating identical synthetic splits).
 
     Returns:
-        Dictionary of validation/test metrics, model footprint, and artifact paths.
+        Dictionary of validation metrics, model footprint, and artifact paths.
     """
+    if not validation_only:
+        raise ValueError("Final scoring requires a frozen study, not a training stage")
     exp_cfg = cfg["experiment"]
     seed = int(exp_cfg["seed"])
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -73,7 +75,7 @@ def run(
                 f"Stage 'train_base' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
-        split = "val" if validation_only else "test"
+        split = "val"
         bundle = data_bundle or build_dataloaders(cfg)
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
@@ -101,14 +103,14 @@ def run(
                 "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
             }
         logger.info(
-            "[Stage 0] Loaded existing baseline checkpoint '%s' (test_acc=%.2f%%)",
+            "[Stage 0] Loaded existing baseline checkpoint '%s' (val_acc=%.2f%%)",
             ckpt_name,
-            100.0 * float(metrics.get("test_accuracy", ckpt.get("metrics", {}).get("test_accuracy", 0.0))),
+            100.0 * float(metrics.get("best_val_accuracy", ckpt.get("metrics", {}).get("best_val_accuracy", 0.0))),
         )
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    score_split = "val" if validation_only else "test"
+    score_split = "val"
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
     model = build_model(cfg).to(device)
@@ -179,10 +181,6 @@ def run(
 
     model.load_state_dict(best_state_dict)
     val_final = evaluate_classifier(model, bundle.val_loader, device=device)
-    score = val_final if validation_only else evaluate_classifier(model, bundle.test_loader, device=device)
-    held_out = {} if validation_only else {
-        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
-    }
     profile = profile_model(model, input_shape=bundle.input_shape)
     arch_config = model.export_architecture_config()
 
@@ -190,7 +188,6 @@ def run(
         "best_epoch": best_epoch,
         "best_val_accuracy": float(val_final["accuracy"]),
         "best_val_loss": float(val_final["loss"]),
-        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "peak_sram_kb_fp32": profile.peak_sram_kb_fp32,
@@ -221,7 +218,6 @@ def run(
         "best_epoch": best_epoch,
         "best_val_accuracy": float(val_final["accuracy"]),
         "best_val_loss": float(val_final["loss"]),
-        **held_out,
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
         "weight_kb_fp32": profile.weight_kb_fp32,
@@ -242,7 +238,7 @@ def run(
         epochs,
         100.0 * full_metrics["best_val_accuracy"],
         score_split,
-        100.0 * float(score["accuracy"]),
+        100.0 * float(val_final["accuracy"]),
         profile.total_params,
         profile.total_macs,
         profile.peak_sram_kb_fp32,
