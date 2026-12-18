@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Unreleased
+
+- Added provenance-checked, stratified robustness simulations, paired uncertainty, a validation-only augmentation and compression screen, and projected footprint isolation.
+- Added TensorRT FP32 inspection, live firmware latency summaries and campaign identity checks. Older device reports require recollection with matching context.
+- [RC1 acceptance](docs/ROBUSTNESS_ACCEPTANCE.md) remains blocked by physical validation. Both live images exceed the example Flash cap and the host INT8 engine falls back to floating-point pooling.
+
 ## [1.0.0-rc1] - 2026-12-17
 
 Release candidate establishing scientific validation protocols, strict leakage controls, multi-seed statistical reporting, physical-domain robustness suites, separated CI vs. full research configurations, and comprehensive documentation/audit traceability.

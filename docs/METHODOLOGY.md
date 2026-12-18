@@ -154,18 +154,39 @@ These intervals describe sensitivity to the sampled people conditional on traine
 
 ## 7. Physical-Domain Robustness Perturbations (`eval/robustness.py`)
 
-All robustness perturbations are applied strictly in the **raw physical input domain** on the held-out test split before re-applying the frozen train-fitted `ChannelStandardizer`:
+These simulations invert training standardization, perturb raw units and restore the fixed transform. Use validation for diagnosis and selection. Reserve test for final evaluation. The historical test panels below predate stratified sampling.
 
 - **IMU Sensor Perturbations (`esp32`)**:
   - *Gaussian sensor noise*: additive $\mathcal{N}(0, (\sigma \cdot s_c)^2)$ scaled per channel.
-  - *DC bias drift*: constant per-channel offset sampled in $[-\delta, +\delta] \cdot s_c$.
+  - *Bias drift* combines a Gaussian per-channel offset with a linear ramp. The slope SD is half the offset SD, both scaled by the channel training SD.
   - *Axis gain/scale mismatch*: per-channel multiplicative gain $1 + u$, $u \sim \mathcal{U}[-\epsilon, +\epsilon]$.
   - *3D mounting misalignment*: proper SO(3) Rodrigues rotation matrix $\mathbf{R}(\hat{\mathbf{u}}, \theta)$ applied identically to both the 3-axis accelerometer `(ax, ay, az)` and 3-axis gyroscope `(gx, gy, gz)`.
-  - *Transient impact spikes*: sparse impulsive outliers injected at probability $p$ with amplitude $\pm 6 s_c$.
-  - *Sample dropout*: Bernoulli zeroing of dropped telemetry packets at probability $p$.
+  - *Transient impact spikes* add an impulse of ±5 training SDs at each randomly chosen channel and time, with severity specifying the count per window.
+  - *Sample dropout* holds the preceding sample for missing packets and uses zero for a missing first packet.
 - **Vision Radiometric Perturbations (`gpu_sbc`)**:
   - *Brightness shift*, *contrast/atmospheric haze*, *gamma nonlinearity*, *additive radiometric Gaussian noise*, *RGB channel gain mismatch*, and *impulse hot/dead pixels*, all clipped to $[0, 1]$ before train-split standardization.
 
 ### Interpreting EuroSAT retention
 
 For each model and seed, divide perturbed Macro-F1 by clean Macro-F1 on the same 1,000 images and multiply by 100. Average these percentages across the five seeds and then equally across 18 conditions. The [robustness results](BENCHMARK_PROTOCOL.md#eurosat-robustness-results) compare aggregate scores. Equal rounded retention does not imply identical predictions or logits.
+
+### Prospective simulations
+
+Use the split digest and zero-based row indices together as sample IDs. When capped, allocate class quotas proportionally with at least one per observed class. Shuffle within strata and cycle through subjects within each class where IDs exist. A cap below the number of classes fails. The full split retains dataset order. The report includes observed class counts, subject coverage, frozen preprocessing, training seeds and artifact digests.
+
+Draw seeds are independent of sampling and training. Reuse a draw across models and severities in the same family. Average draws within each training seed before computing paired Macro-F1 differences against clean performance. Adjust the panel of model-by-condition contrasts together with Holm. Student-t intervals reflect training variability conditional on these samples and perturbations. They exclude geographic, subject-population and physical-device uncertainty. Inspect per-draw confusion matrices, class metrics and runtime agreement. A zero clean denominator makes retention undefined.
+
+### Adaptive screen
+
+`eval.adaptive` compares one pruned geometry, initialized from the pruned checkpoint or from scratch, with and without training augmentation. Each uses CE and the four KD pairs from α ∈ {0.25, 0.5} and T ∈ {2, 4}. All 20 arms reset training order. A training sample receives identity or one transform with the label held fixed. This is a label-preservation assumption to check on domain data.
+
+- Vision uses brightness ±0.04, contrast ±12%, noise σ = 0.015, channel gain ±8% and reflected translations up to one pixel.
+- IMU uses bias SD 0.1, 5° rotation around a random axis, noise SD 0.08, one spike, axis gain ±8%, dropout probability 0.03 and ±10% interval jitter before endpoint normalization. All axes share a monotone interpolation grid. Bias and noise amplitudes are in training SD units.
+
+Require both full validation accuracy and Macro-F1 within the explicit loss limit relative to the original FP32 model. Rank by equal-weight mean stress Macro-F1 on up to 128 fixed validation samples. Prefer fewer added operations and lower training cost on exact ties. Compare MinMax, Histogram, Percentile PTQ and QAT on the chosen recovery. Evaluate per-channel Histogram eagerly where supported and vision FP16 when export gates pass. Only feasible LiteRT or ORT INT8 exports with a qualified parent can win. Diagnostic compression after failed recovery cannot win.
+
+Standalone cost includes baseline training for pruning and teachers, assumes a known compact geometry for scratch CE, and estimates six FLOPs per training MAC plus two per teacher forward MAC. QAT adds epochs. Wall-clock stage times include implementation overhead. These budgets differ. Selection remains provisional pending independent replication and target qualification.
+
+### Spatial separation
+
+Provide `data.geo_metadata_path` as JSON containing `dataset_sha256` of the ordered dataset file, `epsg` for a single projected WGS84 UTM zone, nonnegative `separation_m` and `footprints_m` in dataset order, each [xmin, ymin, xmax, ymax] in metres. Verify coordinates upstream. No reprojection occurs. Group rectangles whose minimum Euclidean distance is at most the margin, including overlaps and touching edges. Merge connected components transitively with supplied tile/region groups and duplicate groups before splitting. Insufficient independent groups fail. Group IDs or grid cells alone give no boundary guarantee. The standard EuroSAT JPEG archive lacks geographic evidence and uses `deduplicated_stratified_fallback`.
