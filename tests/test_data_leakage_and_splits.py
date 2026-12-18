@@ -225,3 +225,26 @@ def test_validate_config_split_policy_and_research_validation() -> None:
     cfg_vis_ok["research"] = {"seeds": [42, 42]}
     with pytest.raises(ValueError, match="research.seeds"):
         validate_config(cfg_vis_ok)
+
+
+def test_projected_footprints_merge_overlap_and_buffer_across_boundaries(tmp_path):
+    from utils.artifacts import file_sha256
+
+    data = tmp_path / "patches.npz"
+    data.write_bytes(b"ordered")
+    sidecar = tmp_path / "geo.json"
+    payload = dict(dataset_sha256=file_sha256(data), epsg=32632, separation_m=2,
+                   footprints_m=[[x, 0, x+10, 10] for x in [0, 9, 21, 34, 50, 70, 90]])
+    def load():
+        sidecar.write_text(json.dumps(payload))
+        return load_vision_geo_groups(data, 7, geo_metadata_path=sidecar)
+
+    groups, info = load()
+    assert info["unique_geo_groups"] == 5
+    assert groups[0] == groups[1] == groups[2] != groups[3]
+    payload["epsg"] = 4326
+    with pytest.raises(ValueError,match="UTM"):
+        load()
+    data.write_bytes(b"reordered")
+    with pytest.raises(ValueError,match="dataset_sha256"):
+        load()
