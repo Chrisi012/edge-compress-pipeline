@@ -321,8 +321,8 @@ def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
         plan_bytes=1000,
         context_bytes=12,
         latency=dict(p95_ms=1.2,p50_ms=1.0,p99_ms=1.4,warmup=10,runs=100,throughput_hz=800),
-        parity={"passed": True},
-        precision={"verified_formats": True},
+        parity=dict(passed=True, samples=4, top1_matches=4, mismatches=[], out_of_tolerance=0),
+        precision=dict(verified_formats=True, fallback=[], layers=[dict(status="matched")]),
     )
     path = tmp_path / "measurements.json"
     from tests.test_hardware import CONTEXT
@@ -334,7 +334,14 @@ def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
     cfg = load_config("configs/gpu_sbc.yaml")
     cfg["optimization"].update(device_id="test", measurements=str(path),measurement_context=context)
     assert read_measurements(cfg) == {"b" * 64: {"flash_bytes": 1000, "latency_ms": 1.2}}
-    for change in (dict(precision={"verified_formats": False}), dict(parity={"passed": False})):
+    for change in (
+        dict(precision={"verified_formats": False}),
+        dict(parity={"passed": False}),
+        dict(parity=dict(report["parity"], top1_matches=3)),
+        dict(parity=dict(report["parity"], out_of_tolerance=1)),
+        dict(precision=dict(report["precision"], fallback=["pool"])),
+        dict(precision=dict(report["precision"], layers=[dict(status="unknown")])),
+    ):
         with pytest.raises(ValueError, match="Verified"):
             campaign([{**report, **change}])
     with pytest.raises(ValueError, match="duplicate"):

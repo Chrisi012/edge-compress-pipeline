@@ -106,6 +106,14 @@ def measurement_context(cfg):
     esp = cfg["target"]["name"] == "esp32"
     shape = ([1, 1, ds["window_length"], ds["num_channels"]] if esp else
              [1, ds["num_channels"], ds["image_size"], ds["image_size"]])
+    return validate_context(context, shape, esp)
+
+
+def validate_context(context, shape, esp):
+    if (not isinstance(shape, list) or len(shape) != 4 or shape[0] != 1
+            or any(type(dim) is not int or dim < 1 for dim in shape)
+            or (esp and shape[1] != 1) or (not esp and shape[2] != shape[3])):
+        raise ValueError("Invalid physical input_shape")
     fields = {"hardware", "runtime_version", "precision", "power_mode", "clocks",
               "protocol", "campaign_id"}
     if (not isinstance(context, dict) or set(context) != fields

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from deployment.telemetry import parse_log
-from utils.hardware import validate_campaign
+from utils.hardware import validate_campaign, validate_context
 
 
 def campaign(reports: list[dict]) -> dict:
@@ -24,6 +24,9 @@ def campaign(reports: list[dict]) -> dict:
         or context.get("precision") != "int8"
     ):
         raise ValueError("Missing or incompatible physical benchmark context")
+    fields = context.copy()
+    shape = fields.pop("input_shape", None)
+    validate_context(fields, shape, target == "esp32")
     records = []
     hardware = set()
     for report in reports:
@@ -61,10 +64,20 @@ def campaign(reports: list[dict]) -> dict:
                 }
             )
         elif (target, runtime) == ("gpu_sbc", "tensorrt"):
+            parity = report["parity"]
+            precision = report["precision"]
             if (
                 report["mode"] != "int8"
-                or report["parity"]["passed"] is not True
-                or report["precision"]["verified_formats"] is not True
+                or parity["passed"] is not True
+                or type(parity.get("samples")) is not int
+                or parity["samples"] < 2
+                or parity.get("top1_matches") != parity["samples"]
+                or parity.get("mismatches") != []
+                or parity.get("out_of_tolerance") != 0
+                or precision["verified_formats"] is not True
+                or precision.get("fallback") != []
+                or not precision.get("layers")
+                or any(row.get("status") != "matched" for row in precision["layers"])
             ):
                 raise ValueError("Verified INT8 precision and numerical parity required")
             if (
