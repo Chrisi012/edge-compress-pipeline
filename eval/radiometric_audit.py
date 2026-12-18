@@ -27,8 +27,8 @@ from utils.training import load_model_from_checkpoint
 def diagnose(root, cfg, n=300, seed=1729):
     meta = json.loads((root / "export_metrics.json").read_text())
     graph = "model_int8_qdq.onnx"
-    parent = root / "retrained_model.pth"
-    checkpoint = root / "quantized_qat.pth"
+    parent = root / cfg["stages"]["retrain"]["checkpoint_name"]
+    checkpoint = root / cfg["stages"]["quantize_qat"]["checkpoint_name"]
     if (
         file_sha256(root / graph) != meta["artifact_sha256"][graph]
         or file_sha256(checkpoint) != meta["source_sha256"]

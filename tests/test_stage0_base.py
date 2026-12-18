@@ -44,7 +44,7 @@ def test_stage0_trains_saves_arch_config_and_reloads_cleanly(tmp_path: Path) -> 
     metrics_path = mgr.metrics_path("base_metrics.json")
     assert ckpt_path.is_file()
     assert metrics_path.is_file()
-    assert metrics["test_accuracy"] > 0.75
+    assert metrics["best_val_accuracy"] > 0.75
     assert metrics["total_params"] == 30_885
     assert metrics["total_macs"] == 709_088
 
@@ -69,7 +69,7 @@ def test_stage0_training_is_deterministic_across_runs(tmp_path: Path) -> None:
     metrics_a = stage0.run(cfg_a, mgr_a)
     metrics_b = stage0.run(cfg_b, mgr_b)
 
-    assert metrics_a["test_accuracy"] == metrics_b["test_accuracy"]
+    assert metrics_a["best_val_accuracy"] == metrics_b["best_val_accuracy"]
     assert metrics_a["best_epoch"] == metrics_b["best_epoch"]
 
     sd_a = mgr_a.load_checkpoint("base_fp32.pth")["model_state_dict"]
@@ -95,4 +95,4 @@ def test_stage0_disabled_loads_existing_checkpoint_without_retraining(tmp_path: 
     ckpt_mtime_after = mgr.checkpoint_path("base_fp32.pth").stat().st_mtime_ns
 
     assert ckpt_mtime_before == ckpt_mtime_after
-    assert resumed_metrics["test_accuracy"] == initial_metrics["test_accuracy"]
+    assert resumed_metrics["best_val_accuracy"] == initial_metrics["best_val_accuracy"]

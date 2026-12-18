@@ -24,6 +24,8 @@ data:
 
 dataset:
   type: uci_har
+  split_policy: official_subject_holdout
+  split_seed: 42
   num_channels: 6            # [body_acc_x, body_acc_y, body_acc_z, body_gyro_x, body_gyro_y, body_gyro_z]
   window_length: 128         # T = 128 samples (2.56 s at 50 Hz)
   sample_rate_hz: 50.0
@@ -37,10 +39,10 @@ dataset:
     - standing
     - laying
   splits:
-    train: 6500              # Subject-exclusive split targets across 30 UCI-HAR subjects (10,299 windows)
-    val: 1100
-    calibration: 700         # Dedicated split for PTQ observer calibration
-    test: 2000
+    train: 5600              # Targets across 21 official train subjects (7,352 windows)
+    val: 1050
+    calibration: 700
+    test: 2947               # Fixed 9 official test subjects (2,947 windows)
   normalize: true            # Fit per-channel z-score stats on train split only
   dataloader:
     batch_size: 64

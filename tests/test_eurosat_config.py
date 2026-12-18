@@ -162,10 +162,11 @@ def test_stratified_vision_split_and_train_only_standardization(tmp_path: Path) 
     x_u8 = np.empty((total, 3, 64, 64), dtype=np.uint8)
     y_i64 = np.empty(total, dtype=np.int64)
 
+    rng = np.random.default_rng(16)
     # Encode unique pixel marker per sample so we can verify zero cross-split leakage/overlap
     for idx in range(total):
         cls_id = idx // per_class
-        x_u8[idx, 0] = (cls_id * 17 + (idx % per_class)) % 256
+        x_u8[idx, 0] = rng.integers(0, 256, (64, 64), dtype=np.uint8)
         x_u8[idx, 1] = idx % 256
         x_u8[idx, 2] = (cls_id * 23 + 10) % 256
         y_i64[idx] = cls_id
@@ -201,12 +202,12 @@ def test_stratified_vision_split_and_train_only_standardization(tmp_path: Path) 
         assert seen_ids.isdisjoint(sample_ids)
         seen_ids.update(sample_ids)
 
-    # Zero data leakage test: mutate all non-train images to extreme white (255) in npz_b
+    # Zero data leakage test: mutate non-train images without creating duplicates in npz_b
     train_sample_ids = {int(round(v * 255.0)) for v in splits_1["train"][0][:, 1, 0, 0]}
     x_mut = x_u8.copy()
     for idx in range(total):
         if idx not in train_sample_ids:
-            x_mut[idx] = 255
+            x_mut[idx, 2] = 255
     npz_b = tmp_path / "eurosat_b.npz"
     np.savez(npz_b, X=x_mut, y=y_i64, class_names=np.asarray(EUROSAT_CLASS_NAMES))
 

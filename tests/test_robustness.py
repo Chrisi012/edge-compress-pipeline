@@ -136,7 +136,8 @@ def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
     assert gpu_plot.is_file() and gpu_plot.stat().st_size > 5_000
     assert {"FP32 Base", "ONNX FP16 (ORT)", "ONNX INT8 QDQ (ORT)"} <= set(gpu_rep["models"])
 
-    assert gpu_rep["samples"] == 12 and len(set(gpu_rep["sample_indices"])) == 12
+    assert gpu_rep["split"] == "val" and gpu_rep["num_test_samples"] is None
+    assert gpu_rep["samples"] == 10 and len(set(gpu_rep["sample_indices"])) == 10
     assert min(gpu_rep["class_counts"]) >= 1
     stats = gpu_rep["results"][1]["models"]["FP32 Base"]
     runtime = gpu_rep["results"][1]["models"]["ONNX INT8 QDQ (ORT)"]["observations"][0]
@@ -144,7 +145,7 @@ def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
     assert stats["paired_vs_clean_pp"]["n"] == 1
     assert stats["paired_vs_clean_pp"]["t_pvalue_adjusted"] is None
     assert len(stats["observations"][0]) == 2
-    assert sum(map(sum, stats["observations"][0][0]["confusion_matrix"])) == 12
+    assert sum(map(sum, stats["observations"][0][0]["confusion_matrix"])) == 10
     assert len(stats["observations"][0][0]["per_class"]) == 10
     kwargs = dict(experiment_dirs=[tmp_path / "rob_gpu"], output_dir=tmp_path / "out")
     with pytest.raises(ValueError, match="Repeated"):

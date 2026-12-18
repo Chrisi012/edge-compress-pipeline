@@ -155,9 +155,11 @@ def run(
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
     *,
-    validation_only: bool = False,
+    validation_only: bool = True,
 ) -> dict[str, Any]:
     """Execute Stage 1 physical structured channel pruning."""
+    if not validation_only:
+        raise ValueError("Final scoring requires a frozen study, not a training stage")
     exp_cfg = cfg["experiment"]
     seed = int(exp_cfg["seed"])
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -174,7 +176,7 @@ def run(
                 f"Stage 'prune' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
-        split = "val" if validation_only else "test"
+        split = "val"
         bundle = data_bundle or build_dataloaders(cfg)
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
@@ -209,7 +211,7 @@ def run(
         return metrics
 
     set_deterministic_seed(seed=seed, deterministic=deterministic)
-    score_split = "val" if validation_only else "test"
+    score_split = "val"
     bundle = data_bundle or build_dataloaders(cfg)
     artifact_mgr.bind_run(cfg, bundle)
 
@@ -247,10 +249,6 @@ def run(
     after_arch = pruned_model.export_architecture_config()
     after_profile = profile_model(pruned_model, input_shape=bundle.input_shape)
     val_eval = evaluate_classifier(pruned_model, bundle.val_loader, device=device)
-    score = val_eval if validation_only else evaluate_classifier(pruned_model, bundle.test_loader, device=device)
-    held_out = {} if validation_only else {
-        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
-    }
 
     param_reduction_pct = 100.0 * (
         1.0 - after_profile.total_params / max(before_profile.total_params, 1)
@@ -266,7 +264,6 @@ def run(
         "target_ratio": target_ratio,
         "val_accuracy": float(val_eval["accuracy"]),
         "val_loss": float(val_eval["loss"]),
-        **held_out,
         "total_params": after_profile.total_params,
         "total_macs": after_profile.total_macs,
         "peak_sram_kb_fp32": after_profile.peak_sram_kb_fp32,
@@ -327,7 +324,6 @@ def run(
         "weight_kb_int8_est": after_profile.weight_kb_int8_est,
         "val_accuracy": float(val_eval["accuracy"]),
         "val_loss": float(val_eval["loss"]),
-        **held_out,
         "disk_size_kb": disk_size_kb,
         "checkpoint_sha256": file_sha256(ckpt_path),
         "provenance": artifact_mgr.last_saved_provenance,
@@ -347,6 +343,6 @@ def run(
         after_profile.peak_sram_kb_fp32,
         sram_reduction_pct,
         score_split,
-        100.0 * float(score["accuracy"]),
+        100.0 * float(val_eval["accuracy"]),
     )
     return full_metrics

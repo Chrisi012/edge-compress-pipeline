@@ -135,7 +135,7 @@ def test_stage2_recovery_training_preserves_pruned_arch_and_teacher(
     assert retrain_metrics["arch_config"]["conv_channels"] == prune_metrics["after_channels"]
     assert retrain_metrics["total_params"] == prune_metrics["total_params"]
     assert retrain_metrics["total_macs"] == prune_metrics["total_macs"]
-    assert retrain_metrics["test_accuracy"] >= 0.80
+    assert retrain_metrics["best_val_accuracy"] >= 0.80
 
     # Reload via arch_config cleanly
     reloaded = load_imunet_from_checkpoint(mgr.load_checkpoint("retrained_model.pth")).eval()
@@ -153,4 +153,4 @@ def test_stage2_recovery_training_preserves_pruned_arch_and_teacher(
     resumed = stage2.run(cfg_skip, mgr, data_bundle=bundle)
     mtime_after = mgr.checkpoint_path("retrained_model.pth").stat().st_mtime_ns
     assert mtime_before == mtime_after
-    assert resumed["test_accuracy"] == retrain_metrics["test_accuracy"]
+    assert resumed["best_val_accuracy"] == retrain_metrics["best_val_accuracy"]

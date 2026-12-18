@@ -126,7 +126,7 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
     assert mgr.metrics_exists("quant_metrics.json")
     assert q_metrics["arch_config"]["conv_channels"] == [16, 32, 48]
     assert q_metrics["ptq_comparison"]["scale_inflation_ratio"] > 1.0
-    assert q_metrics["test_accuracy"] >= 0.75
+    assert q_metrics["val_accuracy"] >= 0.75
 
     # Exact reload parity for INT8 quantized checkpoint
     ckpt = mgr.load_checkpoint("quantized_qat.pth")
@@ -144,7 +144,7 @@ def test_stage3_qat_reload_parity_and_stage4_edge_export(tmp_path: Path) -> None
     mtime_q = mgr.checkpoint_path("quantized_qat.pth").stat().st_mtime_ns
     resumed_q = stage3.run(cfg_skip3, mgr, data_bundle=bundle)
     assert mgr.checkpoint_path("quantized_qat.pth").stat().st_mtime_ns == mtime_q
-    assert resumed_q["test_accuracy"] == q_metrics["test_accuracy"]
+    assert resumed_q["val_accuracy"] == q_metrics["val_accuracy"]
 
     # Stage 4 export verification
     exp_metrics = stage4.run(cfg, mgr)
@@ -346,7 +346,7 @@ def test_end_to_end_pipeline_and_disabled_stage_resume(tmp_path: Path) -> None:
     assert "LiteRT" in md_text
     if importlib.util.find_spec("ai_edge_litert") is not None:
         assert litert["verified"]
-        assert litert["num_samples"] == litert["parity"]["samples"] == 150
+        assert litert["num_samples"] == litert["parity"]["samples"] == cfg["dataset"]["splits"]["val"]
         assert litert["pytorch_int8_agreement_pct"] >= 95.0
     else:
         assert not litert["verified"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -162,6 +163,12 @@ def test_research_ablation_compact_scratch_paired_ci_cost_and_plot(tmp_path: Pat
         plot_path=plot_file,
     )
 
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        assert report["outcome"] == "no_feasible_solution"
+        assert len(report["per_seed"]["42"]["rows"]) == 8
+        assert not plot_file.exists()
+        assert not (out_dir/"validation_freeze.json").exists()
+        return
     assert len(report["configurations"]) == 8
     assert "Compact From Scratch (FP32)" in report["configurations"]
     assert plot_file.is_file() and plot_file.stat().st_size > 5_000

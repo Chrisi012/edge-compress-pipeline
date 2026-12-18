@@ -1,7 +1,7 @@
 """Automated cross-stage benchmarking across FP32, Pruned, Retrained, INT8, and ONNX.
 
 Evaluates every available pipeline checkpoint (and exported FP32/FP16/QDQ ONNX
-models for ``gpu_sbc`` targets) on the identical deterministic test split and
+models for ``gpu_sbc`` targets) on the requested common split and
 reports:
     1. Parameter Count (computed from ``build_model(arch_config)`` so packed
        INT8 modules report accurate architectural parameter counts)
@@ -444,7 +444,7 @@ def format_classification_diagnostics_markdown(
             continue
 
         stage_label = rec["stage"]
-        acc_pct = float(rec.get("test_accuracy_pct", 0.0))
+        acc_pct = float(100 * rec["accuracy"])
         macro_f1_pct = float(rec.get("macro_f1_pct", 0.0))
         lines.append("")
         lines.append(f"### {stage_label} — Acc: {acc_pct:.2f}% | Macro-F1: {macro_f1_pct:.2f}%")
@@ -481,6 +481,7 @@ def run(
     cfg: dict[str, Any],
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
+    *, split: str = "val",
 ) -> dict[str, Any]:
     """Benchmark available stage checkpoints and emit JSON + Markdown reports."""
     bench_cfg = cfg.get("benchmark", {})
@@ -500,6 +501,20 @@ def run(
         artifact_mgr.bind_run(cfg, bundle)
     else:
         export = {}
+
+    from eval.study import single_panel
+    from utils.hardware import deployment_name
+
+    if split not in ("val","test"):
+        raise ValueError("Invalid benchmark split")
+    frozen = None
+    if split == "test":
+        if "hardware" not in export:
+            raise ValueError("Incomplete deployment panel")
+        frozen = single_panel(cfg, artifact_mgr, bundle, export)
+        artifact_mgr.bind_run(cfg,bundle)
+    loader = bundle.val_loader if split == "val" else bundle.test_loader
+    accuracy_field = f"{split}_accuracy_pct"
 
     def verified_export(path: Path) -> bool:
         return path.is_file() and path.name in export.get("artifact_sha256", {})
@@ -582,7 +597,7 @@ def run(
                 disk_flash_kb = tflite_path.stat().st_size / 1024.0
                 size_source = "model_int8.tflite"
                 litert = verify_tflite_litert(
-                    tflite_path, bundle.test_loader, num_classes, class_names,
+                    tflite_path, loader, num_classes, class_names,
                     reference_model=eval_model.eval(),
                 )
                 litert["peak_adjacent_int8_bytes"] = export["tflite"]["peak_adjacent_int8_bytes"]
@@ -596,9 +611,9 @@ def run(
             disk_flash_kb = ckpt_path.stat().st_size / 1024.0
             size_source = ckpt_name
 
-        test_diag = evaluate_pytorch_classifier_diagnostics(
+        diagnostics = evaluate_pytorch_classifier_diagnostics(
             eval_model,
-            bundle.test_loader,
+            loader,
             num_classes=num_classes,
             class_names=class_names,
             device="cpu",
@@ -628,12 +643,12 @@ def run(
                 "weight_flash_kb": round(weight_flash_kb, 2),
                 "macs": profile.total_macs,
                 "peak_sram_kb": round(peak_sram_kb, 2),
-                "accuracy": round(float(test_diag["accuracy"]), 6),
-                "test_accuracy_pct": round(100.0 * float(test_diag["accuracy"]), 2),
-                "macro_f1": round(float(test_diag["macro_f1"]), 6),
-                "macro_f1_pct": round(100.0 * float(test_diag["macro_f1"]), 2),
-                "per_class": _round_per_class(test_diag["per_class"]),
-                "confusion_matrix": test_diag["confusion_matrix"],
+                "accuracy": round(float(diagnostics["accuracy"]), 6),
+                accuracy_field: round(100.0 * float(diagnostics["accuracy"]), 2),
+                "macro_f1": round(float(diagnostics["macro_f1"]), 6),
+                "macro_f1_pct": round(100.0 * float(diagnostics["macro_f1"]), 2),
+                "per_class": _round_per_class(diagnostics["per_class"]),
+                "confusion_matrix": diagnostics["confusion_matrix"],
                 "cpu_latency_ms": round(latency["mean_ms"], 3),
                 "cpu_latency_p95_ms": round(latency["p95_ms"], 3),
             }
@@ -658,7 +673,7 @@ def run(
             (
                 "ONNX INT8 QDQ (ORT)",
                 "export_onnx_int8_qdq",
-                "model_int8_qdq.onnx",
+                deployment_name(cfg),
                 np.dtype(np.float32),
                 last_profile.peak_sram_kb_int8,
             ),
@@ -674,7 +689,7 @@ def run(
             signed_path = artifact_mgr.experiment_dir / "model_int8_trt_qdq.onnx"
             onnx_eval = evaluate_onnx_classifier(
                 onnx_path,
-                bundle.test_loader,
+                loader,
                 input_dtype=np_dtype,
                 num_classes=num_classes,
                 class_names=class_names,
@@ -708,7 +723,7 @@ def run(
                     "macs": last_profile.total_macs,
                     "peak_sram_kb": round(peak_kb, 2),
                     "accuracy": round(float(onnx_eval["accuracy"]), 6),
-                    "test_accuracy_pct": round(100.0 * float(onnx_eval["accuracy"]), 2),
+                    accuracy_field: round(100.0 * float(onnx_eval["accuracy"]), 2),
                     "macro_f1": round(float(onnx_eval["macro_f1"]), 6),
                     "macro_f1_pct": round(100.0 * float(onnx_eval["macro_f1"]), 2),
                     "per_class": _round_per_class(onnx_eval["per_class"]),
@@ -731,7 +746,7 @@ def run(
             "Disk Size (KB / MB)",
             "MACs",
             "Analytical activations (KiB)",
-            "Test Acc (%)",
+            f"{split.title()} Acc (%)",
             "Macro-F1 (%)",
             "Latency (ms)",
         ]
@@ -743,7 +758,7 @@ def run(
                 f"{r['disk_flash_kb']:.2f} KB / {r['disk_size_mb']:.3f} MB ({r['size_source']})",
                 f"{r['macs']:,}",
                 f"{r['peak_sram_kb']:.2f}",
-                f"{r['test_accuracy_pct']:.2f}",
+                f"{r[accuracy_field]:.2f}",
                 f"{r['macro_f1_pct']:.2f}",
                 f"{r['cpu_latency_ms']:.3f} ({r['runtime']})",
             ]
@@ -757,7 +772,7 @@ def run(
             "File size (KiB)",
             "MACs",
             "Analytical activations (KiB)",
-            "Test Acc (%)",
+            f"{split.title()} Acc (%)",
             "Macro-F1 (%)",
             "CPU Latency (ms)",
         ]
@@ -769,7 +784,7 @@ def run(
                 f"{r['disk_flash_kb']:.2f} ({r['size_source']})",
                 f"{r['macs']:,}",
                 f"{r['peak_sram_kb']:.2f}",
-                f"{r['test_accuracy_pct']:.2f}",
+                f"{r[accuracy_field]:.2f}",
                 f"{r['macro_f1_pct']:.2f}",
                 f"{r['cpu_latency_ms']:.3f}",
             ]
@@ -788,12 +803,15 @@ def run(
             rec["structural_weight_ratio_vs_base"] = records[0]["weight_bytes"] / rec["weight_bytes"]
     report: dict[str, Any] = {
         "experiment": exp_cfg["name"],
+        "split": split,
+        "validation_freeze_sha256": frozen,
         "target": cfg["target"],
         "class_names": list(class_names),
         "stages": records,
         "markdown_table": markdown_table,
     }
     if "hardware" in export:
+        report["deployment"] = deployment_name(cfg)
         hardware = report["hardware"] = export["hardware"]
         resource = hardware["resources"]
         diagnostics_md += (
@@ -815,6 +833,9 @@ def run(
             f" Padded INT8 adjacent tensors peak at {litert['peak_adjacent_int8_bytes']} bytes "
             "(analytical estimate excluding allocator and scratch space)."
         )
+    if split == "test":
+        report_json_name = "final_" + report_json_name
+        report_md_name = "final_" + report_md_name
     artifact_mgr.save_metrics(report_json_name, report)
 
     md_path = artifact_mgr.artifact_path(report_md_name)

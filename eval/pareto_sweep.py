@@ -25,7 +25,7 @@ from models.liveness import deployment_memory
 from models.profiler import profile_model
 from stages.export.integrity import resolve_parity_thresholds
 from stages.export.quality import ExportQualityError
-from utils.artifacts import StageArtifactManager, file_sha256, split_digest
+from utils.artifacts import StageArtifactManager, _run_manifest, file_sha256, split_digest
 from utils.config import load_config, validate_config
 from utils.hardware import (
     BUDGETS,
@@ -363,6 +363,8 @@ def run_pareto_sweep(
         if report["seed"] != exp["seed"]:
             raise ValueError("Incompatible sweep seed")
         bundle = build_dataloaders(cfg)
+        if report.get("reproducibility") != _run_manifest(cfg, bundle):
+            raise ValueError("Incompatible sweep dataset or implementation")
         if report.get("validation_sha256") != split_digest(bundle.datasets["val"]):
             raise ValueError("Incompatible sweep validation split")
         # Reports and candidate folders can move together between hosts.
@@ -423,6 +425,7 @@ def run_pareto_sweep(
         target=target,
         split="val",
         validation_sha256=split_digest(bundle.datasets["val"]),
+        reproducibility=_run_manifest(cfg, bundle),
         round_to=round_to,
         min_channels=min_channels,
         candidate_root=str(root),

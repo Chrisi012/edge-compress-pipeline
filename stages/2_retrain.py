@@ -88,9 +88,11 @@ def run(
     artifact_mgr: StageArtifactManager,
     data_bundle: Any | None = None,
     *,
-    validation_only: bool = False,
+    validation_only: bool = True,
 ) -> dict[str, Any]:
     """Execute Stage 2 recovery fine-tuning with optional Knowledge Distillation."""
+    if not validation_only:
+        raise ValueError("Final scoring requires a frozen study, not a training stage")
     exp_cfg = cfg["experiment"]
     seed = int(exp_cfg["seed"])
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -107,7 +109,7 @@ def run(
                 f"Stage 'retrain' is disabled, but checkpoint '{ckpt_name}' "
                 f"does not exist in {artifact_mgr.experiment_dir}"
             )
-        split = "val" if validation_only else "test"
+        split = "val"
         bundle = data_bundle or build_dataloaders(cfg)
         artifact_mgr.bind_run(cfg, bundle)
         ckpt = artifact_mgr.load_checkpoint(ckpt_name, map_location=device)
@@ -135,9 +137,9 @@ def run(
                 "checkpoint_path": str(artifact_mgr.checkpoint_path(ckpt_name)),
             }
         logger.info(
-            "[Stage 2] Loaded existing retrained checkpoint '%s' (test_acc=%.2f%%)",
+            "[Stage 2] Loaded existing retrained checkpoint '%s' (val_acc=%.2f%%)",
             ckpt_name,
-            100.0 * float(metrics.get("test_accuracy", 0.0)),
+            100.0 * float(metrics.get("best_val_accuracy", 0.0)),
         )
         return metrics
 
@@ -263,10 +265,6 @@ def run(
 
     student.load_state_dict(best_state_dict)
     val_final = evaluate_classifier(student, bundle.val_loader, device=device)
-    score = val_final if validation_only else evaluate_classifier(student, bundle.test_loader, device=device)
-    held_out = {} if validation_only else {
-        "test_accuracy": float(score["accuracy"]), "test_loss": float(score["loss"])
-    }
     profile = profile_model(student, input_shape=bundle.input_shape)
     arch_config = student.export_architecture_config()
 
@@ -274,7 +272,6 @@ def run(
         "best_epoch": best_epoch,
         "best_val_accuracy": float(val_final["accuracy"]),
         "best_val_loss": float(val_final["loss"]),
-        **held_out,
         "pre_retrain_val_accuracy": float(pre_retrain_score["accuracy"]),
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,
@@ -324,7 +321,6 @@ def run(
         "pre_retrain_val_accuracy": float(pre_retrain_score["accuracy"]),
         "best_val_accuracy": float(val_final["accuracy"]),
         "best_val_loss": float(val_final["loss"]),
-        **held_out,
         "accuracy_recovery": float(val_final["accuracy"]) - float(pre_retrain_score["accuracy"]),
         "total_params": profile.total_params,
         "total_macs": profile.total_macs,

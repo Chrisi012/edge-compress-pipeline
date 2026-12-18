@@ -29,7 +29,7 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from utils.reproducibility import make_torch_generator, make_worker_init_fn
+from utils.reproducibility import make_loader
 
 logger = logging.getLogger("edge_compress.vision_dataset")
 
@@ -799,7 +799,7 @@ def _encode_group_array(raw_values: Sequence[Any]) -> np.ndarray:
     out = np.empty(len(raw_values), dtype=np.int64)
     for idx, val in enumerate(raw_values):
         key = val.item() if hasattr(val, "item") else val
-        if key is None or str(key).strip() == "":
+        if key is None or not str(key).strip() or (isinstance(key, float) and not np.isfinite(key)):
             raise ValueError(f"Empty geographic group identifier at sample index {idx}.")
         if key not in mapping:
             mapping[key] = len(mapping)
@@ -839,8 +839,6 @@ def _footprint_groups(payload, dataset_path, n):
                 raise ValueError("Unaligned geographic groups")
             groups = merge_group_labels(groups, _encode_group_array(payload[key]))
     count = int(len(np.unique(groups)))
-    if count < 4:
-        raise ValueError("Insufficient independent footprint groups for four splits")
     return groups, dict(geo_metadata_available=True, field="footprints_m", epsg=crs,
                         separation_m=gap, unique_geo_groups=count, dataset_sha256=payload["dataset_sha256"])
 
@@ -1016,8 +1014,10 @@ def group_stratified_vision_split(
         weights = np.asarray([float(split_ratios[k]) for k in split_order], dtype=np.float64)
     else:
         weights = np.asarray([0.70, 0.10, 0.05, 0.15], dtype=np.float64)
-    if np.any(weights <= 0.0):
+    if not np.all(np.isfinite(weights)) or np.any(weights <= 0.0):
         raise ValueError("All split weights/counts must be positive.")
+    if split_counts is not None and (split_ratios is not None or not np.all(weights == weights.astype(int))):
+        raise ValueError("Specify integer split counts or ratios, not both")
     proportions = weights / weights.sum()
 
     unique_classes = sorted(int(c) for c in np.unique(y).tolist())
@@ -1031,21 +1031,13 @@ def group_stratified_vision_split(
 
     # Fast path when every sample is a singleton group (no duplicates & no multi-sample geo groups)
     if len(unique_groups) == len(groups):
-        splits = stratified_vision_split(
-            x,
-            y,
-            split_counts=split_counts,
-            split_ratios=split_ratios,
-            seed=seed,
+        keyed = stratified_vision_split(
+            np.arange(len(y)).reshape(-1, 1, 1, 1), y,
+            split_counts=split_counts, split_ratios=split_ratios, seed=seed,
         )
-        # Reconstruct unique group IDs per split (disjoint by construction)
-        offset = 0
-        group_splits: dict[str, np.ndarray] = {}
-        for s_name in split_order:
-            cnt = len(splits[s_name][1])
-            group_splits[s_name] = np.arange(offset, offset + cnt, dtype=np.int64)
-            offset += cnt
-        return splits, group_splits
+        indices = {k: v[0].ravel() for k, v in keyed.items()}
+        return ({k: (x[idx], y[idx]) for k, idx in indices.items()},
+                {k: groups[idx] for k, idx in indices.items()})
 
     # Group indices and class histograms
     group_to_indices: dict[int, list[int]] = {}
@@ -1059,8 +1051,36 @@ def group_stratified_vision_split(
         key=lambda g: (-len(group_to_indices[g]), tie_noise[g]),
     )
 
-    total_class_counts = np.bincount(y, minlength=num_classes).astype(np.float64)
-    target_totals = proportions * float(len(y))
+    # Match the singleton contract. Select an exact total of whole groups.
+    # Bit j means that a subset of the groups processed so far contains j samples.
+    cap = min(len(y), int(weights.sum())) if split_counts else len(y)
+    if cap < len(y):
+        reachable = 1
+        parent = {}
+        mask = (1 << (cap + 1)) - 1
+        for g in rng.permutation(ordered_groups):
+            size = len(group_to_indices[g])
+            new = ((reachable << size) & mask) & ~reachable
+            reachable |= new
+            while new:
+                low = new & -new
+                parent[low.bit_length() - 1] = int(g)
+                new ^= low
+            if cap in parent:
+                break
+        if cap not in parent:
+            raise ValueError("Requested split total cannot preserve whole groups")
+        remaining, selected = cap, set()
+        while remaining:
+            g = parent[remaining]
+            selected.add(g)
+            remaining -= len(group_to_indices[g])
+        ordered_groups = [g for g in ordered_groups if g in selected]
+        if len(ordered_groups) < 4:
+            raise ValueError("Requested split total needs four independent groups")
+    used = [i for g in ordered_groups for i in group_to_indices[g]]
+    total_class_counts = np.bincount(y[used], minlength=num_classes).astype(np.float64)
+    target_totals = proportions * float(cap)
     target_class_matrix = np.outer(proportions, total_class_counts)  # (4, K)
     total_denoms = np.maximum(target_totals, 1.0)
     class_denoms = np.maximum(target_class_matrix, 1.0)
@@ -1137,7 +1157,6 @@ def group_stratified_vision_split(
 def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     """Build deterministic ``train``, ``val``, ``calibration``, and ``test`` DataLoaders."""
     seed = int(cfg["dataset"].get("split_seed", cfg["experiment"]["seed"]))
-    order_seed = int(cfg["experiment"].get("order_seed", cfg["experiment"]["seed"]))
     data_cfg = cfg.get("data", {})
     source = str(data_cfg.get("source", "synthetic")).lower()
     ds_cfg = cfg["dataset"]
@@ -1146,15 +1165,14 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     splits_cfg: dict[str, int] = ds_cfg["splits"]
     normalize = bool(ds_cfg.get("normalize", True))
     split_policy = str(ds_cfg.get("split_policy", "stratified")).lower()
-    deduplicate = bool(ds_cfg.get("deduplicate", split_policy != "stratified"))
     near_dup_hamming = int(ds_cfg.get("near_duplicate_hamming", 2))
     geo_grid_deg = float(ds_cfg.get("geo_grid_deg", 0.05))
     geo_metadata_path = data_cfg.get("geo_metadata_path")
 
-    dl_cfg = ds_cfg.get("dataloader", {})
-    batch_size = int(dl_cfg.get("batch_size", 64))
-    num_workers = int(dl_cfg.get("num_workers", 0))
 
+    from utils.config import validate_real_profile
+    validate_real_profile(cfg)
+    indices_by_split = {}
     split_audit: dict[str, Any]
     if source == "file":
         dataset_path = data_cfg.get("dataset_path")
@@ -1173,21 +1191,14 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
         class_names = loaded_names
         split_counts = {k: int(splits_cfg[k]) for k in ("train", "val", "calibration", "test")}
 
-        if split_policy == "stratified" and not deduplicate and geo_metadata_path is None:
-            raw_splits = stratified_vision_split(
-                x_all,
-                y_all,
-                split_counts=split_counts,
-                seed=seed,
-            )
-            split_audit = {
-                "split_policy": "stratified",
-                "geo_metadata_available": False,
-                "geo_split_status": "stratified_no_geo_check",
-                "standardizer_fit_split": "train" if normalize else None,
-                "samples_per_split": {k: int(len(v[1])) for k, v in raw_splits.items()},
-            }
-        elif split_policy in {"stratified", "geographic_or_deduplicated", "geographic_strict"}:
+        if (len(x_all) != len(y_all) or not np.isfinite(x_all).all()
+                or x_all.min() < 0 or x_all.max() > 1
+                or set(y_all) != set(range(len(class_names)))):
+            raise ValueError("Invalid image scale, labels or missing classes")
+        if ds_cfg["type"] == "eurosat" and (len(y_all) == 27000 or sum(split_counts.values()) == 27000):
+            if len(y_all) != 27000 or split_counts != dict(train=18900,val=2700,calibration=1350,test=4050):
+                raise ValueError("Unexpected EuroSAT dataset size or split targets")
+        if split_policy in {"stratified", "geographic_or_deduplicated", "geographic_strict"}:
             dup_info = detect_vision_duplicates(x_all, max_hamming=near_dup_hamming)
             dup_groups = dup_info["group_ids"]
             geo_groups, geo_info = load_vision_geo_groups(
@@ -1196,10 +1207,12 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
                 geo_metadata_path=geo_metadata_path,
                 geo_grid_deg=geo_grid_deg,
             )
-            if geo_groups is not None and int(len(np.unique(geo_groups))) >= 4:
-                merged_groups = merge_group_labels(dup_groups, geo_groups)
+            merged_groups = merge_group_labels(dup_groups, geo_groups) if geo_groups is not None else dup_groups
+            if geo_groups is not None and len(np.unique(merged_groups)) >= 4:
                 geo_split_status = "geographic_group"
             else:
+                if geo_groups is not None:
+                    geo_info["reason"] = "fewer than four independent groups after duplicate union"
                 if split_policy == "geographic_strict":
                     raise ValueError(
                         "dataset.split_policy='geographic_strict' requires reliable spatial metadata "
@@ -1214,19 +1227,25 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
                 merged_groups = dup_groups
                 geo_split_status = "deduplicated_stratified_fallback"
 
-            raw_splits, group_splits = group_stratified_vision_split(
-                x_all,
+            indexed, group_splits = group_stratified_vision_split(
+                np.arange(len(y_all)).reshape(-1, 1, 1, 1),
                 y_all,
                 groups=merged_groups,
                 split_counts=split_counts,
                 seed=seed,
             )
+            indices_by_split = {k: pair[0].ravel() for k,pair in indexed.items()}
+            raw_splits = {k:(x_all[idx], y_all[idx]) for k,idx in indices_by_split.items()}
+            if len(y_all) == 27000 and any(len(np.unique(y)) != len(class_names) for _, y in raw_splits.values()):
+                raise ValueError("Missing class coverage in EuroSAT partition")
             split_audit = {
                 "split_policy": split_policy,
+                "geographic_independence": "unverified",
+                "classes_per_split": {k: np.unique(y).tolist() for k, (_,y) in raw_splits.items()},
                 "geo_metadata_available": bool(geo_info.get("geo_metadata_available", False)),
                 "geo_split_status": geo_split_status,
                 "geo_metadata": geo_info,
-                "footprint_separation": "verified" if geo_info.get("field") == "footprints_m" else "unavailable",
+                "footprint_separation": "verified" if geo_split_status == "geographic_group" and geo_info.get("field") == "footprints_m" else "unavailable",
                 "exact_duplicate_groups": int(dup_info["exact_duplicate_groups"]),
                 "exact_duplicate_samples": int(dup_info["exact_duplicate_samples"]),
                 "near_or_exact_duplicate_groups": int(dup_info["near_or_exact_duplicate_groups"]),
@@ -1281,18 +1300,9 @@ def build_vision_dataloaders(cfg: dict[str, Any]) -> VisionDataBundle:
     loaders: dict[str, DataLoader[tuple[torch.Tensor, torch.Tensor]]] = {}
     for split_name, (x_arr, y_arr) in raw_splits.items():
         dataset = VisionTensorDataset(x_arr, y_arr, standardizer=standardizer)
+        dataset.source_indices = indices_by_split.get(split_name, np.arange(len(dataset)))
         datasets[split_name] = dataset
-        is_train = split_name == "train"
-        split_seed = order_seed + VISION_SPLIT_SEED_OFFSETS[split_name]
-        loaders[split_name] = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=is_train,
-            num_workers=num_workers,
-            generator=make_torch_generator(split_seed) if is_train else None,
-            worker_init_fn=make_worker_init_fn(split_seed) if num_workers > 0 else None,
-            drop_last=False,
-        )
+        loaders[split_name] = make_loader(dataset, cfg, split_name)
 
     return VisionDataBundle(
         datasets=datasets,

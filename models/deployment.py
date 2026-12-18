@@ -34,7 +34,7 @@ def evaluate_deployment(cfg: dict, directory: Path, export: dict, input_shape: t
 
 def evaluate_checkpoint(cfg: dict, path: Path, profile) -> dict:
     """FP32 research control with structural estimates, no runtime graph."""
-    quantized = path.name == "quantized_qat.pth"
+    quantized = path.name == cfg["stages"]["quantize_qat"]["checkpoint_name"]
     peak = profile.peak_sram_bytes_int8 if quantized else profile.peak_sram_bytes_fp32
     resources = dict(
         representation="checkpoint",

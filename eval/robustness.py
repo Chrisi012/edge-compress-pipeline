@@ -1,13 +1,6 @@
 """Deterministic sensor-noise (IMU) and radiometric (vision) robustness evaluation.
 
-Applies physical-domain perturbations strictly to raw (unstandardized) held-out test
-inputs before re-applying the frozen train-fitted standardizer, ensuring realistic
-MEMS IMU disturbances and optical satellite radiometric shifts without data leakage.
-
-Example:
-    python -m eval.robustness --config configs/imu_esp32_uci_har.yaml \
-        --experiment-dir artifacts/imu_esp32_uci_har_v1 \
-        --plot-out docs/assets/robustness_uci_har.png
+Raw-domain simulations default to validation. A final panel requires a verified validation freeze.
 """
 
 from __future__ import annotations
@@ -434,32 +427,48 @@ def _eval_ort_numpy(
     )
 
 
-def _load_models_from_dir(cfg, exp_dir, bundle, eager_only):
+def _load_models_from_dir(cfg, exp_dir, bundle, eager_only, study, split):
     """Require one complete deployment and its matching training parents."""
     from stages.export.integrity import verify_export_artifacts
 
     settings = copy.deepcopy(cfg)
     base_dir = retrain_dir = quant_dir = exp_dir
-    if (exp_dir / "06_qat_int8").is_dir():
+    from eval.study import single_panel
+    from utils.hardware import deployment_name
+
+    winner = None
+    if study is not None:
         from eval.run_ablation import _configure_stage2_kd, _configure_stage3_quant
 
         base_dir = exp_dir / "00_base_fp32"
         retrain_dir = exp_dir / "03_retrain_kd"
-        quant_dir = exp_dir / "06_qat_int8"
+        key = exp_dir.name.removeprefix("seed_")
+        entry = study["panel"][key]
+        winner = entry["winner"]
+        quant_dir = exp_dir / entry["arms"][winner]["folder"]
         settings["dataset"].setdefault("split_seed", cfg["experiment"]["seed"])
-        settings["stages"]["prune"]["target_ratio"] = cfg.get("research", {}).get(
-            "pruning_ratio", settings["stages"]["prune"]["target_ratio"]
-        )
+        settings["experiment"]["seed"] = int(key)
+        settings["stages"]["prune"]["target_ratio"] = study["plan"]["pruning_ratio"]
+        qat_enabled = winner == "+ QAT INT8"
         settings = _configure_stage3_quant(
-            _configure_stage2_kd(settings, kd_enabled=True), observer=None, run_qat=True
+            _configure_stage2_kd(settings, kd_enabled=True),
+            observer=None if qat_enabled else quant_dir.name.split("_")[-1], run_qat=qat_enabled
         )
+    else:
+        settings["experiment"]["seed"] = int(cfg["experiment"]["seed"])
     manager = StageArtifactManager(quant_dir.name, quant_dir.parent)
     stage = settings["stages"]["export_edge"]
     meta = manager.load_metrics(stage["metrics_name"])
     run = meta["provenance"]["run"]
-    settings["experiment"]["seed"] = run["seed"]
+    if settings["experiment"]["seed"] != run["seed"]:
+        raise ValueError("Unexpected deployment seed")
     export = verify_export_artifacts(settings, manager, bundle)
+    if study is None and split == "test":
+        single_panel(cfg,manager,bundle,export)
     hashes = dict(export["artifact_sha256"])
+    filename = deployment_name(settings)
+    if study is not None and hashes[filename] != entry["arms"][winner]["sha256"]:
+        raise ValueError("Stale deployment winner")
 
     def load(folder, key):
         mgr = StageArtifactManager(folder.name, folder.parent)
@@ -478,7 +487,8 @@ def _load_models_from_dir(cfg, exp_dir, bundle, eager_only):
     evaluators = {
         "FP32 Base": ("pytorch", load_model_from_checkpoint(base, device="cpu")),
         "Retrained (CE+KD)": ("pytorch", load_model_from_checkpoint(retrained, device="cpu")),
-        "INT8 QAT (PyTorch)": ("pytorch", STAGE3_MOD.load_quantized_model_from_checkpoint(qat)),
+        ("Selected INT8 (PyTorch)" if study else "INT8 QAT (PyTorch)"):
+        ("pytorch", STAGE3_MOD.load_quantized_model_from_checkpoint(qat)),
     }
     if not eager_only:
         if cfg["target"]["name"] == "esp32":
@@ -489,11 +499,12 @@ def _load_models_from_dir(cfg, exp_dir, bundle, eager_only):
             evaluators["LiteRT INT8 (.tflite)"] = ("litert", quant_dir / "model_int8.tflite")
         else:
             evaluators["ONNX FP16 (ORT)"] = ("ort_fp16", quant_dir / "model_fp16.onnx")
-            evaluators["ONNX INT8 QDQ (ORT)"] = ("ort", quant_dir / "model_int8_qdq.onnx")
+            evaluators["ONNX INT8 QDQ (ORT)"] = ("ort", quant_dir / filename)
         for kind, path in evaluators.values():
             if kind != "pytorch" and path.name not in hashes:
                 raise ValueError(f"Incomplete runtime comparison: {path.name}")
-    return evaluators, dict(training_seed=run["seed"], artifact_sha256=hashes)
+    return evaluators, dict(training_seed=run["seed"], artifact_sha256=hashes,
+                            deployment=filename,winner=winner,run=run)
 
 
 def run_robustness_suite(
@@ -507,7 +518,7 @@ def run_robustness_suite(
     perturbation_seeds: Sequence[int] | None = None,
     sampling_seed: int = 1729,
     eager_only: bool = False,
-    split: str = "test",
+    split: str = "val",
     data_bundle: Any | None = None,
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -517,13 +528,65 @@ def run_robustness_suite(
     bundle = data_bundle or build_dataloaders(cfg)
     if split not in ("val", "test") or not experiment_dirs:
         raise ValueError("Expected validation or final test and at least one experiment")
-    loaded = [_load_models_from_dir(cfg, Path(d), bundle, eager_only) for d in experiment_dirs]
+    from eval.study import bind, replay_study
+
+    folders = [Path(d) for d in experiment_dirs]
+    if len(set(folders)) != len(folders):
+        raise ValueError("Repeated training seed")
+    if split == "test" and eager_only:
+        raise ValueError("Final robustness requires deployment runtimes")
+    nested = any(d.parent.name == "ablation_runs" or (d/"seed_result.json").exists() for d in folders)
+    study = replay_study(cfg,bundle,folders) if nested else None
+    loaded = [_load_models_from_dir(cfg, d, bundle, eager_only,study,split) for d in folders]
     loaded_per_dir, provenance = zip(*loaded, strict=True)
     model_names = list(loaded_per_dir[0])
     if len({r["training_seed"] for r in provenance}) != len(provenance):
         raise ValueError("Repeated training seed")
     if any(list(panel) != model_names for panel in loaded_per_dir):
         raise ValueError("Incomplete runtime comparison")
+    suite = (
+        dict(perturbations)
+        if perturbations is not None
+        else (
+            dict(DEFAULT_IMU_PERTURBATIONS)
+            if target == "esp32"
+            else dict(DEFAULT_VISION_PERTURBATIONS)
+        )
+    )
+
+    # Build perturbation schedule starting with clean baseline
+    schedule: list[tuple[str, float]] = [("clean", 0.0)]
+    for p_kind, severities in suite.items():
+        for sev in severities:
+            schedule.append((p_kind, float(sev)))
+
+    if len(schedule) < 2 or len(set(schedule)) != len(schedule):
+        raise ValueError("Require distinct nonempty perturbations")
+    results = []
+    paired = []
+    clean = {}
+    seeds = [seed] if perturbation_seeds is None else list(perturbation_seeds)
+    if (
+        not seeds
+        or len(set(seeds)) != len(seeds)
+        or any(type(v) is not int or v < 0 for v in seeds)
+    ):
+        raise ValueError("Expected distinct nonnegative perturbation seeds")
+    allowed = (set(DEFAULT_IMU_PERTURBATIONS) | set(IMU_TRAIN) if target == "esp32"
+               else set(DEFAULT_VISION_PERTURBATIONS) | set(VISION_TRAIN))
+    if type(sampling_seed) is not int or sampling_seed < 0 or set(suite) - allowed:
+        raise ValueError("Invalid sampling seed or perturbation family")
+    if any(not math.isfinite(sev) or sev < 0 for _,sev in schedule):
+        raise ValueError("Invalid severity")
+    if any((output_dir/name).exists() for name in ("robustness_report.json","robustness_table.md")) or (
+        plot_path and Path(plot_path).exists()
+    ):
+        raise FileExistsError("Use a fresh robustness output directory and plot path")
+    output_dir.mkdir(parents=True,exist_ok=True)
+    plan = dict(split=split, sampling_seed=sampling_seed, perturbation_seeds=seeds,
+                schedule=[list(pair) for pair in schedule], max_samples=max_samples,
+                models=model_names, provenance=list(provenance),study_sha256=_digest(study))
+    plan_sha = bind(output_dir/"robustness_plan.json",plan,create=True)
     test_ds = bundle.datasets[split]
     class_names = list(bundle.class_names)
     num_classes = len(class_names)
@@ -551,16 +614,6 @@ def run_robustness_suite(
         axes = (0, 2) if x_test_raw.ndim == 3 else (0, 2, 3)
         ch_std = np.maximum(bundle.datasets["train"].x.numpy().std(axis=axes), 1e-6)
 
-    suite = (
-        dict(perturbations)
-        if perturbations is not None
-        else (
-            dict(DEFAULT_IMU_PERTURBATIONS)
-            if target == "esp32"
-            else dict(DEFAULT_VISION_PERTURBATIONS)
-        )
-    )
-
     def _eval_one(kind_tag: str, obj: Any, x_eval: np.ndarray) -> dict[str, Any]:
         if kind_tag == "pytorch":
             return _eval_pytorch_numpy(
@@ -585,24 +638,6 @@ def run_robustness_suite(
             raise ValueError(f"Missing ONNX artifact {obj}")
         return res
 
-    # Build perturbation schedule starting with clean baseline
-    schedule: list[tuple[str, float]] = [("clean", 0.0)]
-    for p_kind, severities in suite.items():
-        for sev in severities:
-            schedule.append((p_kind, float(sev)))
-
-    if len(schedule) < 2 or len(set(schedule)) != len(schedule):
-        raise ValueError("Require distinct nonempty perturbations")
-    results = []
-    paired = []
-    clean = {}
-    seeds = [seed] if perturbation_seeds is None else list(perturbation_seeds)
-    if (
-        not seeds
-        or len(set(seeds)) != len(seeds)
-        or any(type(v) is not int or v < 0 for v in seeds)
-    ):
-        raise ValueError("Expected distinct nonnegative perturbation seeds")
     for p_kind, sev in schedule:
         observations = {name: [[] for _ in loaded_per_dir] for name in model_names}
         if not math.isfinite(sev) or sev < 0:
@@ -630,7 +665,7 @@ def run_robustness_suite(
                         ref = (
                             "Retrained (CE+KD)"
                             if ev_map[name][0] == "ort_fp16"
-                            else "INT8 QAT (PyTorch)"
+                            else model_names[2]
                         )
                         diag.update(
                             reference=ref,
@@ -691,6 +726,8 @@ def run_robustness_suite(
         "num_test_samples": len(y_test) if split == "test" else None,
         "samples": len(y_test),
         "sample_indices": indices.tolist(),
+        "source_indices": test_ds.source_indices[indices].tolist(),
+        "plan_sha256": plan_sha,
         "split": split,
         "sampling_seed": sampling_seed,
         "split_sha256": split_digest(test_ds),
@@ -849,14 +886,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--sampling-seed", type=int, default=1729)
     parser.add_argument("--perturbation-seeds", type=int, nargs="+")
-    parser.add_argument("--split", choices=["val", "test"], default="test")
+    parser.add_argument("--split", choices=["val", "test"], default="val")
     parser.add_argument("--eager-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42, help="Perturbation RNG seed.")
     parser.add_argument(
         "--max-samples",
         type=int,
         default=None,
-        help="Optional cap on evaluated held-out test samples.",
+        help="Optional stratified cap on the selected split.",
     )
     parser.add_argument("--plot-out", type=Path, default=None, help="Optional PNG plot path.")
     return parser.parse_args(argv)
