@@ -45,6 +45,7 @@ from eval.statistics import (
     aggregate_confusion_matrices,
     summarize_metric,
 )
+from eval.study import arm_layout, bind, seed_identity, study_panel
 from eval.subject_bootstrap import subject_bootstrap, subject_confusions
 from models import build_model
 from models.deployment import evaluate_checkpoint
@@ -56,6 +57,7 @@ from utils.artifacts import (
     atomic_output_path,
     atomic_write_json,
     atomic_write_text,
+    safe_load_checkpoint_payload,
 )
 from utils.config import load_config, validate_config
 from utils.reproducibility import (
@@ -359,9 +361,7 @@ def _run_single_seed_ablation(
 ) -> tuple[dict[str, Any], Any]:
     """Execute all controlled ablation configurations for a single deterministic seed."""
     seed_work_dir = output_dir / "ablation_runs" / f"seed_{seed}"
-    if seed_work_dir.exists():
-        shutil.rmtree(seed_work_dir)
-    seed_work_dir.mkdir(parents=True, exist_ok=True)
+    seed_work_dir.mkdir(parents=True, exist_ok=False)
 
     seed_cfg = copy.deepcopy(cfg)
     seed_cfg["dataset"].setdefault("split_seed", int(cfg["experiment"]["seed"]))
@@ -390,8 +390,6 @@ def _run_single_seed_ablation(
         seed_cfg["stages"][key]["checkpoint_name"]
         for key in ("train_base", "prune", "retrain", "quantize_qat")
     )
-    final_models = []
-    exports = {}
 
     # 1. Baseline FP32 (Stage 0)
     base_mgr = StageArtifactManager(experiment_name="00_base_fp32", artifacts_root=seed_work_dir)
@@ -412,7 +410,6 @@ def _run_single_seed_ablation(
     base_val_diag, _, _ = _evaluate_model_with_preds(
         base_model, data_bundle.val_loader, num_classes, class_names
     )
-    final_models.append(base_model)
     rows.append(
         _make_row(
             configuration="Baseline FP32",
@@ -448,7 +445,6 @@ def _run_single_seed_ablation(
     pruned_val_diag, _, _ = _evaluate_model_with_preds(
         pruned_model, data_bundle.val_loader, num_classes, class_names
     )
-    final_models.append(pruned_model)
     rows.append(
         _make_row(
             configuration="+ Structured Pruning",
@@ -503,7 +499,6 @@ def _run_single_seed_ablation(
         scratch_val_diag, _, _ = _evaluate_model_with_preds(
             scratch_model, data_bundle.val_loader, num_classes, class_names
         )
-        final_models.append(scratch_model)
         rows.append(
             _make_row(
                 configuration="Compact From Scratch (FP32)",
@@ -555,7 +550,6 @@ def _run_single_seed_ablation(
     retrain_ce_val_diag, _, _ = _evaluate_model_with_preds(
         retrain_ce_model, data_bundle.val_loader, num_classes, class_names
     )
-    final_models.append(retrain_ce_model)
     rows.append(
         _make_row(
             configuration="+ Retrain (CE only, KD disabled)",
@@ -611,7 +605,6 @@ def _run_single_seed_ablation(
     retrain_kd_val_diag, _, _ = _evaluate_model_with_preds(
         retrain_kd_model, data_bundle.val_loader, num_classes, class_names
     )
-    final_models.append(retrain_kd_model)
     rows.append(
         _make_row(
             configuration="+ Retrain (CE + KD)",
@@ -668,7 +661,6 @@ def _run_single_seed_ablation(
         )
 
         q_model = STAGE3_MOD.load_quantized_model_from_checkpoint(q_ckpt)
-        final_models.append(q_model)
 
         export_cfg = copy.deepcopy(q_cfg)
         export_cfg.setdefault("stages", {}).setdefault("export_edge", {})["enabled"] = True
@@ -689,9 +681,8 @@ def _run_single_seed_ablation(
         else:
             hardware = export_metrics["hardware"]
             path = q_mgr.experiment_dir / hardware["resources"]["filename"]
-            exports[label] = path
             q_val_diag = score_export(seed_cfg, data_bundle, path, split="val", eager=q_model)
-            if (q_val_diag.get("missing_target_evidence")
+            if ((q_val_diag.get("missing_target_evidence") or q_val_diag["runtime"] == "eager_int8_proxy")
                     and hardware["compliance"]["status"] != "infeasible"):
                 hardware["compliance"].update(status="unverified", feasible=False,
                                               reason="missing_runtime_validation")
@@ -736,71 +727,94 @@ def _run_single_seed_ablation(
         flash_budget_kb=flash_budget_kb,
         arena_budget_kb=arena_budget_kb,
     )
-    # Freeze the decision before touching any held-out example. Scientific
-    # comparisons retain the original eager arms and report deployment separately.
-    kd_minus_ce_pp = None
-    winner = selection["selected_configuration"]
-    subject_counts = {}
-    if winner is not None:
-        loader = data_bundle.test_loader
-        dataset = data_bundle.datasets["test"]
-        subjects = getattr(dataset, "subject_ids", None) if seed_cfg["dataset"]["type"] == "uci_har" else None
-        if subjects is not None and (
-            loader.dataset is not dataset or not isinstance(loader.sampler, SequentialSampler)
-        ):
-            raise ValueError("Subject scoring requires a sequential test loader")
-        for row, model in zip(rows, final_models, strict=True):
-            diag, labels, predictions = _evaluate_model_with_preds(
-                model, loader, num_classes, class_names
-            )
-            if subjects is not None:
-                if labels != dataset.y.tolist():
-                    raise ValueError("Test labels do not align with subject IDs")
-                subject_counts[row["configuration"]] = subject_confusions(
-                    labels, predictions, subjects, num_classes
-                )
-            acc, f1 = 100 * diag["accuracy"], 100 * diag["macro_f1"]
-            if row is rows[0]:
-                baseline_acc, baseline_f1 = acc, f1
-            row.update(
-                accuracy_pct=acc, macro_f1_pct=f1,
-                delta_accuracy_pct=round(acc - baseline_acc, 4),
-                delta_macro_f1_pct=round(f1 - baseline_f1, 4),
-                per_class=diag["per_class"], confusion_matrix=diag["confusion_matrix"],
-            )
-            if row["configuration"] == "+ QAT INT8" and target == "esp32" and "+ QAT INT8" in exports:
-                litert_verification = verify_tflite_litert(
-                    exports["+ QAT INT8"], data_bundle.test_loader, num_classes, class_names,
-                    reference_preds=predictions,
-                )
-            if row["configuration"] == winner:
-                result = score_export(seed_cfg, data_bundle, exports[winner], split="test", eager=model)
-                selection.update(
-                    held_out_runtime=result["runtime"],
-                    held_out_test_accuracy_pct=round(100 * result["accuracy"], 4),
-                    held_out_test_macro_f1_pct=round(100 * result["macro_f1"], 4),
-                    held_out_delta_accuracy_pct=round(100 * result["accuracy"] - baseline_acc, 4),
-                )
-        row_by_name = {r["configuration"]: r for r in rows}
-        kd_minus_ce_pp = round(
-            row_by_name["+ Retrain (CE + KD)"]["accuracy_pct"]
-            - row_by_name["+ Retrain (CE only, KD disabled)"]["accuracy_pct"], 6,
-        )
-
     return (
         {
             "seed": int(seed),
             "split_seed": seed_cfg["dataset"]["split_seed"],
             "order_seed": order_seed,
-            "kd_minus_ce_pp": kd_minus_ce_pp,
+            "kd_minus_ce_pp": None,
             "pruned_arch_config": expected_arch,
             "rows": rows,
             "validation_selection": selection,
             "litert_verification": litert_verification,
-            "subject_confusions": subject_counts,
+            "subject_confusions": {},
         },
         data_bundle,
     )
+
+
+def _score_frozen_seed(seed_cfg, data_bundle, root, entry, frozen):
+    from utils.hardware import deployment_name
+
+    selection = entry["validation_selection"]
+    winner = selection["selected_configuration"]
+    target = seed_cfg["target"]["name"]
+    class_names = list(data_bundle.class_names)
+    num_classes = len(class_names)
+    rows = entry["rows"]
+    subject_counts = {}
+    litert_verification = entry["litert_verification"]
+    final_models = []
+    for name, folder, key in arm_layout(seed_cfg,len(rows)==8):
+        directory = root / folder
+        checkpoint = safe_load_checkpoint_payload(directory / seed_cfg["stages"][key]["checkpoint_name"])
+        if key == "quantize_qat":
+            model = STAGE3_MOD.load_quantized_model_from_checkpoint(checkpoint)
+        else:
+            model = load_model_from_checkpoint(checkpoint,device="cpu")
+        final_models.append(model)
+        if name == winner:
+            deployment = directory / deployment_name(seed_cfg)
+            selection["deployment"] = deployment.relative_to(root).as_posix()
+    loader = data_bundle.test_loader
+    dataset = data_bundle.datasets["test"]
+    subjects = getattr(dataset, "subject_ids", None) if seed_cfg["dataset"]["type"] == "uci_har" else None
+    if subjects is not None and (
+        loader.dataset is not dataset or not isinstance(loader.sampler, SequentialSampler)
+    ):
+        raise ValueError("Subject scoring requires a sequential test loader")
+    for row, model in zip(rows, final_models, strict=True):
+        diag, labels, predictions = _evaluate_model_with_preds(
+            model, loader, num_classes, class_names
+        )
+        if subjects is not None:
+            if labels != dataset.y.tolist():
+                raise ValueError("Test labels do not align with subject IDs")
+            subject_counts[row["configuration"]] = subject_confusions(
+                labels, predictions, subjects, num_classes
+            )
+        acc, f1 = 100 * diag["accuracy"], 100 * diag["macro_f1"]
+        if row is rows[0]:
+            baseline_acc, baseline_f1 = acc, f1
+        row.update(
+            accuracy_pct=acc, macro_f1_pct=f1,
+            delta_accuracy_pct=round(acc - baseline_acc, 4),
+            delta_macro_f1_pct=round(f1 - baseline_f1, 4),
+            per_class=diag["per_class"], confusion_matrix=diag["confusion_matrix"],
+        )
+        if row["configuration"] == winner and target == "esp32":
+            litert_verification = verify_tflite_litert(
+                deployment, data_bundle.test_loader, num_classes, class_names,
+                reference_preds=predictions,
+            )
+        if row["configuration"] == winner:
+            result = score_export(seed_cfg, data_bundle, deployment, split="test", frozen=frozen)
+            selection.update(
+                held_out_runtime=result["runtime"],
+                held_out_test_accuracy_pct=round(100 * result["accuracy"], 4),
+                held_out_test_macro_f1_pct=round(100 * result["macro_f1"], 4),
+                held_out_delta_accuracy_pct=round(100 * result["accuracy"] - baseline_acc, 4),
+            )
+    row_by_name = {r["configuration"]: r for r in rows}
+    kd_minus_ce_pp = round(
+        row_by_name["+ Retrain (CE + KD)"]["accuracy_pct"]
+        - row_by_name["+ Retrain (CE only, KD disabled)"]["accuracy_pct"], 6,
+    )
+
+
+    entry.update(subject_confusions=subject_counts,kd_minus_ce_pp=kd_minus_ce_pp,
+                 litert_verification=litert_verification)
+
 
 
 def _aggregate_ablation_rows(
@@ -1233,13 +1247,19 @@ def run_ablation(
             f"pruning_ratio must lie strictly inside (0.0, 0.95); got {effective_ratio}"
         )
 
-    if seeds:
+    if seeds is not None:
         effective_seeds = [int(s) for s in seeds]
     elif research_cfg.get("seeds"):
         effective_seeds = [int(s) for s in research_cfg["seeds"]]
     else:
         effective_seeds = [int(exp_cfg["seed"])]
 
+    if research_cfg.get("seeds") and effective_seeds != research_cfg["seeds"]:
+        raise ValueError("Incomplete or reordered study seed panel")
+    if research_cfg.get("include_compact_scratch") and include_compact_scratch is False:
+        raise ValueError("Missing required compact scratch arm")
+    if not effective_seeds:
+        raise ValueError("Ablation requires at least one seed")
     if len(set(effective_seeds)) != len(effective_seeds):
         raise ValueError("Ablation seeds must be unique")
     for s in effective_seeds:
@@ -1252,42 +1272,69 @@ def run_ablation(
         else bool(research_cfg.get("include_compact_scratch", False))
     )
 
-    resolved_out = Path(output_dir) if output_dir is not None else Path("artifacts") / exp_name
+    resolved_out = Path(output_dir) if output_dir is not None else Path(exp_cfg.get("artifacts_dir", "artifacts")) / exp_name
     resolved_out.mkdir(parents=True, exist_ok=True)
 
     _, observer = _resolve_non_minmax_observer(cfg)
     plan = analysis_plan(observer, use_compact_scratch, effective_seeds,
                          research_cfg.get("margins_pp", {}))
+    plan.update(pruning_ratio=effective_ratio, compact_scratch=use_compact_scratch,
+                arms=[x[0] for x in arm_layout(cfg,use_compact_scratch)])
     plan_path = resolved_out / "analysis_plan.json"
-    if resume and (resolved_out / "ablation_runs").exists():
+    runs = resolved_out / "ablation_runs"
+    freeze = resolved_out / "validation_freeze.json"
+    existing = any((resolved_out/name).exists() for name in (
+        "analysis_plan.json","ablation_runs","validation_freeze.json","ablation_table.json",
+        "ablation_table.md","ablation_report.json","research_summary.json","study_identity.json"))
+    if existing:
+        if not resume:
+            raise FileExistsError("Study exists. Use --resume or a fresh output directory.")
         if not plan_path.is_file() or json.loads(plan_path.read_text(encoding="utf-8")) != plan:
             raise ValueError("Missing or changed analysis plan. Use a fresh output directory.")
-    else:
-        atomic_write_json(plan_path, plan)
+    if plot_path and Path(plot_path).exists():
+        raise FileExistsError("Use a fresh plot path")
 
     shared_bundle = build_dataloaders(cfg)
     identity = cache_identity(cfg, shared_bundle, effective_ratio, use_compact_scratch)
     identity["analysis_plan_sha256"] = _digest(plan)
+    if not existing:
+        atomic_write_json(plan_path,plan)
+    try:
+        bind(resolved_out/"study_identity.json",identity,create=not existing)
+    except ValueError as exc:
+        raise ValueError("Invalid ablation cache: study identity changed") from exc
     per_seed_list = []
     per_seed_map = {}
     inventories = {}
     for seed in effective_seeds:
-        path = resolved_out / "ablation_runs" / f"seed_{seed}" / "seed_result.json"
-        seed_identity = dict(identity, seed=seed, order_seed=exp_cfg.get("order_seed", seed))
-        if resume and path.parent.exists():
-            seed_res, inventories[str(seed)] = load_seed(path, cfg, seed_identity)
+        path = runs / f"seed_{seed}" / "seed_result.json"
+        current = seed_identity(identity,cfg,seed)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ValueError("Unsafe seed cache")
+        if path.exists() or freeze.exists():
+            seed_res, inventories[str(seed)] = load_seed(path,cfg,current)
         else:
+            if path.parent.exists():
+                # Keep interrupted work intact. Never resume from unverified partial weights.
+                from uuid import uuid4
+                path.parent.rename(runs / f".interrupted-{seed}-{uuid4().hex}")
             seed_res, _ = _run_single_seed_ablation(
-                cfg=cfg,
-                pruning_ratio=effective_ratio,
-                seed=seed,
-                output_dir=resolved_out,
-                include_compact_scratch=use_compact_scratch,
-                shared_bundle=shared_bundle,
+                cfg=cfg, pruning_ratio=effective_ratio, seed=seed, output_dir=resolved_out,
+                include_compact_scratch=use_compact_scratch, shared_bundle=shared_bundle,
             )
-            inventories[str(seed)] = save_seed(path, cfg, seed_identity, seed_res)
+            inventories[str(seed)] = save_seed(path,cfg,current,seed_res)
         per_seed_list.append(seed_res)
         per_seed_map[str(seed)] = seed_res
+
+    final_paths = [runs / f"seed_{seed}" / "final_result.json" for seed in effective_seeds]
+    if not freeze.exists() and any(p.exists() for p in final_paths):
+        raise ValueError("Missing validation manifest for scored study")
+    # Recompute after training so changed external qualification files cannot
+    # produce a panel with mixed measurement or prediction evidence.
+    latest = cache_identity(cfg,shared_bundle,effective_ratio,use_compact_scratch)
+    latest["analysis_plan_sha256"] = _digest(json.loads(plan_path.read_text(encoding="utf-8")))
+    bind(resolved_out/"study_identity.json",latest)
+    frozen = study_panel(cfg,resolved_out,plan,identity,create=True)
 
     def publish_evidence(report):
         atomic_write_json(
@@ -1297,13 +1344,30 @@ def run_ablation(
 
     class_names = list(shared_bundle.class_names)
     split_audit = getattr(shared_bundle, "split_audit", {})
-    if any(s["validation_selection"]["selected_configuration"] is None for s in per_seed_list):
+    if frozen is None:
         report = dict(outcome="no_feasible_solution", analysis_plan=plan, per_seed=per_seed_map, seeds=effective_seeds,
                       validation_selection_summary={"selection_split": "val", "selected_counts": {}})
         publish_evidence(report)
         atomic_write_json(resolved_out / "ablation_table.json", report)
         atomic_write_text(resolved_out / "ablation_table.md", "# No feasible solution across all seeds\n")
         return report
+    # Validate all existing final caches first, including the last seed.
+    pending = []
+    for path, entry in zip(final_paths,per_seed_list,strict=True):
+        if not path.exists():
+            pending.append((path,entry))
+            continue
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        digest = saved.pop("sha256")
+        if (digest != _digest(saved) or saved["freeze"] != frozen
+                or saved["validation"] != _digest(entry) or saved["result"]["seed"] != entry["seed"]):
+            raise ValueError("Invalid ablation cache: stale final scores")
+        entry.update(saved["result"])
+    for path, entry in pending:
+        validation = _digest(entry)
+        _score_frozen_seed(cfg,shared_bundle,path.parent,entry,frozen)
+        saved = dict(freeze=frozen,validation=validation,result=entry)
+        atomic_write_json(path,dict(saved,sha256=_digest(saved)))
     summary, pooled_cms = _aggregate_ablation_rows(per_seed_list, class_names)
     paired_comps = compare_arms(per_seed_list, plan)
     configurations = [row["configuration"] for row in summary]
@@ -1328,6 +1392,7 @@ def run_ablation(
 
     report: dict[str, Any] = {
         "outcome": "selected",
+        "validation_freeze_sha256": frozen,
         "experiment": exp_name,
         "target": target,
         "config_path": str(config_path),

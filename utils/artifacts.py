@@ -548,14 +548,13 @@ def implementation_identity(cfg):
         "run_pipeline.py", "data/__init__.py", "models/__init__.py", "models/profiler.py",
         "models/quant_diagnostics.py", "utils/artifacts.py", "utils/config.py",
         "utils/training.py", "utils/reproducibility.py", "utils/hardware.py",
-        "eval/research.py", "eval/subject_bootstrap.py", "models/deployment.py",
+        "eval/study.py", "eval/adaptive.py", "eval/research.py", "eval/subject_bootstrap.py", "models/deployment.py",
         "models/liveness.py", "models/compact_qdq.py", "eval/run_ablation.py", "eval/ablation_cache.py", "eval/benchmark.py",
         "eval/runtime.py", "eval/statistics.py", "eval/robustness.py", "eval/pareto_sweep.py",
     ]
     family = "imu" if cfg["target"]["name"] == "esp32" else "vision"
     sources.extend([f"data/{family}_dataset.py", f"models/{family}_net.py"])
     sources.extend(p.relative_to(root).as_posix() for p in (root / "stages").rglob("*.py"))
-    sources.extend(p.relative_to(root).as_posix() for p in (root / "eval").glob("*study*.py"))
     lock = {"Linux": "x86_64-unknown-linux-gnu.txt", "Windows": "x86_64-pc-windows-msvc.txt"}.get(platform.system())
     if platform.machine().lower() not in ("x86_64", "amd64"):
         lock = None

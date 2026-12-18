@@ -11,14 +11,25 @@ from eval.benchmark import (
     evaluate_pytorch_classifier_diagnostics,
     verify_tflite_litert,
 )
-from utils.artifacts import file_sha256, split_digest
+from utils.artifacts import _digest, file_sha256, split_digest
 from utils.hardware import measurement_context
 
 
-def score_export(cfg, bundle, path, *, split, manager=None, eager=None):
+def score_export(cfg, bundle, path, *, split, manager=None, eager=None, frozen=None):
     """Use a graph interpreter when available. Host scores remain provisional."""
     if split not in ("val", "test"):
         raise ValueError("Expected validation or final test evaluation")
+    if split == "test":
+        if not frozen:
+            raise ValueError("Test scoring requires a frozen deployment")
+        seed_dir = path.parent.parent
+        doc = json.loads((seed_dir.parent.parent/"validation_freeze.json").read_text(encoding="utf-8"))
+        panel = doc["payload"]["panel"][seed_dir.name.removeprefix("seed_")]
+        arm = panel["arms"][panel["winner"]]
+        if (doc["sha256"] != frozen or _digest(doc["payload"]) != frozen
+                or not arm["qualified"] or arm["folder"] != path.parent.name
+                or arm["filename"] != path.name or arm["sha256"] != file_sha256(path)):
+            raise ValueError("Stale deployment winner")
     loader = bundle.val_loader if split == "val" else bundle.test_loader
     n = cfg["dataset"]["num_classes"]
     if path.suffix == ".onnx":
@@ -34,6 +45,8 @@ def score_export(cfg, bundle, path, *, split, manager=None, eager=None):
                 total_samples=lite["num_samples"],
             )
         else:
+            if split == "test":
+                raise ValueError("LiteRT verification required for final deployment scoring")
             if eager is None:
                 checkpoint = manager.load_checkpoint(
                     cfg["stages"]["quantize_qat"]["checkpoint_name"]
