@@ -25,6 +25,7 @@ import torch_pruning as tp
 from data import build_dataloaders
 from models import profile_model
 from utils.artifacts import StageArtifactManager, file_sha256
+from utils.config import _compute_expected_deployed_channels
 from utils.reproducibility import set_deterministic_seed
 from utils.training import (
     evaluate_classifier,
@@ -69,14 +70,14 @@ def prune_model(
         raise ValueError(f"target_ratio must be in (0.0, 0.95), got {target_ratio}")
     if iterative_steps < 1:
         raise ValueError(f"iterative_steps must be >= 1, got {iterative_steps}")
-    if min_channels < 1:
+    if type(min_channels) is not int or min_channels < 1:
         raise ValueError(f"min_channels must be >= 1, got {min_channels}")
     method_lower = str(method).lower()
     if method_lower not in {"structured_l1", "structured_l2"}:
         raise ValueError(
             f"Unsupported pruning method '{method}'; expected 'structured_l1' or 'structured_l2'."
         )
-    if round_to is not None and int(round_to) < 1:
+    if round_to is not None and (type(round_to) is not int or round_to < 1):
         raise ValueError(f"round_to must be >= 1, got {round_to}")
 
     orig_in_channels = int(model.blocks[0].conv.in_channels)
@@ -96,18 +97,17 @@ def prune_model(
     ratio_dict: dict[nn.Module, float] = {}
     round_unit = int(round_to) if round_to and int(round_to) > 1 else 1
 
-    # Clamp per-layer pruning ratios so round_to never overshoots below min_channels.
-    for block in model.blocks:
-        c_out = int(block.conv.out_channels)
-        effective_min = min(int(min_channels), c_out)
-        max_prune = c_out - effective_min
-        if round_unit > 1:
-            max_prune = (max_prune // round_unit) * round_unit
-        if max_prune <= 0:
+    targets = _compute_expected_deployed_channels(
+        orig_block_channels,
+        dict(target_ratio=target_ratio, min_channels=min_channels, round_to=round_unit),
+    )
+    for block, width, kept in zip(model.blocks, orig_block_channels, targets, strict=True):
+        if kept == width:
             ignored_layers.append(block.conv)
         else:
-            max_ratio = max_prune / float(c_out)
-            ratio_dict[block.conv] = min(float(target_ratio), max_ratio)
+            # DepGraph truncates width * (1 - ratio). Aim inside the integer bin
+            # to avoid off-by-one errors and a second alignment at intermediate steps.
+            ratio_dict[block.conv] = 1 - (kept + 0.5) / width
 
     if ratio_dict:
         pruner = tp.pruner.MagnitudePruner(
@@ -117,7 +117,7 @@ def prune_model(
             pruning_ratio=float(target_ratio),
             pruning_ratio_dict=ratio_dict,
             iterative_steps=int(iterative_steps),
-            round_to=round_unit if round_unit > 1 else None,
+            round_to=None,
             ignored_layers=ignored_layers,
         )
 
@@ -134,13 +134,9 @@ def prune_model(
             f"Output logits were modified during pruning: "
             f"{orig_num_classes} -> {model.classifier.out_features}"
         )
-    for idx, (block, orig_c) in enumerate(zip(model.blocks, orig_block_channels)):
-        kept_c = int(block.conv.out_channels)
-        floor_c = min(int(min_channels), orig_c)
-        if kept_c < floor_c or kept_c <= 0:
-            raise RuntimeError(
-                f"Block {idx} collapsed below min_channels={floor_c}: kept={kept_c}"
-            )
+    for idx, (block, expected) in enumerate(zip(model.blocks, targets, strict=True)):
+        if block.conv.out_channels != expected:
+            raise RuntimeError(f"Block {idx} expected {expected} surviving channels")
 
     model.train(was_training)
     return model

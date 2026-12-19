@@ -140,22 +140,11 @@ def _compute_expected_deployed_channels(
     ratio = float(prune_cfg["target_ratio"])
     round_unit = int(prune_cfg.get("round_to", 4))
     min_ch = int(prune_cfg.get("min_channels", 4))
-    deployed: list[int] = []
-    for c_out in conv_channels:
-        eff_min = min(min_ch, c_out)
-        max_prune = c_out - eff_min
-        if round_unit > 1:
-            max_prune = (max_prune // round_unit) * round_unit
-        if max_prune <= 0:
-            deployed.append(c_out)
-            continue
-        clipped_ratio = min(ratio, max_prune / float(c_out))
-        n_prune = int(round(c_out * clipped_ratio))
-        if round_unit > 1:
-            n_prune = (n_prune // round_unit) * round_unit
-        kept = max(eff_min, c_out - min(n_prune, max_prune))
-        deployed.append(kept)
-    return deployed
+    floor = ((min_ch + round_unit - 1) // round_unit) * round_unit
+    if any(c < floor for c in conv_channels):
+        raise ValueError(f"Cannot satisfy min_channels={min_ch} and round_to={round_unit}")
+    # Match DepGraph's downward rounding of survivors, never of removed channels.
+    return [max(floor, int(c * (1 - ratio)) // round_unit * round_unit) for c in conv_channels]
 
 
 def _validate_analytical_shape_and_budgets(cfg: dict[str, Any], *, search: bool = False) -> None:
