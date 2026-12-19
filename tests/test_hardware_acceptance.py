@@ -390,6 +390,88 @@ def test_reject_incomplete_or_host_only_evidence(tmp_path):
         campaign([seal(gpu), seal(gpu)])
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "disguised-pooling",
+        "ambiguous-weights",
+        "unexpected-fusion",
+        "wrong-pooling-type",
+        "contradictory-parameter",
+        "unresolved-kernel",
+        "extra-operand",
+        "duplicate-fusion",
+        "opaque-boundary",
+        "unresolved-weight-type",
+        "conflicting-weight-role",
+        "unparsed-fusion",
+        "false-transport",
+    ],
+)
+def test_reject_incomplete_inspection_through_selection(tmp_path, case):
+    cfg, bundle, res, report = evidence(False, tmp_path)
+    layers = report["inspector"]
+    conv, pool, fc = layers
+    if case == "disguised-pooling":
+        pool["LayerType"] = "Activation"
+    elif case == "ambiguous-weights":
+        del fc["Weights"]
+        fc["Inputs"].append({"Name": "residual", "Format/Datatype": "Int8"})
+    elif case == "unexpected-fusion":
+        conv["Metadata"] += "[ONNX Layer: unexpected_gemm]"
+    elif case == "wrong-pooling-type":
+        pool["PoolingType"] = "MAX"
+    elif case == "contradictory-parameter":
+        conv["ParameterType"] = "Pooling"
+    elif case == "unresolved-kernel":
+        fc["LayerType"] = "kgen"
+    elif case == "extra-operand":
+        conv["Inputs"].append({"Format/Datatype": "Int8"})
+    elif case == "duplicate-fusion":
+        conv["Metadata"] += "[ONNX Layer: act]"
+    elif case == "opaque-boundary":
+        layers.append(dict(layer("boundary", "Reformat"), Metadata="[ONNX Layer: HiddenAdd]"))
+    elif case == "unresolved-weight-type":
+        fc["Weights"] = {"Type": "Int8 or Half"}
+    elif case == "conflicting-weight-role":
+        fc["Weights"]["Role"] = "activation"
+    elif case == "unparsed-fusion":
+        conv["Metadata"] += "[ONNX Layer: unexpected_gemm"
+    elif case == "false-transport":
+        layers.append(dict(layer("boundary", "Reformat"), ParameterType="Gemm"))
+
+    # Replay with a freshly computed summary, then try the original positive assertion.
+    original = report["precision"]
+    report["precision"] = precision_report(layers, "int8", report["expected_ops"])
+    assert_campaign_rejected(tmp_path, cfg, bundle, res, report, "unknown or mixed precision")
+    assert not report["precision"]["verified_formats"]
+    report["precision"] = original
+    with pytest.raises(ValueError, match="unknown or mixed precision"):
+        campaign([seal(report)])
+
+
+def test_confirmed_fusion_and_named_weights_qualify(tmp_path):
+    cfg, bundle, res, report = evidence(False, tmp_path)
+    conv, pool, fc = report["inspector"]
+    conv.update(LayerType="CaskConvolution", ParameterType="Convolution", Activation="CLIPPED_RELU")
+    conv["Metadata"] += "\x1e[ONNX Layer: /in_fq/DequantizeLinear]"
+    pool.update(LayerType="CaskPooling", ParameterType="Pooling", PoolingType="AVERAGE")
+    fc["Inputs"] = [
+        {"Role": "activation", "Format/Datatype": "Int8"},
+        {"Role": "weight", "Format/Datatype": "Int8"},
+    ]
+    del fc["Weights"]
+    report["precision"] = precision_report(report["inspector"], "int8", report["expected_ops"])
+    doc = campaign([seal(report)])
+    (tmp_path / "records.json").write_text(json.dumps(doc))
+    values = read_measurements(cfg)
+    host = dict(accuracy=0.0, macro_f1=0.0, split="val", samples=2, runtime="onnxruntime_cpu")
+    val = runtime_score(cfg, bundle, GRAPH, host)
+    point = dict(id="confirmed", resources=res, validation=val)
+    assert rank_candidates([point], cfg, values)["selected_id"] == "confirmed"
+    assert qualified(cfg, point, val, 2)
+
+
 def test_inspector_requires_complete_coverage_and_operands():
     r, contract = jetson(4)
     layers = r["inspector"]

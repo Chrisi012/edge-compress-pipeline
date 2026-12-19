@@ -19,12 +19,86 @@ else:
 
 
 def _dtype(value):
+    if not isinstance(value, str) or re.search(r"\b(?:unknown|mixed|unresolved)\b", value, re.I):
+        return None
     aliases = {"half": "fp16", "float16": "fp16", "float": "fp32", "float32": "fp32"}
     tokens = re.findall(
         r"\b(?:int8|half|fp16|float16|fp32|float32|float|bf16|int32|int4|fp8)\b", str(value), re.I
     )
     types = {aliases.get(t.lower(), t.lower()) for t in tokens}
     return types.pop() if len(types) == 1 else None
+
+
+_ONNX_NODE = re.compile(r"\[ONNX Layer: ([^\]]+)\]")
+_QDQ = re.compile(r"(?:Dequantize|Quantize)Linear(?:_\d+)?")
+_TRANSPORT = {"reformat", "noop", "shuffle", "constant"}
+_WEIGHTED = {"Conv", "Gemm", "MatMul"}
+
+
+def _matches_compute(layer, ops):
+    """Recognize only compute families and fusions produced by the supported graphs."""
+    kinds = {str(layer.get("LayerType", "")).lower()}
+    if "ParameterType" in layer:
+        kinds.add(str(layer["ParameterType"]).lower())
+    activation = str(layer.get("Activation", "")).upper()
+    if "PoolingType" in layer and not any(op.endswith("Pool") for op in ops):
+        return False
+    if "Clip" in ops:
+        if activation and activation not in {"CLIP", "CLIPPED_RELU"}:
+            return False
+    elif activation not in {"", "NONE", "IDENTITY"}:
+        return False
+
+    if ops == ["Clip"]:
+        return kinds <= {"activation", "clip"}
+    if ops == ["Conv"] or sorted(ops) == ["Clip", "Conv"]:
+        return kinds <= {"convolution", "caskconvolution", "conv"}
+    if ops in (["Gemm"], ["MatMul"]):
+        return kinds <= {"gemm", "caskgemm", "matmul", "matrixmultiply", "fullyconnected"}
+    if len(ops) == 1 and ops[0] in {"GlobalAveragePool", "AveragePool", "MaxPool"}:
+        pooling = "MAX" if ops[0] == "MaxPool" else "AVERAGE"
+        return kinds <= {"pooling", "caskpooling", ops[0].lower()} and (
+            "PoolingType" not in layer or str(layer["PoolingType"]).upper() == pooling
+        )
+    return False
+
+
+def _matches_operands(layer, weighted):
+    # A single data input plus a dedicated Weights descriptor is unambiguous.
+    # A second tensor could be a residual. Its position or name proves no role.
+    inputs = layer.get("Inputs")
+    outputs = layer.get("Outputs")
+    if not (
+        isinstance(inputs, list)
+        and inputs
+        and all(isinstance(v, dict) for v in inputs)
+        and isinstance(outputs, list)
+        and len(outputs) == 1
+        and isinstance(outputs[0], dict)
+        and str(inputs[0].get("Role", "data")).lower() in {"activation", "input", "data"}
+    ):
+        return False
+    if not weighted:
+        return len(inputs) == 1 and "Weights" not in layer and "Bias" not in layer
+    if "Bias" in layer:
+        bias = layer["Bias"]
+        if (
+            not isinstance(bias, dict)
+            or type(bias.get("Count", 1)) is not int
+            or bias.get("Count", 1) < 0
+        ):
+            return False
+    if "Weights" in layer:
+        weights = layer["Weights"]
+        return (
+            len(inputs) == 1
+            and isinstance(weights, dict)
+            and str(weights.get("Role", "weight")).lower() in {"weight", "weights"}
+            and _dtype(weights.get("Type")) is not None
+            and type(weights.get("Count", 1)) is int
+            and weights.get("Count", 1) > 0
+        )
+    return len(inputs) == 2 and str(inputs[1].get("Role", "")).lower() in {"weight", "weights"}
 
 
 def precision_report(layers, requested, expected=None):
@@ -35,27 +109,33 @@ def precision_report(layers, requested, expected=None):
     coverage = {name: [] for name in expected}
     compute = []
     for layer in layers:
+        if not isinstance(layer, dict):
+            raise ValueError("Invalid inspector layer")
+        family = str(layer.get("LayerType", "")).lower()
         kind = str(layer.get("LayerType", "")) + " " + str(layer.get("ParameterType", ""))
         name = layer.get("Name") or "<unnamed>"
         metadata = str(layer.get("Metadata", ""))
-        nodes = re.findall(r"\[ONNX Layer: ([^\]]+)\]", metadata)
-        covered = sorted(set(expected).intersection(nodes or [name]))
-        # Ignore only identifiable transport, shape or quantization boundaries.
-        if not covered and (
-            kind.strip().lower().split(" ")[0] in {"reformat", "noop", "shuffle", "constant"}
-            or (
-                "kgen" in kind.lower()
-                and nodes
-                and all(
-                    re.fullmatch(r"(?:Dequantize|Quantize)Linear(?:_\d+)?", n.split("/")[-1])
-                    for n in nodes
-                )
-            )
+        nodes = _ONNX_NODE.findall(metadata)
+        covered = sorted(node for node in (nodes or [name]) if node in expected)
+        # TensorRT includes Q/DQ boundaries alongside fused ONNX compute names.
+        # Account for every tag, including duplicates and unparsed metadata.
+        complete = not _ONNX_NODE.sub("", metadata).strip() and all(
+            node in expected or _QDQ.fullmatch(node.split("/")[-1]) for node in nodes
+        )
+        boundary = family in _TRANSPORT or (family == "kgen" and nodes)
+        if (
+            not covered
+            and complete
+            and boundary
+            and str(layer.get("ParameterType", family)).lower() == family
+            and not {"Weights", "Bias", "Activation", "PoolingType"}.intersection(layer)
         ):
             continue
         for node in covered:
             coverage[node].append(name)
         operands = layer.get("Inputs") or []
+        if not isinstance(operands, list) or not isinstance(layer.get("Outputs", []), list):
+            raise ValueError("Invalid inspector operands")
         formats = [v.get("Format/Datatype", "") if isinstance(v, dict) else "" for v in operands]
         weights = layer.get("Weights")
         weight_type = weights.get("Type") if isinstance(weights, dict) else None
@@ -75,28 +155,13 @@ def precision_report(layers, requested, expected=None):
             dtype = _dtype(bias.get("Type")) if isinstance(bias, dict) else None
             if (requested, dtype) != ("int8", "int32"):
                 types.append(dtype)
-        ops = {expected[n] for n in covered}
-        weighted = bool(ops & {"Conv", "Gemm", "MatMul"}) or re.search(
-            "convolution|gemm|matmul|matrixmultiply|fullyconnected", kind + " " + metadata, re.I
-        )
+        ops = [expected[n] for n in covered]
         unknown = (
-            not covered
-            or not formats
-            or not outputs
-            or "<unnamed>" == name
-            or bool(
-                ops
-                - {"Gemm", "MatMul", "Conv", "Clip", "AveragePool", "GlobalAveragePool", "MaxPool"}
-            )
-            or not re.search(
-                "convolution|gemm|matmul|matrixmultiply|fullyconnected|pool|activation|pointwise|kgen",
-                kind,
-                re.I,
-            )
-            or sum(expected[n] in ("Gemm", "MatMul", "Conv") for n in covered) > 1
+            not complete
+            or name == "<unnamed>"
+            or not _matches_compute(layer, ops)
+            or not _matches_operands(layer, bool(_WEIGHTED.intersection(ops)))
             or None in types
-            or (weighted and len(formats) < 2 and not weight_type)
-            or bool(re.search("foreignnode|plugin|opaque", kind, re.I))
         )
         status = (
             "fallback" if set(types) - {None, requested} else "unknown" if unknown else "matched"
