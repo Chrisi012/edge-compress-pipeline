@@ -74,6 +74,9 @@ def arm_layout(cfg, scratch):
 
 def study_panel(cfg, root, plan, identity, *, create=False):
     """Read back every validation cache and artifact before opening any test loader."""
+    inputs = {k: v for k, v in identity.items() if k != "analysis_plan_sha256"}
+    if plan.get("study_inputs_sha256") != _digest(inputs) or _digest(plan) != identity["analysis_plan_sha256"]:
+        raise ValueError("Stale study inputs or analysis plan")
     layout = arm_layout(cfg, identity["compact_scratch"])
     if plan["arms"] != [name for name, _, _ in layout]:
         raise ValueError("Changed study arms")
@@ -110,8 +113,8 @@ def study_panel(cfg, root, plan, identity, *, create=False):
                 and hashes.get(f"{subdir}/{filename}") == res["sha256"]
             )
             if passed and (
-                round(100 * val["accuracy"], 4) != row["val_accuracy_pct"]
-                or round(100 * val["macro_f1"], 4) != row["val_macro_f1_pct"]
+                100 * val["accuracy"] != row["val_accuracy_pct"]
+                or 100 * val["macro_f1"] != row["val_macro_f1_pct"]
             ):
                 raise ValueError("Invalid ablation cache: inconsistent validation evidence")
             ready &= passed

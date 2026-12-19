@@ -14,7 +14,9 @@ METRICS = {"accuracy_pp": "accuracy_pct", "macro_f1_pp": "macro_f1_pct"}
 PRIMARY = {"kd_vs_ce.accuracy_pp", "qat_vs_ptq_configured.accuracy_pp"}
 
 
-def analysis_plan(observer_label, include_scratch, seeds, margins):
+def analysis_plan(
+    observer_label, include_scratch, seeds, margins, *, alpha=0.05, configured_minmax=False
+):
     """Build the complete endpoint registry without consulting any scores."""
     kd = "+ Retrain (CE + KD)"
     ce = "+ Retrain (CE only, KD disabled)"
@@ -22,10 +24,17 @@ def analysis_plan(observer_label, include_scratch, seeds, margins):
     scratch = "Compact From Scratch (FP32)"
     pairs = {
         "kd_vs_ce": [kd, ce],
-        "qat_vs_ptq_configured": [qat, observer_label],
+        "qat_vs_ptq_configured": [
+            qat,
+            "+ PTQ INT8 (MinMax)" if configured_minmax else observer_label,
+        ],
         "ptq_configured_vs_ptq_minmax": [observer_label, "+ PTQ INT8 (MinMax)"],
         "qat_vs_baseline_fp32": [qat, "Baseline FP32"],
     }
+    if type(alpha) not in (int, float) or not 0 < alpha <= 0.05:
+        raise ValueError("Invalid study alpha")
+    if configured_minmax:
+        pairs["ptq_histogram_vs_ptq_minmax"] = pairs.pop("ptq_configured_vs_ptq_minmax")
     if include_scratch:
         pairs.update(
             prune_kd_vs_compact_scratch=[kd, scratch],
@@ -41,10 +50,13 @@ def analysis_plan(observer_label, include_scratch, seeds, margins):
         for value in tests.values():
             validate_margin(value)
     return dict(
-        protocol="paired-v1",
+        protocol="paired-v2",
+        claim_eligible=False,
+        claim_scope="descriptive only; test-informed hypotheses require untouched confirmation data",
+        seed_ci_level=0.95,
         seeds=seeds,
         pairs=pairs,
-        alpha=0.05,
+        alpha=alpha,
         correction="Holm",
         families=dict(primary=sorted(PRIMARY), exploratory=sorted(set(endpoints) - PRIMARY)),
         margins_pp=margins,
@@ -62,7 +74,10 @@ def compare_arms(results, plan):
         comparison = dict(candidate=candidate, reference=reference)
         for metric, field in METRICS.items():
             paired = paired_comparison(
-                [r[candidate][field] for r in rows], [r[reference][field] for r in rows]
+                [r[candidate][field] for r in rows],
+                [r[reference][field] for r in rows],
+                alpha=plan["alpha"],
+                confidence=plan["seed_ci_level"],
             )
             endpoints[f"{key}.{metric}"] = comparison[metric] = paired
         comparisons[key] = comparison
@@ -124,6 +139,11 @@ def research_summary(report, identity, inventories, bundle, cfg):
         splits[name] = {**info, "class_counts": counts}
     return dict(
         schema="research-summary-v1",
+        total_incremental_train_gflops=sum(
+            row["estimated_train_gflops"]
+            for result in report["per_seed"].values()
+            for row in result["rows"]
+        ),
         experiment=cfg["experiment"]["name"],
         outcome=report["outcome"],
         target=cfg["target"]["name"],

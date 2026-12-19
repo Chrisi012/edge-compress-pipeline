@@ -248,6 +248,8 @@ def select_best_candidate_on_validation(
         name = str(rec["configuration"])
         if name in excluded:
             continue
+        if not all(0 <= float(rec[key]) <= 100 for key in ("val_macro_f1_pct", "val_accuracy_pct")):
+            raise ValueError("Invalid validation metrics")
         hw = rec.get("hardware")
         if hw:
             status = hw["compliance"].get("status", "unverified")
@@ -339,14 +341,14 @@ def _make_row(
         "file_kind": hardware["resources"]["representation"],
         "peak_sram_kb": round(float(peak_sram_kb), 4),
         "within_budgets": hardware["compliance"]["feasible"],
-        "val_accuracy_pct": round(val_acc, 4),
-        "val_macro_f1_pct": round(val_macro_f1, 4),
-        "train_time_sec": round(float(train_time_sec), 3),
-        "cumulative_time_sec": round(float(cumulative_time_sec), 3),
+        "val_accuracy_pct": val_acc,
+        "val_macro_f1_pct": val_macro_f1,
+        "train_time_sec": float(train_time_sec),
+        "cumulative_time_sec": float(cumulative_time_sec),
         "train_epochs": int(train_epochs),
         "cumulative_train_epochs": int(cumulative_train_epochs),
-        "estimated_train_gflops": round(float(estimated_train_gflops), 4),
-        "cumulative_train_gflops": round(float(cumulative_train_gflops), 4),
+        "estimated_train_gflops": float(estimated_train_gflops),
+        "cumulative_train_gflops": float(cumulative_train_gflops),
     }
 
 
@@ -648,6 +650,9 @@ def _run_single_seed_ablation(
         t_q = time.perf_counter() - t0
 
         q_ckpt = q_mgr.load_checkpoint(quant_name, map_location="cpu")
+        expected = q_cfg["stages"]["quantize_qat"].get("ptq", {}).get("observer", "histogram")
+        if q_ckpt["extra"]["observer"] != expected or q_ckpt["extra"]["qat_enabled"] is not run_qat:
+            raise ValueError("Quantization checkpoint differs from planned observer or QAT mode")
         fp32_equiv = build_model(seed_cfg, arch_config=q_ckpt["arch_config"])
         q_profile = profile_model(fp32_equiv, input_shape=input_shape)
         _assert_shared_pruned_geometry(
@@ -801,8 +806,8 @@ def _score_frozen_seed(seed_cfg, data_bundle, root, entry, frozen):
             result = score_export(seed_cfg, data_bundle, deployment, split="test", frozen=frozen)
             selection.update(
                 held_out_runtime=result["runtime"],
-                held_out_test_accuracy_pct=round(100 * result["accuracy"], 4),
-                held_out_test_macro_f1_pct=round(100 * result["macro_f1"], 4),
+                held_out_test_accuracy_pct=100 * result["accuracy"],
+                held_out_test_macro_f1_pct=100 * result["macro_f1"],
                 held_out_delta_accuracy_pct=round(100 * result["accuracy"] - baseline_acc, 4),
             )
     row_by_name = {r["configuration"]: r for r in rows}
@@ -1123,7 +1128,7 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                 "## Paired Statistical Comparisons (Candidate − Reference)",
                 "",
                 "Fixed-split seed variation. Intervals are pointwise. Decisions use Holm-adjusted p-values.",
-                "Exploratory results generate hypotheses. Inconclusive results cannot establish equivalence.",
+                "Descriptive only. Test-informed claims require untouched confirmation data. Inconclusive results cannot establish equivalence.",
                 "",
                 "| Contrast | Metric | Family | Δ ± SD (pp) | 95% CI | Cohen dz [95% CI] | t p raw / Holm | Wilcoxon raw / Holm | Evidence |",
                 "|---|---|---|---:|---:|---:|---:|---:|---|",
@@ -1150,14 +1155,15 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
                         test = r[kind]
                         margins.append(
                             f"| {key}.{metric} | {kind} | {test['margin_pp']} | "
-                            f"{number(test['lower_95'])} | {number(test['upper_95'])} | "
+                            f"{100 * test['ci_level']:g}% {test['interval_type']} | "
+                            f"{number(test['ci_low'])} | {number(test['ci_high'])} | "
                             f"{number(test['pvalue'])} / {number(test['pvalue_adjusted'])} | "
                             f"{test['established']} |"
                         )
         if margins:
             lines.extend(["", "### Prespecified practical margins", "",
-                          "| Endpoint | Test | Margin (pp) | Lower 95% | Upper 95% | p raw / Holm | Established |",
-                          "|---|---|---:|---:|---:|---:|---|", *margins])
+                          "| Endpoint | Test | Margin (pp) | Pointwise CI level | Lower | Upper | p raw / Holm | Statistical criterion met |",
+                          "|---|---|---:|---|---:|---:|---:|---|", *margins])
 
     cluster = report["subject_bootstrap"]
     if cluster["status"] == "computed":
@@ -1219,6 +1225,41 @@ def format_ablation_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _study_plan(cfg, seeds, ratio, scratch, identity):
+    from utils.hardware import deployment_name
+
+    research = cfg.get("research", {})
+    q = cfg["stages"]["quantize_qat"]
+    method = q.get("ptq", {}).get("observer", "histogram").lower()
+    other, label = _resolve_non_minmax_observer(cfg)
+    plan = analysis_plan(label, scratch, seeds, research.get("margins_pp", {}),
+                         configured_minmax=method == "minmax", alpha=research.get("alpha", 0.05))
+    backend = identity["quantization_backend"]
+    qat = STAGE3_MOD.build_qat_qconfig(method, backend).activation()
+    plan.update(
+        pruning_ratio=ratio, compact_scratch=scratch,
+        arms=[x[0] for x in arm_layout(cfg, scratch)],
+        study_inputs_sha256=_digest(identity),
+        configuration_sha256=identity["configuration_sha256"],
+        ordered_indices_sha256=identity["run"]["ordered_indices_sha256"],
+        order_seeds=[seed_identity(identity, cfg, s)["order_seed"] for s in seeds],
+        training_device=identity["training_device"],
+        backend=backend,
+        deployment=deployment_name(cfg),
+        selection=["feasible", "validation_macro_f1", "validation_accuracy", "smaller_artifact", "arm_order"],
+        excluded_from_selection=["Baseline FP32", "+ Structured Pruning"],
+        test_arm_runtime="pytorch_cpu",
+        stages=cfg["stages"],
+        effective_kd=_configure_stage2_kd(cfg, kd_enabled=True)["stages"]["retrain"],
+        qat_method=method,
+        qat_activation=type(qat.activation_post_process).__name__,
+        ptq_activations={m: type(STAGE3_MOD.build_ptq_qconfig(m, backend).activation()).__name__
+                         for m in ("minmax", other)},
+        margin_rationale=research.get("margin_rationale"),
+    )
+    return plan
+
+
 def run_ablation(
     cfg: dict[str, Any],
     *,
@@ -1229,6 +1270,8 @@ def run_ablation(
     include_compact_scratch: bool | None = None,
     plot_path: str | Path | None = None,
     resume: bool = False,
+    plan_only: bool = False,
+    expected_plan_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run controlled multi-seed compression ablation with paired stats and validation selection."""
     validate_config(cfg, search=True)
@@ -1275,11 +1318,12 @@ def run_ablation(
     resolved_out = Path(output_dir) if output_dir is not None else Path(exp_cfg.get("artifacts_dir", "artifacts")) / exp_name
     resolved_out.mkdir(parents=True, exist_ok=True)
 
-    _, observer = _resolve_non_minmax_observer(cfg)
-    plan = analysis_plan(observer, use_compact_scratch, effective_seeds,
-                         research_cfg.get("margins_pp", {}))
-    plan.update(pruning_ratio=effective_ratio, compact_scratch=use_compact_scratch,
-                arms=[x[0] for x in arm_layout(cfg,use_compact_scratch)])
+    shared_bundle = build_dataloaders(cfg)
+    identity = cache_identity(cfg, shared_bundle, effective_ratio, use_compact_scratch)
+    plan = _study_plan(cfg, effective_seeds, effective_ratio, use_compact_scratch, identity)
+    identity["analysis_plan_sha256"] = _digest(plan)
+    if expected_plan_sha256 is not None and expected_plan_sha256 != identity["analysis_plan_sha256"]:
+        raise ValueError("Registered analysis plan digest mismatch")
     plan_path = resolved_out / "analysis_plan.json"
     runs = resolved_out / "ablation_runs"
     freeze = resolved_out / "validation_freeze.json"
@@ -1290,19 +1334,18 @@ def run_ablation(
         if not resume:
             raise FileExistsError("Study exists. Use --resume or a fresh output directory.")
         if not plan_path.is_file() or json.loads(plan_path.read_text(encoding="utf-8")) != plan:
-            raise ValueError("Missing or changed analysis plan. Use a fresh output directory.")
+            raise ValueError("Invalid ablation cache: missing or changed analysis plan. Use a fresh output directory.")
     if plot_path and Path(plot_path).exists():
         raise FileExistsError("Use a fresh plot path")
 
-    shared_bundle = build_dataloaders(cfg)
-    identity = cache_identity(cfg, shared_bundle, effective_ratio, use_compact_scratch)
-    identity["analysis_plan_sha256"] = _digest(plan)
     if not existing:
         atomic_write_json(plan_path,plan)
     try:
         bind(resolved_out/"study_identity.json",identity,create=not existing)
     except ValueError as exc:
         raise ValueError("Invalid ablation cache: study identity changed") from exc
+    if plan_only:
+        return dict(outcome="planned", analysis_plan=plan, sha256=identity["analysis_plan_sha256"])
     per_seed_list = []
     per_seed_map = {}
     inventories = {}
@@ -1476,6 +1519,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Reuse validated per-seed seed_result.json checkpoints if present.",
     )
+    parser.add_argument("--plan-only", action="store_true", help="Freeze inputs and print plan SHA-256 before training")
+    parser.add_argument("--expected-plan-sha256", help="Require a previously registered plan hash")
     return parser.parse_args(argv)
 
 
@@ -1491,8 +1536,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output_dir,
         include_compact_scratch=args.include_compact_scratch,
         plot_path=args.plot_out,
-        resume=args.resume,
+        resume=args.resume, plan_only=args.plan_only, expected_plan_sha256=args.expected_plan_sha256,
     )
+    if args.plan_only:
+        print(report["sha256"])
     return 2 if report.get("outcome") == "no_feasible_solution" else 0
 
 
