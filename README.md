@@ -1,8 +1,14 @@
-# edge-compress-pipeline
+# Edge Compress Pipeline — TinyML & Hardware-Aware Neural Network Compression
 
 [![CI](https://github.com/Chrisi012/edge-compress-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/Chrisi012/edge-compress-pipeline/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A modular, reproducible PyTorch repository implementing an end-to-end Edge AI model compression and deployment workflow across both resource-constrained microcontrollers (ESP32 / TFLM / ESP-DL) and Edge GPU / SBC targets (TensorRT / ONNX Runtime FP16 & INT8 QDQ).
+Edge Compress Pipeline is a PyTorch toolkit for TinyML and Embedded AI. It helps engineers fit activity recognition and image classification models within a device’s memory and compute budgets.
+
+The model compression workflow combines structured pruning, knowledge distillation, post-training quantization (PTQ), and quantization-aware training (QAT). Pareto optimization highlights trade-offs between validation accuracy, model size, and computational cost.
+
+Supported deployment paths include TFLite Micro on the ESP32 and RISC-V–based ESP32-C3, and ONNX export for TensorRT on NVIDIA Jetson.
+
+**Release candidate (v1.0.0-rc1).** Physical acceptance remains pending on all three devices. The historical five-seed results still require revalidation under the current protocol.
 
 ## Workflow Overview
 
