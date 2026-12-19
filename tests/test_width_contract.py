@@ -5,7 +5,7 @@ import importlib
 import pytest
 
 from models import IMUNet, build_model, profile_model
-from utils.config import _compute_expected_deployed_channels, load_config
+from utils.config import _compute_expected_deployed_channels, load_config, validate_config
 
 prune = importlib.import_module("stages.1_prune")
 
@@ -37,9 +37,15 @@ def test_profile_agrees_with_folded_shapes(target):
     model.eval().fuse_model()
     expected = sum(p.numel() * (4 if p.ndim == 1 else 1) for p in model.parameters())
     assert profile.weight_bytes_int8_est == expected
+    assert profile.folded_params == sum(p.numel() for p in model.parameters())
     macs = model.classifier.weight.numel()
     for block in model.blocks:
         step = block.conv.stride[0]
         n = (n + step - 1) // step
         macs += block.conv.weight.numel() * n**dims
     assert profile.total_macs == macs
+    cfg["target"]["mac_budget"] = macs
+    validate_config(cfg)
+    cfg["target"]["mac_budget"] -= 1
+    with pytest.raises(ValueError, match="mac_budget"):
+        validate_config(cfg)

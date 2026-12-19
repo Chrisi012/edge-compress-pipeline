@@ -69,6 +69,13 @@ class ModelProfile:
     peak_sram_layer: str
     layer_breakdown: list[LayerProfile]
 
+    @property
+    def folded_params(self) -> int:
+        """One bias per convolution output after folding BatchNorm."""
+        biases = sum(layer.output_shape[1] for layer in self.layer_breakdown
+                     if layer.op_type in {"Conv1d", "Conv2d", "Linear"})
+        return self.weight_bytes_int8_est - 3 * biases
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize profile to a JSON-friendly dictionary."""
         return asdict(self)

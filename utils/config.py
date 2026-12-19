@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -144,7 +145,8 @@ def _compute_expected_deployed_channels(
     if any(c < floor for c in conv_channels):
         raise ValueError(f"Cannot satisfy min_channels={min_ch} and round_to={round_unit}")
     # Match DepGraph's downward rounding of survivors, never of removed channels.
-    return [max(floor, int(c * (1 - ratio)) // round_unit * round_unit) for c in conv_channels]
+    remaining = 1 - Fraction(str(ratio))
+    return [max(floor, int(c * remaining) // round_unit * round_unit) for c in conv_channels]
 
 
 def _validate_analytical_shape_and_budgets(cfg: dict[str, Any], *, search: bool = False) -> None:
@@ -181,6 +183,7 @@ def _validate_analytical_shape_and_budgets(cfg: dict[str, Any], *, search: bool 
     prev_c = in_ch
     peak_elems = 0
     weight_bytes = 0
+    macs = 0
 
     for c_out, k_size, stride in zip(deployed_channels, kernel_sizes, strides):
         pad = k_size // 2
@@ -193,6 +196,7 @@ def _validate_analytical_shape_and_budgets(cfg: dict[str, Any], *, search: bool 
             in_elems = prev_c * cur_dim
             out_elems = c_out * next_dim
             conv_weights = c_out * prev_c * k_size
+        macs += conv_weights * (out_elems // c_out)
         peak_elems = max(peak_elems, in_elems + out_elems)
         if is_int8_deployed:
             weight_bytes += conv_weights + c_out * 4
@@ -219,6 +223,9 @@ def _validate_analytical_shape_and_budgets(cfg: dict[str, Any], *, search: bool 
     if search:
         # A pruned candidate may fit even if the full-width training model doesn't.
         return
+    macs += cls_weights
+    if "mac_budget" in target and macs > target["mac_budget"]:
+        raise ValueError(f"Configured deployment ({macs} MACs) exceeds target.mac_budget")
     if deployed_arena_kb > arena_budget:
         raise ValueError(
             f"Configured deployed activation footprint ({deployed_arena_kb:.2f} KB) "
@@ -590,6 +597,9 @@ def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
             )
         seen_metrics[metrics_fname] = stage_name
 
+    reserved = {"export_inventory.json", "hardware_report.json", "backups.json", ".export-rollback"}
+    if reserved.intersection(seen_metrics.keys() | seen_ckpts.keys()):
+        raise ValueError("Reserved export metadata filename")
     export_ckpt_ref = stages["export_edge"]["checkpoint_name"]
     if export_ckpt_ref not in seen_ckpts:
         raise ValueError(
@@ -807,6 +817,8 @@ def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
     if rep_json == rep_md:
         raise ValueError("benchmark.report_json and benchmark.report_markdown must differ")
     for rep_key, rep_name in (("report_json", rep_json), ("report_markdown", rep_md)):
+        if rep_name in reserved:
+            raise ValueError("Reserved export metadata filename")
         if rep_name in seen_metrics:
             raise ValueError(
                 f"benchmark.{rep_key} '{rep_name}' collides with stage '{seen_metrics[rep_name]}' metrics_name"
