@@ -61,3 +61,76 @@ def test_screen_never_reads_test_and_reports_no_solution(tmp_path, monkeypatch):
     assert {"minmax", "histogram", "percentile", "qat"} <= {
         row["name"] for row in report["comparisons"]
     }
+    assert len(report["matched_controls"]) == 10
+    costs = report["costs"]
+    expected = costs["shared_base_gflops"] + sum(
+        r.get("incremental_gflops", 0) for r in report["recovery"] + report["comparisons"]
+    )
+    assert costs["training_gflops"] == pytest.approx(expected)
+    assert costs["total_training_epochs"] == 24
+    assert 0 < costs["search_seconds"] < report["elapsed_seconds"]
+    draws = report["plan"]["draw_plan"]
+    seeds = [cell["seed"] for panel in draws.values() for cell in panel.values()]
+    assert len(seeds) == len(set(seeds))
+    assert all("confirmation_minus_selection_pp" in row for row in report["recovery"])
+    for decision in report["decisions"].values():
+        assert {"budget_unverified", "runtime_unavailable", "export_failed"}.intersection(
+            decision["reasons"]
+        )
+
+
+def test_diagnostics_cannot_mask_abstention_or_veto_a_valid_graph(tmp_path, monkeypatch):
+    from eval import adaptive
+
+    def reject_fp(**kwargs):
+        assert kwargs["fp16"]
+        raise adaptive.ExportQualityError("diagnostic failed")
+
+    real_run = adaptive.stage4.run
+
+    def export(cfg, mgr, *args, **kwargs):
+        if mgr.experiment_dir.name == "minmax":
+            raise adaptive.ExportQualityError("selected artifact failed")
+        if mgr.experiment_dir.name == "percentile":
+            raise ImportError("missing runtime")
+        return real_run(cfg, mgr, *args, **kwargs)
+
+    monkeypatch.setattr(adaptive.stage4, "export_vision_fp_onnx", reject_fp)
+    monkeypatch.setattr(adaptive.stage4, "run", export)
+    cfg = load_config("configs/ci/gpu_sbc_ci.yaml")
+    root = tmp_path / "vision"
+    report = adaptive.run_screen(cfg, root, 0.5)
+    assert report["recovery_outcome"] == "recovery_failed"
+    assert report["selected"] is None
+    assert report["diagnostic_failures"]["fp16"] == "diagnostic failed"
+    decisions = report["decisions"]
+    assert "export_failed" in decisions["minmax"]["reasons"]
+    assert "runtime_unavailable" in decisions["percentile"]["reasons"]
+    assert all("recovery_failed" in r["reasons"] for r in decisions.values())
+    assert {row["name"] for row in report["exports"]} == {"histogram", "qat"}
+    assert all(not d["eligible"] for d in decisions.values())
+    assert (root / "qat" / report["plan"]["selected_artifact"]).exists()
+    assert not (root / "qat" / "model_fp16.onnx").exists()
+
+
+def test_rejection_reasons_and_confirmation_isolation():
+    from eval.adaptive import _rejections
+
+    assert _rejections(True, dict(feasible=True, status="estimated_feasible")) == []
+    assert _rejections(False, dict(feasible=False, status="infeasible")) == [
+        "recovery_failed",
+        "budget_violation",
+    ]
+    assert _rejections(True, dict(feasible=False, status="unverified")) == ["budget_unverified"]
+    row = dict(
+        name="first",
+        clean=dict(accuracy=90, macro_f1=85),
+        complexity=0,
+        train_gflops=1,
+        stress_f1_pct=80,
+        confirmation_f1_pct=0,
+    )
+    other = dict(row, name="second", stress_f1_pct=79, confirmation_f1_pct=100)
+    assert select([row, other], row, 0.5) is row
+    with pytest.raises(ValueError):
+        select([dict(row, clean=dict(accuracy=90, macro_f1=float("nan")))], row, 0.5)
