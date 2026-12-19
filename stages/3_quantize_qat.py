@@ -299,6 +299,8 @@ def calibrate_ptq(
             samples = batches = 0
             counts: dict[int, int] = {}
             for x_batch, labels in islice(calibration_loader, calibration_batches or None):
+                if not x_batch.isfinite().all():
+                    raise ValueError("Non-finite PTQ calibration input")
                 _ = ptq_model(x_batch.cpu())
                 samples += len(x_batch)
                 batches += 1
@@ -471,6 +473,14 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
                 f"exceed recorded weight_code_range [{lo}, {hi}]."
             )
 
+    if extra["quant_params"] != extract_quant_params(int8_model):
+        raise ValueError("Quantization metadata disagrees with packed checkpoint")
+    folded = extract_folded_fp32_state_dict(int8_model)
+    saved = extra.get("folded_fp32_state_dict")
+    if (not isinstance(saved, dict) or saved.keys() != folded.keys()
+            or any(not isinstance(saved[k], torch.Tensor)
+                   or not torch.equal(saved[k].cpu(), v) for k,v in folded.items())):
+        raise ValueError("Folded weights disagree with packed checkpoint")
     return int8_model.eval()
 
 
@@ -593,13 +603,15 @@ def run(
         ptq_conf_eval = evaluate_classifier(ptq_configured, bundle.val_loader, device="cpu")
     conf_input_scale = float(ptq_configured.quant.scale.item())
 
+    if not all(0 < scale < float("inf") for scale in (minmax_input_scale, conf_input_scale)):
+        raise ValueError("Invalid PTQ diagnostic scale")
     ptq_comparison = {
         "minmax_input_scale": minmax_input_scale,
         "minmax_val_accuracy": float(ptq_minmax_eval["accuracy"]),
         "configured_observer": observer_type,
         "configured_input_scale": conf_input_scale,
         "configured_val_accuracy": float(ptq_conf_eval["accuracy"]),
-        "scale_inflation_ratio": minmax_input_scale / max(conf_input_scale, 1e-12),
+        "scale_inflation_ratio": minmax_input_scale / conf_input_scale,
     }
 
     qat_cfg = stage_cfg.get("qat", {})
@@ -625,6 +637,8 @@ def run(
             qat_model.apply(enable_observer)
             with torch.no_grad():
                 for x_batch, _ in islice(bundle.calibration_loader, calibration_batches or None):
+                    if not x_batch.isfinite().all():
+                        raise ValueError("Non-finite QAT calibration input")
                     qat_model(x_batch.cpu())
             qat_model.apply(disable_observer)
 
