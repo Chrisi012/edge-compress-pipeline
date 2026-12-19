@@ -60,16 +60,45 @@ DEFAULT_VISION_PERTURBATIONS: dict[str, list[float]] = {
 }
 
 
+def _severity(kind, value, *, vision, shape):
+    families = (DEFAULT_VISION_PERTURBATIONS, VISION_TRAIN) if vision else (DEFAULT_IMU_PERTURBATIONS, IMU_TRAIN)
+    if kind != "clean" and not any(kind in policy for policy in families):
+        raise ValueError(f"Unsupported {'vision' if vision else 'IMU'} perturbation kind: {kind!r}")
+    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int,float,np.integer,np.floating))
+            or not math.isfinite(value) or value < 0):
+        raise ValueError("Invalid severity")
+    s = float(value)
+    if ((kind == "clean" and s != 0)
+        or (kind in {"sample_dropout","hot_pixels","contrast_haze","brightness_shift"} and s > 1)
+        or (kind in {"timing_jitter","axis_scale","contrast","channel_gain"} and s >= 1)
+        or (kind == "timing_jitter" and shape[-1] < 2)
+        or (kind == "mounting_rotation" and (s > 180 or shape[-2] != 6))
+        or (kind == "gamma_shift" and s == 0)
+        or (kind == "translation" and (not s.is_integer() or s >= min(shape[-2:])))
+        or (kind == "transient_spikes" and (not s.is_integer() or s > math.prod(shape[-2:])))):
+        raise ValueError(f"Invalid severity or dimensions for {kind}")
+    return s
+
+
+def _validate_draw(x, seed):
+    if (type(seed) is not int or seed < 0 or not x.size or x.dtype.kind not in "iuf"
+            or not np.isfinite(x).all() or np.max(np.abs(x)) > np.finfo(np.float32).max):
+        raise ValueError("Invalid perturbation seed or samples")
+
+
 def stratified_indices(labels, limit, seed, subjects=None):
     """Allocate proportional class quotas, then spread each quota over subjects."""
     labels = np.asarray(labels)
     if (
         labels.ndim != 1
         or not labels.size
+        or labels.dtype.kind not in 'iu' or labels.min() < 0
+        or type(seed) is not int or seed < 0
         or (limit is not None and (type(limit) is not int or limit < 1))
     ):
         raise ValueError("Invalid sample limit or labels")
-    if subjects is not None and np.shape(subjects) != labels.shape:
+    if subjects is not None and (np.shape(subjects) != labels.shape
+                                  or np.asarray(subjects).dtype.kind not in "iu"):
         raise ValueError("Unaligned subject IDs")
     if limit is None or limit >= labels.size:
         return np.arange(labels.size)
@@ -139,12 +168,17 @@ def apply_imu_perturbation(
     """
     if x_raw.ndim != 3:
         raise ValueError(f"Expected 3D IMU array (N, C, T), got {x_raw.shape}")
+    _validate_draw(x_raw, seed)
+    severity = _severity(kind, severity, vision=False, shape=x_raw.shape)
     out = np.array(x_raw, dtype=np.float32, copy=True)
+    n, c, t_len = out.shape
+    scale = np.asarray(channel_std)
+    if (scale.shape not in ((c,), (c,1)) or scale.dtype.kind not in "iuf"
+            or not np.isfinite(scale).all() or np.any(scale <= 0)):
+        raise ValueError("Invalid training channel standard deviations")
+    ch_scale = scale.reshape(1,c,1)
     if kind == "clean" or severity == 0.0:
         return out
-
-    n, c, t_len = out.shape
-    ch_scale = np.maximum(np.asarray(channel_std, dtype=np.float32).reshape(1, c, 1), 1e-6)
     rng = np.random.Generator(np.random.PCG64(int(seed)))
 
     if kind == "gaussian_noise":
@@ -156,7 +190,7 @@ def apply_imu_perturbation(
         out += (const_off + ramp_slope * t_ramp) * ch_scale
     elif kind == "axis_scale":
         s = float(severity)
-        gains = rng.uniform(max(0.1, 1.0 - s), 1.0 + s, size=(n, c, 1)).astype(np.float32)
+        gains = rng.uniform(1.0 - s, 1.0 + s, size=(n, c, 1)).astype(np.float32)
         out *= gains
     elif kind == "mounting_rotation":
         if c != 6:
@@ -166,13 +200,14 @@ def apply_imu_perturbation(
             out[i, :3, :] = rot @ out[i, :3, :]
             out[i, 3:, :] = rot @ out[i, 3:, :]
     elif kind == "transient_spikes":
-        n_spikes = max(1, int(round(float(severity))))
+        # Always draw the full permutation and signs. Higher counts extend a
+        # prefix without moving another window's RNG or cancelling a prior hit.
         for i in range(n):
-            for _ in range(n_spikes):
-                ch = int(rng.integers(0, c))
-                t_idx = int(rng.integers(0, t_len))
-                sign = float(rng.choice([-1.0, 1.0]))
-                out[i, ch, t_idx] += sign * 5.0 * float(ch_scale[0, ch, 0])
+            order = rng.permutation(c * t_len)
+            signs = rng.choice([-1.0, 1.0], size=c * t_len)
+            hits = order[:int(severity)]
+            channels, times = np.divmod(hits, t_len)
+            out[i, channels, times] += signs[hits] * 5 * ch_scale[0, channels, 0]
     elif kind == "timing_jitter":
         if not 0 <= severity < 1:
             raise ValueError("Fractional interval jitter must be in [0,1)")
@@ -184,17 +219,16 @@ def apply_imu_perturbation(
             for j in range(c):
                 out[i, j] = np.interp(times, grid, x_raw[i, j])
     elif kind == "sample_dropout":
-        prob = min(max(float(severity), 0.0), 0.95)
-        mask = rng.random(size=(n, t_len)) < prob
-        for i in range(n):
-            for t_idx in range(1, t_len):
-                if mask[i, t_idx]:
-                    out[i, :, t_idx] = out[i, :, t_idx - 1]
-            if mask[i, 0]:
-                out[i, :, 0] = 0.0
+        mask = rng.random(size=(n, t_len)) < severity
+        out[mask[:, 0], :, 0] = 0.0
+        for t_idx in range(1, t_len):
+            missing = mask[:, t_idx]
+            out[missing, :, t_idx] = out[missing, :, t_idx - 1]
     else:
         raise ValueError(f"Unsupported IMU perturbation kind: {kind!r}")
 
+    if not np.isfinite(out).all():
+        raise ValueError("Nonfinite IMU perturbation")
     return out
 
 
@@ -216,6 +250,10 @@ def apply_vision_perturbation(
     """
     if x_raw.ndim != 4:
         raise ValueError(f"Expected 4D image array (N, C, H, W), got {x_raw.shape}")
+    _validate_draw(x_raw, seed)
+    severity = _severity(kind, severity, vision=True, shape=x_raw.shape)
+    if x_raw.shape[1] != 3:
+        raise ValueError("Expected RGB images")
     out = np.clip(np.array(x_raw, dtype=np.float32, copy=True), 0.0, 1.0)
     if kind == "clean":
         return out
@@ -233,29 +271,29 @@ def apply_vision_perturbation(
         if not 0 <= pixels < min(h, w):
             raise ValueError("Invalid spatial shift")
         padded = np.pad(out, ((0, 0), (0, 0), (pixels, pixels), (pixels, pixels)), mode="reflect")
-        for i, (dy, dx) in enumerate(rng.integers(0, 2 * pixels + 1, (n, 2))):
+        for i, (dy, dx) in enumerate(np.floor(rng.random((n, 2)) * (2 * pixels + 1)).astype(int)):
             out[i] = padded[i, :, dy : dy + h, dx : dx + w]
     elif kind == "contrast":
         center = out.mean((2, 3), keepdims=True)
         out = center + (out - center) * rng.uniform(1 - severity, 1 + severity, (n, 1, 1, 1))
     elif kind == "contrast_haze":
-        s = min(max(float(severity), 0.0), 0.95)
+        s = severity
         # Atmospheric scattering compresses dynamic range and adds an additive veil.
         out = (1.0 - s) * out + 0.5 * s + 0.25 * s
     elif kind == "gamma_shift":
         gamma = float(severity)
         if gamma <= 0.0:
             raise ValueError(f"gamma_shift severity must be > 0, got {gamma}")
-        out = np.power(np.clip(out, 1e-6, 1.0), gamma, dtype=np.float32)
+        out = np.power(out, gamma, dtype=np.float32)
     elif kind == "radiometric_noise":
         if severity > 0.0:
             out = out + rng.normal(0.0, float(severity), size=out.shape).astype(np.float32)
     elif kind == "channel_gain":
         s = float(severity)
-        gains = rng.uniform(max(0.1, 1.0 - s), 1.0 + s, size=(n, c, 1, 1)).astype(np.float32)
+        gains = rng.uniform(1.0 - s, 1.0 + s, size=(n, c, 1, 1)).astype(np.float32)
         out = out * gains
     elif kind == "hot_pixels":
-        frac = min(max(float(severity), 0.0), 0.5)
+        frac = severity
         if frac > 0.0:
             mask = rng.random(size=(n, c, h, w)) < frac
             vals = rng.choice([0.0, 1.0], size=(n, c, h, w)).astype(np.float32)
@@ -263,6 +301,8 @@ def apply_vision_perturbation(
     else:
         raise ValueError(f"Unsupported vision perturbation kind: {kind!r}")
 
+    if not np.isfinite(out).all():
+        raise ValueError("Nonfinite vision perturbation")
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
@@ -355,6 +395,8 @@ def _eval_pytorch_numpy(
     preds: list[int] = []
     for xb, _ in loader:
         logits = model(xb.to("cpu"))
+        if logits.shape != (len(xb), num_classes) or not torch.isfinite(logits).all():
+            raise ValueError("Invalid PyTorch classification logits")
         preds.extend(int(v) for v in logits.argmax(dim=1).tolist())
     return dict(
         predictions=preds,
@@ -383,6 +425,8 @@ def _eval_litert_numpy(
     out_det = interp.get_output_details()[0]
     in_s, in_zp = in_det["quantization"]
 
+    if not math.isfinite(in_s) or in_s <= 0:
+        raise ValueError("Invalid LiteRT input scale")
     windows = np.transpose(x_norm, (0, 2, 1))
     xq = np.clip(np.rint(windows / float(in_s)) + int(in_zp), -128, 127).astype(np.int8)
     preds: list[int] = []
@@ -418,6 +462,8 @@ def _eval_ort_numpy(
     for i in range(x_norm.shape[0]):
         arr = np.ascontiguousarray(x_norm[i : i + 1], dtype=dtype)
         logits = session.run(None, {in_name: arr})[0]
+        if logits.shape != (1,num_classes) or not np.isfinite(logits).all():
+            raise ValueError("Invalid ORT classification logits")
         preds.append(int(np.argmax(logits, axis=1)[0]))
     return dict(
         predictions=preds,
@@ -484,10 +530,11 @@ def _load_models_from_dir(cfg, exp_dir, bundle, eager_only, study, split):
         name = settings["stages"][key]["checkpoint_name"]
         if file_sha256(folder / name) != hashes[name]:
             raise ValueError("Mixed robustness checkpoints")
+    quant_label = "INT8 QAT" if qat["extra"]["qat_enabled"] else "INT8 PTQ"
     evaluators = {
         "FP32 Base": ("pytorch", load_model_from_checkpoint(base, device="cpu")),
         "Retrained (CE+KD)": ("pytorch", load_model_from_checkpoint(retrained, device="cpu")),
-        ("Selected INT8 (PyTorch)" if study else "INT8 QAT (PyTorch)"):
+        ("Selected INT8 (PyTorch)" if study else f"{quant_label} (PyTorch)"):
         ("pytorch", STAGE3_MOD.load_quantized_model_from_checkpoint(qat)),
     }
     if not eager_only:
@@ -498,13 +545,42 @@ def _load_models_from_dir(cfg, exp_dir, bundle, eager_only, study, split):
                 )
             evaluators["LiteRT INT8 (.tflite)"] = ("litert", quant_dir / "model_int8.tflite")
         else:
-            evaluators["ONNX FP16 (ORT)"] = ("ort_fp16", quant_dir / "model_fp16.onnx")
+            if settings["stages"]["export_edge"].get("export_onnx_fp16", True):
+                evaluators["ONNX FP16 (ORT)"] = ("ort_fp16", quant_dir / "model_fp16.onnx")
             evaluators["ONNX INT8 QDQ (ORT)"] = ("ort", quant_dir / filename)
         for kind, path in evaluators.values():
             if kind != "pytorch" and path.name not in hashes:
                 raise ValueError(f"Incomplete runtime comparison: {path.name}")
     return evaluators, dict(training_seed=run["seed"], artifact_sha256=hashes,
                             deployment=filename,winner=winner,run=run)
+
+
+def _stress_summary(rows, name):
+    """Equal severity-cell weights after averaging draws within training seed."""
+    def aggregate(cells):
+        def f1(row):
+            return row["models"][name]["macro_f1_pct"]["mean"]
+
+        worst = min(cells, key=f1)
+        retention = [r["models"][name]["macro_f1_retention_pct"] for r in cells]
+        return dict(
+            cells=len(cells),
+            mean_perturbed_macro_f1_pct=float(np.mean([f1(r) for r in cells])),
+            mean_macro_f1_retention_pct=float(np.mean([s["mean"] for s in retention]))
+            if all(retention) else None,
+            worst_macro_f1_pct=f1(worst),
+            worst_perturbation=worst["perturbation"],
+            worst_severity=worst["severity"],
+            worst_retention_pct=min(s["mean"] for s in retention) if all(retention) else None,
+        )
+
+    stressed = rows[1:]
+    return dict(
+        clean_macro_f1_pct=rows[0]["models"][name]["macro_f1_pct"]["mean"],
+        **aggregate(stressed),
+        families={k: aggregate([r for r in stressed if r["perturbation"] == k])
+                  for k in sorted({r["perturbation"] for r in stressed})},
+    )
 
 
 def run_robustness_suite(
@@ -516,6 +592,7 @@ def run_robustness_suite(
     seed: int = 42,
     max_samples: int | None = None,
     perturbation_seeds: Sequence[int] | None = None,
+    confirmation_seeds: Sequence[int] | None = None,
     sampling_seed: int = 1729,
     eager_only: bool = False,
     split: str = "val",
@@ -557,33 +634,36 @@ def run_robustness_suite(
     # Build perturbation schedule starting with clean baseline
     schedule: list[tuple[str, float]] = [("clean", 0.0)]
     for p_kind, severities in suite.items():
+        if p_kind == "clean" or not isinstance(severities, Sequence) or not severities:
+            raise ValueError("Empty or invalid perturbation family")
         for sev in severities:
-            schedule.append((p_kind, float(sev)))
+            value = _severity(p_kind, sev, vision=target != "esp32", shape=bundle.input_shape)
+            if value == (1 if p_kind == "gamma_shift" else 0):
+                raise ValueError("Identity severity duplicates clean")
+            schedule.append((p_kind, value))
 
     if len(schedule) < 2 or len(set(schedule)) != len(schedule):
         raise ValueError("Require distinct nonempty perturbations")
-    results = []
-    paired = []
-    clean = {}
     seeds = [seed] if perturbation_seeds is None else list(perturbation_seeds)
-    if (
-        not seeds
-        or len(set(seeds)) != len(seeds)
-        or any(type(v) is not int or v < 0 for v in seeds)
-    ):
+    confirmation = list(confirmation_seeds) if confirmation_seeds is not None else []
+    draws = seeds + confirmation
+    if (not seeds or (confirmation_seeds is not None and not confirmation)
+            or any(type(v) is not int or v < 0 for v in draws)
+            or len(set(draws)) != len(draws)):
         raise ValueError("Expected distinct nonnegative perturbation seeds")
-    allowed = (set(DEFAULT_IMU_PERTURBATIONS) | set(IMU_TRAIN) if target == "esp32"
-               else set(DEFAULT_VISION_PERTURBATIONS) | set(VISION_TRAIN))
-    if type(sampling_seed) is not int or sampling_seed < 0 or set(suite) - allowed:
-        raise ValueError("Invalid sampling seed or perturbation family")
-    if any(not math.isfinite(sev) or sev < 0 for _,sev in schedule):
-        raise ValueError("Invalid severity")
+    if type(sampling_seed) is not int or sampling_seed < 0:
+        raise ValueError("Invalid sampling seed")
     if any((output_dir/name).exists() for name in ("robustness_report.json","robustness_table.md")) or (
         plot_path and Path(plot_path).exists()
     ):
         raise FileExistsError("Use a fresh robustness output directory and plot path")
     output_dir.mkdir(parents=True,exist_ok=True)
-    plan = dict(split=split, sampling_seed=sampling_seed, perturbation_seeds=seeds,
+    alpha = cfg.get("research", {}).get("alpha", 0.05)
+    plan = dict(alpha=alpha, protocol="paired-stress-v2", split=split, sampling_seed=sampling_seed,
+                perturbation_seeds=seeds, confirmation_seeds=confirmation, eager_only=eager_only,
+                weighting="equal sampled windows, equal draws within seed, equal seeds, equal stress cells",
+                inference="exploratory Holm over model by cell within each draw panel",
+                claim_scope="simulation_only",
                 schedule=[list(pair) for pair in schedule], max_samples=max_samples,
                 models=model_names, provenance=list(provenance),study_sha256=_digest(study))
     plan_sha = bind(output_dir/"robustness_plan.json",plan,create=True)
@@ -638,86 +718,82 @@ def run_robustness_suite(
             raise ValueError(f"Missing ONNX artifact {obj}")
         return res
 
-    for p_kind, sev in schedule:
-        observations = {name: [[] for _ in loaded_per_dir] for name in model_names}
-        if not math.isfinite(sev) or sev < 0:
-            raise ValueError("Invalid severity")
-        for draw in seeds[:1] if p_kind == "clean" else seeds:
-            # Common random numbers across severities. Adding another family
-            # never changes existing draws.
-            p_seed = int(_digest([draw, p_kind])[:16], 16)
-            if p_kind == "clean":
-                x = x_test_norm
-            elif target == "esp32":
-                raw = apply_imu_perturbation(
-                    x_test_raw, p_kind, sev, channel_std=ch_std, seed=p_seed
+    def run_panel(panel_seeds):
+        results, paired, clean = [], [], {}
+        for p_kind, sev in schedule:
+            observations = {name: [[] for _ in loaded_per_dir] for name in model_names}
+            if not math.isfinite(sev) or sev < 0:
+                raise ValueError("Invalid severity")
+            for draw in panel_seeds[:1] if p_kind == "clean" else panel_seeds:
+                # Common random numbers across severities. Adding another family
+                # never changes existing draws.
+                p_seed = int(_digest([draw, p_kind])[:16], 16)
+                if p_kind == "clean":
+                    x = x_test_norm
+                elif target == "esp32":
+                    raw = apply_imu_perturbation(
+                        x_test_raw, p_kind, sev, channel_std=ch_std, seed=p_seed
+                    )
+                    x = _standardize_tensor(raw, bundle.standardizer)
+                else:
+                    raw = apply_vision_perturbation(x_test_raw, p_kind, sev, seed=p_seed)
+                    x = _standardize_tensor(raw, bundle.standardizer)
+                for i, ev_map in enumerate(loaded_per_dir):
+                    predictions = {}
+                    for name in model_names:
+                        diag = _eval_one(*ev_map[name], x)
+                        predictions[name] = np.asarray(diag.pop("predictions"))
+                        if ev_map[name][0] != "pytorch":
+                            ref = (
+                                "Retrained (CE+KD)"
+                                if ev_map[name][0] == "ort_fp16"
+                                else model_names[2]
+                            )
+                            diag.update(
+                                reference=ref,
+                                agreement_pct=float(
+                                    100 * np.mean(predictions[name] == predictions[ref])
+                                ),
+                            )
+                        observations[name][i].append(dict(draw=draw, **diag))
+
+            per_model_stats = {}
+            for name, panel in observations.items():
+                f1 = [float(100 * np.mean([d["macro_f1"] for d in runs])) for runs in panel]
+                acc = [float(100 * np.mean([d["accuracy"] for d in runs])) for runs in panel]
+                if p_kind == "clean":
+                    clean[name] = f1
+                retention = [
+                    100 * value / ref for value, ref in zip(f1, clean[name], strict=True) if ref
+                ]
+                entry = dict(
+                    accuracy_pct=summarize_metric(acc),
+                    macro_f1_pct=summarize_metric(f1),
+                    macro_f1_retention_pct=summarize_metric(retention)
+                    if len(retention) == len(f1)
+                    else None,
+                    observations=panel,
                 )
-                x = _standardize_tensor(raw, bundle.standardizer)
-            else:
-                raw = apply_vision_perturbation(x_test_raw, p_kind, sev, seed=p_seed)
-                x = _standardize_tensor(raw, bundle.standardizer)
-            for i, ev_map in enumerate(loaded_per_dir):
-                predictions = {}
-                for name in model_names:
-                    diag = _eval_one(*ev_map[name], x)
-                    predictions[name] = np.asarray(diag.pop("predictions"))
-                    if ev_map[name][0] != "pytorch":
-                        ref = (
-                            "Retrained (CE+KD)"
-                            if ev_map[name][0] == "ort_fp16"
-                            else model_names[2]
-                        )
-                        diag.update(
-                            reference=ref,
-                            agreement_pct=float(
-                                100 * np.mean(predictions[name] == predictions[ref])
-                            ),
-                        )
-                    observations[name][i].append(dict(draw=draw, **diag))
+                if p_kind != "clean":
+                    entry["paired_vs_clean_pp"] = paired_comparison(f1, clean[name], alpha=alpha)
+                    paired.append(entry["paired_vs_clean_pp"])
+                per_model_stats[name] = entry
+            results.append(dict(perturbation=p_kind, severity=sev, models=per_model_stats))
+        adjust_comparisons(paired)
 
-        per_model_stats = {}
-        for name, panel in observations.items():
-            f1 = [float(100 * np.mean([d["macro_f1"] for d in runs])) for runs in panel]
-            acc = [float(100 * np.mean([d["accuracy"] for d in runs])) for runs in panel]
-            if p_kind == "clean":
-                clean[name] = f1
-            retention = [
-                100 * value / ref for value, ref in zip(f1, clean[name], strict=True) if ref
-            ]
-            entry = dict(
-                accuracy_pct=summarize_metric(acc),
-                macro_f1_pct=summarize_metric(f1),
-                macro_f1_retention_pct=summarize_metric(retention)
-                if len(retention) == len(f1)
-                else None,
-                observations=panel,
-            )
-            if p_kind != "clean":
-                entry["paired_vs_clean_pp"] = paired_comparison(f1, clean[name])
-                paired.append(entry["paired_vs_clean_pp"])
-            per_model_stats[name] = entry
-        results.append(dict(perturbation=p_kind, severity=sev, models=per_model_stats))
-    adjust_comparisons(paired)
+        return results
 
-    # Aggregate mean Macro-F1 across all non-clean perturbations per model
-    non_clean = [r for r in results if r["perturbation"] != "clean"]
-    overall_perturbed: dict[str, Any] = {}
-    for m_name in model_names:
-        mean_f1_vals = [r["models"][m_name]["macro_f1_pct"]["mean"] for r in non_clean]
-        mean_ret_vals = [
-            r["models"][m_name]["macro_f1_retention_pct"]["mean"]
-            for r in non_clean
-            if r["models"][m_name]["macro_f1_retention_pct"] is not None
-        ]
-        overall_perturbed[m_name] = {
-            "clean_macro_f1_pct": results[0]["models"][m_name]["macro_f1_pct"]["mean"],
-            "mean_perturbed_macro_f1_pct": round(float(np.mean(mean_f1_vals)), 4)
-            if mean_f1_vals
-            else 0.0,
-            "mean_macro_f1_retention_pct": round(float(np.mean(mean_ret_vals)), 4)
-            if mean_ret_vals
-            else None,
-        }
+    results = run_panel(seeds)
+    overall_perturbed = {name: _stress_summary(results, name) for name in model_names}
+    confirmation_panel = None
+    if confirmation:
+        second = run_panel(confirmation)
+        confirmation_panel = dict(
+            perturbation_seeds=confirmation, results=second,
+            overall_summary={name: _stress_summary(second, name) for name in model_names},
+            scope="independent simulation draws on the same samples",
+        )
+    bind(output_dir/"robustness_plan.json",plan)
 
     report: dict[str, Any] = {
         "experiment": str(cfg["experiment"]["name"]),
@@ -733,6 +809,11 @@ def run_robustness_suite(
         "split_sha256": split_digest(test_ds),
         "class_counts": np.bincount(y_test, minlength=num_classes).tolist(),
         "class_names": class_names,
+        "subject_window_counts": (None if subjects is None else {
+            str(k): int(count) for k,count in zip(*np.unique(np.asarray(subjects)[indices], return_counts=True), strict=True)
+        }),
+        "weighting": plan["weighting"],
+        "confirmation": confirmation_panel,
         "subjects": None if subjects is None else int(len(np.unique(subjects[indices]))),
         "standardizer": bundle.standardizer.to_dict() if bundle.standardizer else None,
         "evidence": "simulated",
@@ -795,6 +876,21 @@ def format_robustness_markdown(report: dict[str, Any]) -> str:
             f"| {m} | {ov['clean_macro_f1_pct']:.2f} | {ov['mean_perturbed_macro_f1_pct']:.2f} | "
             f"{value} |"
         )
+    lines.extend(["", "## Family and worst-case robustness", "",
+                  report["weighting"] + ". Worst case is the lowest mean over the scheduled cells.",
+                  "Simulation confirmation reuses samples and cannot establish generalization.", "",
+                  "| Draw panel | Model | Family | Mean retention % | Worst F1 % | Stress | Severity |",
+                  "|---|---|---|---:|---:|---|---:|"])
+    for label, panel in (("Main", report), ("Confirmation", report.get("confirmation"))):
+        if not panel:
+            continue
+        for model, summary in panel["overall_summary"].items():
+            for family, stats in [("All",summary), *summary["families"].items()]:
+                retention = stats["mean_macro_f1_retention_pct"]
+                mean = "n/a" if retention is None else f"{retention:.2f}"
+                lines.append(f"| {label} | {model} | {family} | {mean} | "
+                             f"{stats['worst_macro_f1_pct']:.2f} | {stats['worst_perturbation']} | "
+                             f"{stats['worst_severity']:.3g} |")
     return "\n".join(lines)
 
 
@@ -886,6 +982,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--sampling-seed", type=int, default=1729)
     parser.add_argument("--perturbation-seeds", type=int, nargs="+")
+    parser.add_argument("--confirmation-seeds", type=int, nargs="+")
     parser.add_argument("--split", choices=["val", "test"], default="val")
     parser.add_argument("--eager-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42, help="Perturbation RNG seed.")
@@ -911,6 +1008,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         split=args.split,
         sampling_seed=args.sampling_seed,
         perturbation_seeds=args.perturbation_seeds,
+        confirmation_seeds=args.confirmation_seeds,
         eager_only=args.eager_only,
         max_samples=args.max_samples,
         plot_path=args.plot_out,
