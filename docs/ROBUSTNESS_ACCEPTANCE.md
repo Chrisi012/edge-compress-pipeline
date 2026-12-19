@@ -1,6 +1,6 @@
 # RC1 robustness and hardware acceptance
 
-**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. The example live firmware exceeds the configured Flash limit on both builds. Physical acceptance remains blocked.
+**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. Both optimized synthetic live builds fit the independent 256 KiB application limit. Physical acceptance remains blocked.
 
 ## EuroSAT diagnosis
 
@@ -72,6 +72,29 @@ IMU selected QAT provisionally with estimated feasibility. The 0.017 pp KD advan
 
 ## Hardware evidence
 
+### F4–F6 qualification checks on synthetic CI profiles
+
+**VERIFIED cross-compilation.** ESP-IDF v5.3.2, `configs/ci/imu_esp32_ci.yaml`, 6,960-byte FlatBuffer `56ccf17f1e95aaf1cb05f330561f953e7325f5127036b34160c7a37631d9b357`. The table gives linked application sizes in bytes. The cap excludes bootloader and partition table. Static RAM includes the reserved arena. Dynamic heap and stack usage still require hardware.
+
+| Target | Self-test | Live | Space left under 262,144 | Linked static RAM (live) | Live application SHA-256 prefix |
+|---|---:|---:|---:|---:|---|
+| ESP32 | 241,616 | 256,608 | 5,536 | 75,538 | `09db5054c146607a` |
+| ESP32-C3 | 227,184 | 243,328 | 18,816 | 67,422 | `b99ae6f854497a38` |
+
+The original builds below reproduced the overrun. An intermediate size build with `-Os`, silent assertion checks and no error-name table reached 265,008 / 256,064 bytes. The final images limit SDK logging to warnings while retaining application telemetry, all five kernels, golden checks, acquisition, overlapping inference and validation replay. Comparing the original and final maps with `python -m esp_idf_size --archives` showed Flash attributed to `libesp_app_format.a` falling from 44,352 to 393 bytes on ESP32 and 45,034 to 374 on C3. Linker attribution includes pooled literals, so those differences cannot be assigned solely to that library. Rebuild and check every real payload independently.
+
+**VERIFIED host parity, UNRESOLVED strict precision.** The synthetic vision CI measurement bundle ran on RTX 3050 Laptop, TensorRT 10.13.3.9. Each mode matched its ORT graph on 40/40 ordered validation decisions. The following are diagnostic plan sizes and absolute logit errors.
+
+| Requested mode | Plan SHA-256 prefix | Plan bytes | Max absolute error |
+|---|---|---:|---:|
+| FP32 | `3318965466701a` | 272,940 | 1.1921e-7 |
+| FP16 | `69e28e4f8119dc` | 205,444 | 0.00048828125 |
+| INT8 | `6e5c748448ea2c` | 827,820 | 0.00654531 |
+
+TensorRT reconciled the named compute nodes, but the inspector did not establish the classifier weight format in any mode. For the signed graph `f1e2db41e54c950c8f555a8686eeb3b366ab0d7a885c22de13cb447bcaa393b7`, convolution bias descriptors were floating point and global pooling consumed Half. The INT8 error was within the existing 0.01280303 bound. `python -m deployment.pooling_probe BUNDLE NEW_DIR` substituted full-field 4×4 AveragePool in a disposable copy. ORT logits were identical across all 40 examples, yet TensorRT still used Half for pooling with the same maximum error. No alternative graph was promoted. Strict inspection rejected the plans. Jetson and board acceptance remain **BLOCKED**.
+
+### Historical builds and EuroSAT host diagnostics
+
 **ESP-IDF v5.3.2, synthetic IMU CI model.** The 6,960-byte FlatBuffer SHA-256 is `a4617bc5831e05d2fd900a59a5496b3b2ac66c2d0b2ffd9f37d2d3d7a24ee6e3`. LiteRT identified PAD, CONV_2D, AVERAGE_POOL_2D, RESHAPE and FULLY_CONNECTED, all registered by the firmware. Validation vector indices were 0, 13, 26 and 39. The model has 60,536 MACs, 2,460 estimated weight bytes, 1,280 adjacent activation bytes and 1,572 estimated live bytes including known workspace.
 
 | Live build | Application binary bytes | Over 262,144-byte Flash cap |
@@ -79,7 +102,7 @@ IMU selected QAT provisionally with estimated feasibility. The 0.017 pp KD advan
 | ESP32 | 307,328 | 45,184 |
 | ESP32-C3 | 309,392 | 47,248 |
 
-The linked images alone exceed the cap, even before partition overhead. Do not equate model storage with complete firmware or live tensors with measured RAM. Reduce the image or qualify a different hardware profile before deployment. No budget changed.
+These earlier images exceeded the same application cap. The optimized builds above use a different model digest.
 
 **Host only.** A separate manifest-verified EuroSAT bundle (`eurosat-review`) ran on RTX 3050 Laptop, TensorRT 10.13.3.9, batch one, 128 MiB builder workspace limit, 10 warmups and 100 synchronized runs with resident buffers. Each plan matched all 16 validation classes predicted by its corresponding ORT graph. Context bytes describe the engine requirement. Neither context bytes nor workspace limits measure peak system memory.
 
@@ -99,7 +122,8 @@ FP32 and FP16 matched visible compute formats. The INT8 error fell within two ou
 | VERIFIED | Synthetic selection and abstention, clean floors, training-only augmentation and test isolation in `tests/test_adaptive.py`. Both CI bundles ran host inference. |
 | VERIFIED | Projected footprint groups and duplicate isolation in `tests/test_data_leakage_and_splits.py`. Hardware context rejection and rescore tests in `tests/test_hardware.py` and `tests/test_deployment.py`. |
 | UNVERIFIED | Geographic transfer, corrected multi-seed estimates and benefits of augmentation, KD or quantization on real data. Original JPEGs lack coordinates and CRS. |
-| UNRESOLVED | Vision screen rejection, both live firmware Flash overruns and host INT8 pooling fallback. |
+| VERIFIED | Both synthetic live images fit the cap. Campaign replay, target validation binding, memory accounting and strict rejection paths have synthetic regression coverage in `tests/test_hardware_acceptance.py`. |
+| UNRESOLVED | Vision screen rejection, incomplete precision evidence and host INT8 pooling fallback. |
 | BLOCKED | ESP32 and ESP32-C3 boards and sensors unavailable. Require on-device operator allocation, all golden vectors, recorded preprocessing replay, arena, stack, heap, total SRAM, actual Flash, latency percentiles, jitter, gaps, drops, end-to-end delay and energy where measurable. |
 | BLOCKED | Jetson unavailable. Require native FP32/FP16/INT8 builds, parity, precision/fallback review, workspace, peak memory, sustained throughput, latency, throttling, temperature and power. |
 | BLOCKED | Compare like-for-like physical costs with analytical predictions and rescore on matching target validation predictions before promotion. See [deployment](DEPLOYMENT_GUIDE.md) and [campaign contract](hardware_optimization.md). |

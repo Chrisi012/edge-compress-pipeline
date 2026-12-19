@@ -30,7 +30,7 @@ python -m eval.pareto_sweep --config configs/imu_esp32.yaml \
   --device-id board-build-A --measurements campaign.json --require-measured
 ```
 
-ESP32 reports contribute p95 latency, application image length, used arena and optional integrated energy. For GPU, supply the runner's `int8.json` files. Only verified signed INT8 precision with passing parity contributes plan size and p95. Device heap high-water marks and TensorRT context size cannot establish total SRAM. A strict search remains blocked until all required resource fields have matching measurements. No host timings are substituted.
+For current strict qualification use the [v2 campaign contract](hardware_optimization.md#re-score-hardware-results). Bind predictions and resource evidence to the same validation split, binary, graph, device and build. ESP32 requires live telemetry and independent application Flash enforcement. Jetson requires native precision, parity, thermal, power and memory evidence. Host reports and earlier builds below remain historical diagnostics. See [current build and inspection evidence](ROBUSTNESS_ACCEPTANCE.md#hardware-evidence).
 
 ## Reproduction and evidence
 

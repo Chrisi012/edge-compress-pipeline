@@ -17,15 +17,31 @@ bash artifacts/esp/firmware/build.sh esp32c3 live
 
 The bundle includes the C++17 project, model array, sensor constants, golden vectors, per-chip dependency locks and host replay source. Keep the bundle intact. The script creates an isolated project, checks resolved component versions and hashes (esp-tflite-micro 1.4.4 and esp-nn 1.6.0), then writes `build/size.txt` and `build/firmware.sha256`. The CI workflow builds both chips in live mode with a digest-pinned ESP-IDF image. Download the matching chip's build outputs and the input bundle from the same run.
 
+## Physical validation campaign
+
+Prepare a separate `--for-measurement` bundle and install its requirements on the host. Build in live mode, flash the resulting application, then close the serial monitor. Follow the [campaign contract](../../docs/hardware_optimization.md#re-score-hardware-results) to prepare the matched context. Keep the build directory intact.
+
+```bash
+bash artifacts/esp/firmware/build.sh esp32c3 live live-c3
+# Flash from live-c3 using idf.py and the board's actual port.
+python artifacts/esp/serial_validation.py /dev/ttyUSB0 live.log --windows 100
+python artifacts/esp/telemetry.py live.log --build live-c3/build/acceptance.json \
+  --device-id lab-c3-01 --context context.json --output report.json
+```
+
+Reset when prompted. The two-second UART handshake follows golden checks. The host streams quantized validation windows in acknowledged chunks, then signals completion. The firmware hashes each received window before inference. Without the handshake normal live acquisition continues after the timeout. The benchmark runs on the inference task after allocating both stacks and the queue, while acquisition waits. The parser needs at least ten consecutive live windows with a complete memory record per window. It rejects missing sequences, queue losses, gaps, sensor errors, impossible timing or exhausted stack/heap. Retain the time series and report both first- and last-sample delay. Repeat independently on ESP32.
+
+For optional energy, record a JSON synchronization sidecar with `clock` equal to `esp_timer_us`, `method`, `trace_sha256`, `application_sha256` and the aligned benchmark `start_us` and `end_us`. Include the actual external synchronization method. A meter trace without verified alignment cannot qualify energy.
+
 ## Flash and collect evidence
 
 1. Confirm the chip, flash size (default 4 MB), port and power supply. Begin with `selftest` on either chip. It requires no sensor. In the generated build directory run `idf.py menuconfig` under **Edge deployment validation** to change the 16 KiB arena, timed invocation count or logit tolerance. Run `idf.py build size` and refresh the binary hash after any local changes.
 2. Run `idf.py -p /dev/ttyUSB0 flash monitor | tee ../boot.log`. Substitute the actual port. Save exactly one complete boot, including all golden checks and the `EDGE_BENCH` line. Archive the board revision, SDK configuration, binary digest, size report, power settings and unedited serial log. Repeat separately on each board.
 3. Require a matching model digest, valid shapes and quantization, successful allocation, top-1 agreement and a maximum error of one INT8 step per logit at default settings. Stage 4 uses four evenly spaced validation windows by default. Change `stages.export_edge.golden_vectors` to 1–32 before export. The package requires LiteRT references. A class-only fallback cannot qualify a benchmark.
-4. From the repository root run `python artifacts/esp/telemetry.py boot.log --device-id lab-c3-01 --output artifacts/board.json`. Supply a unique device ID. For optimization add `--context context.json` using the [campaign contract](../../docs/hardware_optimization.md#re-score-hardware-results). Keep the live stream and memory lines together for jitter, error counters, minimum stack and heap, first-sample-to-result and last-sample-to-result percentiles. For energy, append `--power meter.csv` with strictly increasing `timestamp_us,power_mw` rows synchronized to the same boot's `esp_timer` clock. Use an external meter, document rail, synchronization method and sample rate, and cover the entire timed interval. The parser interpolates at both boundaries and integrates total rail power per invocation in mJ. Omit the option without a synchronized trace.
+4. From the repository root run `python artifacts/esp/telemetry.py boot.log --device-id lab-c3-01 --output artifacts/board.json`. Supply a unique device ID. For optimization use the physical validation campaign above. Keep the live stream and memory lines together for jitter, error counters, minimum stack and heap, first-sample-to-result and last-sample-to-result percentiles. For energy, append `--power meter.csv --power-sync sync.json` with strictly increasing `timestamp_us,power_mw` rows synchronized to the same boot's `esp_timer` clock. Use an external meter, document rail, synchronization method and sample rate, and cover the entire timed interval. The parser interpolates at both boundaries and integrates total rail power per invocation in mJ. Omit the option without a synchronized trace.
 5. Check the TFLM arena high water against its configured capacity. If allocation fails, increase capacity and rebuild. Track static DRAM in the linker size report, free internal 8-bit heap, minimum free bytes, largest block and task stack watermark in `EDGE_MEMORY`. Heap high water is a separate diagnostic. It excludes static reservations such as the arena and can combine minima from different heap regions. Avoid summing it with the arena or reporting it as total peak SRAM. Flash reports the verified running app image length. Model bytes are included in that image.
 
-Timing covers batch-one TFLM Invoke after five warmups, before streaming. Firmware reports nearest-rank p50/p95/p99 in microseconds and invocations per elapsed second over 100 runs by default. The parser exposes p95 as `latency_ms`. Compare repeated boots under the same conditions. A successful cross-build alone establishes no board measurements.
+Timing covers batch-one TFLM Invoke after ten warmups, before streaming. Firmware reports nearest-rank p50/p95/p99 in microseconds and invocations per elapsed second over 100 runs by default. The parser exposes p95 as `latency_ms`. Compare repeated boots under the same conditions. A successful cross-build alone establishes no board measurements.
 
 ## Record and replay an MPU-6050 stream
 

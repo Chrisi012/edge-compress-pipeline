@@ -24,11 +24,11 @@ Add limits to the existing `target` mapping. The first three are required in all
 
 | Target setting | Objective / measurement key | Default evidence |
 | --- | --- | --- |
-| `flash_budget_kb` | `flash_bytes` | Always caps the model file. Also caps the complete firmware image or engine plan when measured. |
+| `flash_budget_kb` | `flash_bytes` | Caps the model file, and the engine plan on GPU. ESP32 live firmware has a separate hard 256 KiB limit. |
 | `sram_budget_kb` | `sram_bytes` | Estimated live buffers, scratch, resident weights where applicable, and reserved bytes |
 | `arena_budget_kb` | `arena_bytes` | Peak live bytes plus available operator workspace as an arena or workspace proxy |
 | `model_budget_kb` | `model_bytes` | Additional file cap. The stricter file limit applies. |
-| `firmware_flash_budget_kb` | `firmware_flash_bytes` | ESP32 application size from telemetry. Missing evidence blocks selection. |
+| `firmware_flash_budget_kb` | `firmware_flash_bytes` | Optional stricter ESP32 application cap. The effective limit never exceeds 262,144 bytes. A strict search requires the running image. |
 | `mac_budget` | `macs` | Structural convolution and classifier MACs per input |
 | `latency_budget_ms` | `latency_ms` | Unknown unless measured or a throughput parameter is supplied |
 | `energy_budget_mj` | `energy_mj` | Unknown unless measured or a per-MAC cost is supplied |
@@ -66,7 +66,7 @@ For ranking, the legacy `flash_bytes` objective means `model_bytes` across all c
 
 ## Runtime validation
 
-Host-only rankings are provisional, even with target latency telemetry. To score the deployed runtime, pass `--runtime-validation predictions.json --device-id DEVICE` to a sweep or configure `optimization.runtime_validation` and `optimization.device_id` for an ablation. Supply a JSON object with the following fields.
+Host-only rankings are provisional. The separate prediction file below supports legacy diagnostic rankings only. A v2 campaign already includes its own ordered predictions and rejects an additional prediction file. To score the deployed runtime, pass `--runtime-validation predictions.json --device-id DEVICE` to a sweep or configure `optimization.runtime_validation` and `optimization.device_id` for an ablation. Supply a JSON object with the following fields.
 
 | Field | Required contents |
 | --- | --- |
@@ -79,51 +79,39 @@ The scorer recomputes accuracy and Macro-F1 using local labels. Missing target r
 
 ## Re-score hardware results
 
-Predeclare `optimization.measurement_context` in the YAML used for collection and rescoring. Copy the seven string fields from the example `context` below, omitting `input_shape`. The pipeline derives the batch-one input layout from the dataset ([1,1,T,C] for TFLM or [1,C,H,W] for TensorRT). Use `esp32`, `esp32c3` or the exact Jetson CUDA device name and record the actual build or TensorRT version. Rotate `campaign_id` on any hardware, software, workload, protocol or environment change. Never backfill missing historical context.
+Use **edge-p95-v2** for physical decisions. Historical v1 resource rows remain useful for provisional diagnostics only. A populated template, standalone prediction file or boot-only log cannot authorize a strict winner.
 
-Pass the complete context object including `input_shape` as `--context context.json` to the telemetry or INT8 engine runner. Use `--device-id` consistently. The `edge-p95-v1` protocol uses batch-one warm inference P95, five warmups for the firmware and ten for TensorRT. Retain the full report including run count, other percentiles, precision and parity. Convert matching reports with `python -m deployment.measurements report.json --output board-results.json`. Only matching INT8 records qualify. The operator must verify declared clocks, power mode, build and source logs. Campaign IDs provide explicit invalidation, without cryptographic attestation or automatic expiry.
+1. Package the candidate with `python -m deployment.package --config PATH --output BUNDLE --for-measurement`. This includes the complete validation split in order. Keep the bundle private if dataset terms require it. Never distribute it with Git. Record the device ID, application or engine digest, clocks, power mode and source reports.
+2. Predeclare `optimization.measurement_context` with the following fields. Replace placeholders before collection. Pass the same object as JSON to the collector with the additional `input_shape` field. The optimizer independently derives [1,1,T,C] for ESP and [1,C,H,W] for vision.
 
-Each search writes `measurement_template.json` with the target, runtime, batch size and unique artifact digests. Copy it, set a specific `device_id`, remove unmeasured records and add positive numeric fields from the board. The following fixture illustrates the schema only.
-
-```json
-{
-  "target": "esp32",
-  "runtime": "tflm",
-  "device_id": "example-board-build-A",
-  "batch_size": 1,
-  "context": {
-    "hardware": "esp32",
-    "runtime_version": "example-tflm-build-A",
-    "precision": "int8",
-    "input_shape": [1, 1, 128, 6],
-    "power_mode": "example-fixed",
-    "clocks": "example-160MHz",
-    "protocol": "edge-p95-v1",
-    "campaign_id": "example-run-01"
-  },
-  "records": [
-    {
-      "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "flash_bytes": 16000,
-      "sram_bytes": 32000,
-      "arena_bytes": 16000,
-      "latency_ms": 4.1,
-      "energy_mj": 0.8
-    }
-  ]
-}
+```yaml
+optimization:
+  require_measured: true
+  device_id: example-board-build-A
+  measurement_context:
+    protocol: edge-p95-v2
+    hardware: esp32c3
+    runtime_version: "1.4.4"
+    precision: int8
+    clocks: "<verified setting>"
+    power_mode: "<verified setting>"
+    campaign_id: "<unique run ID>"
+    build_sha256: "<sdkconfig_sha256 from build/acceptance.json>"
 ```
 
-Use a consistent measurement protocol for all candidates. For example, record warm p95 latency per inference, peak total memory and integrated energy per input. Identify the board, firmware or engine build, clock and power mode in the device identifier. Supply the digest of the exported input binary used to build the deployment. The importer validates identity, field types, digest uniqueness and bounds. It cannot certify the origin of supplied measurements.
+3. Use the [live MCU collection procedure](../examples/esp32_imu/README.md#physical-validation-campaign) or [native Jetson procedure](../deployment/README.md). For Jetson use the exact CUDA device name and TensorRT version. Compute the build digest with `deployment.evidence.digest` over the planned builder dictionary using keys `version`, `workspace_limit_mib`, `tf32` (false), `fp16` (true), and `int8` (true). The runner reports this dictionary. Both collectors require the same device ID and campaign context on every graph. Rotate the campaign ID when hardware, clocks, software or protocol changes.
+4. Convert reports using `python -m deployment.measurements report.json --output board-results.json`. This retains the sealed raw evidence per graph. Import replays the measurements, validates numerical gates and joins the exact binary and graph to ordered validation inputs, labels and predictions. Accuracy and Macro-F1 are recomputed locally. Conflicting contexts, duplicates or missing target evidence block strict ranking. Hashes detect drift. Operators must verify source authenticity and actual power and clock settings.
+
+**Memory scopes.** Use the live tensor trace and its list of unknown scratch operators for estimation. The MCU cap applies to reserved arena capacity, with used bytes reported separately. The RAM check adds linked internal sections once to internal heap high water after task allocation. The latter includes stacks and queues. The arena already occupies static memory. This is a conservative high-water accounting rule, since heap-region minima need not coincide. Jetson checks the configured builder workspace ceiling separately from engine context requirements. The system-wide shared RAM sample maximum includes CPU and GPU activity. Never sum it with weights or context bytes. It is sensitive to background load and can miss short spikes. Keep continuous traces for detailed profiling.
 
 ```bash
 python -m eval.pareto_sweep --config configs/imu_esp32.yaml \
   --rescore artifacts/imu_esp32_v1/pareto_sweep.json \
   --measurements board-results.json --device-id example-board-build-A \
-  --latency-budget-ms 5 --energy-budget-mj 1 --require-measured
+  --require-measured
 ```
 
-Set `optimization.measurements` and `optimization.device_id` for the same behavior in the single-run pipeline. Strict mode requires measurements for all required physical fields, including file storage, total SRAM and arena. Without strict mode, partial records can be combined with estimates. Unmatched measurement digests are listed and excluded. `measured_minus_estimate` compares corresponding costs where available. Application and plan sizes remain distinct from model storage. Re-scoring checks the saved validation record and binary hash, then recomputes memory and ranks without retraining. Keep the candidate directories together with the original report.
+Set `optimization.measurements` and `optimization.device_id` for the same behavior in the single-run pipeline. Strict mode requires replayable resource and validation evidence for the same binary. A configured energy constraint additionally requires a synchronized trace. Jetson snapshots cannot supply it. Without strict mode, partial records can be combined with estimates. Unmatched measurement digests are listed and excluded. `measured_minus_estimate` compares corresponding costs where available. Application and plan sizes remain distinct from model storage. Re-scoring checks the saved validation record and binary hash, then recomputes memory and ranks without retraining. Keep the candidate directories together with the original report.
 
 ## Reports and diagnostics
 
