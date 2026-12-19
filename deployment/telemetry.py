@@ -50,7 +50,7 @@ def integrate(samples, start, elapsed, runs):
     return float(np.sum((p[:-1] + p[1:]) * 0.5 * np.diff(t)) / 1e6 / runs)
 
 
-def parse_log(text, digest, vectors):
+def _benchmark_row(text):
     rows = [
         json.JSONDecoder().raw_decode(line.split("EDGE_BENCH ", 1)[1])[0]
         for line in text.splitlines()
@@ -58,7 +58,28 @@ def parse_log(text, digest, vectors):
     ]
     if len(rows) != 1:
         raise ValueError("Expected exactly one complete benchmark")
-    row = rows[0]
+    return rows[0]
+
+
+def _possible_elapsed(row):
+    # The firmware sorts nonnegative, sequential Invoke durations and reports
+    # one-based nearest ranks. Each rank fixes a floor up to the next rank.
+    n = row["runs"]
+    ranks = [(q * n + 99) // 100 for q in (50, 95, 99)]
+    values = [row[f"p{q}_us"] for q in (50, 95, 99)]
+    minimum = 0
+    for i, rank in enumerate(ranks):
+        if i and rank == ranks[i - 1] and values[i] != values[i - 1]:
+            return False
+        end = ranks[i + 1] if i + 1 < len(ranks) else n + 1
+        minimum += (end - rank) * values[i]
+    # Time before p50 can round to zero. Tail outliers and loop overhead
+    # prevent an upper bound on the elapsed interval from these percentiles.
+    return row["elapsed_us"] >= minimum
+
+
+def parse_log(text, digest, vectors):
+    row = _benchmark_row(text)
     if (
         type(vectors) is not int
         or vectors < 2
@@ -91,7 +112,8 @@ def parse_log(text, digest, vectors):
         and 0 < row["arena_bytes"] <= row["arena_capacity"]
         and 0 < row["model_bytes"] <= row["flash_bytes"]
         and row["runs"] >= 10
-        and row["internal_heap_min_free"] <= row["internal_heap_total"]
+        and _possible_elapsed(row)
+        and 0 < row["internal_heap_min_free"] <= row["internal_heap_total"]
         and math.isclose(row["throughput_hz"], 1e6 * row["runs"] / row["elapsed_us"], abs_tol=0.001)
     ):
         raise ValueError("Inconsistent benchmark")
@@ -106,14 +128,21 @@ def stream_summary(text, build=None):
     """Summarize live windows separately from inference-only EDGE_BENCH."""
     rows = []
     memory = []
+    benchmark_memory = []
     for line in text.splitlines():
         if build and ("EDGE_MEMORY phase=stream " in line or "jitter_abs_mean_us=" in line):
             if ("EDGE_MEMORY phase=stream " in line) != (
                 len(rows) == len(memory) + 1
             ) or "=-" in line:
                 raise ValueError("Unpaired live telemetry")
-        if "EDGE_MEMORY phase=stream " in line:
-            memory.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
+        if "EDGE_MEMORY phase=stream " in line or (
+            build and "EDGE_MEMORY phase=benchmark " in line
+        ):
+            pairs = re.findall(r"(\w+)=(\d+)", line)
+            if len(dict(pairs)) != len(pairs) or "=-" in line:
+                raise ValueError("Invalid heap telemetry")
+            records = memory if "EDGE_MEMORY phase=stream " in line else benchmark_memory
+            records.append({k: int(v) for k, v in pairs})
         if "jitter_abs_mean_us=" in line:
             row = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
             required = {
@@ -160,16 +189,27 @@ def stream_summary(text, build=None):
             for i, row in enumerate(rows)
         ):
             raise ValueError("Insufficient or discontinuous live stream")
-        if any(
-            not (
-                0 < m["acquisition_stack"] <= 4096
-                and 0 < m["stack_watermark"] <= 8192
+        # The same two tasks and internal heap survive the timed and live phases.
+        # Minimum free bytes and stack high-water marks cannot recover in one boot.
+        bench = _benchmark_row(text)
+        if len(benchmark_memory) > 1:
+            raise ValueError("Duplicate benchmark heap telemetry")
+        previous = {
+            "min_free_internal": bench["internal_heap_min_free"],
+            "acquisition_stack": 4096,
+            "stack_watermark": 8192,
+        }
+        for m in benchmark_memory + memory:
+            if not (
+                m["heap_total"] == bench["internal_heap_total"]
+                and 0 < m["acquisition_stack"] <= previous["acquisition_stack"]
+                and 0 < m["stack_watermark"] <= previous["stack_watermark"]
+                and m["min_free_internal"] <= previous["min_free_internal"]
                 and 0 < m["min_free_internal"] <= m["free_internal"] <= m["heap_total"]
                 and 0 < m["largest_block"] <= m["free_internal"]
-            )
-            for m in memory
-        ):
-            raise ValueError("Invalid task or heap telemetry")
+            ):
+                raise ValueError("Invalid task or heap telemetry")
+            previous = m
         extra = dict(
             min_acquisition_stack=min(m["acquisition_stack"] for m in memory),
             peak_sampled_heap_bytes=max(m["heap_total"] - m["free_internal"] for m in memory),
@@ -204,6 +244,7 @@ def capture_evidence(text, build):
                 "Golden index=",
                 "EDGE_PRED ",
                 "EDGE_BENCH ",
+                "EDGE_MEMORY phase=benchmark ",
                 "EDGE_MEMORY phase=stream ",
                 "jitter_abs_mean_us=",
             )

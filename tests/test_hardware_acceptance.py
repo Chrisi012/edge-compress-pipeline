@@ -234,6 +234,112 @@ def test_complete_campaign_qualifies_only_matching_target(tmp_path, esp):
         read_measurements(cfg)
 
 
+def assert_campaign_rejected(tmp_path, cfg, bundle, res, report, reason):
+    # Re-seal the synthetic capture. Rejection must come from replay, not a stale hash.
+    sealed = seal(report)
+    with pytest.raises(ValueError, match=reason):
+        campaign([sealed])
+    # Even a preassembled file must fail at consumption, before ranking.
+    doc = {k: report[k] for k in ("target", "runtime", "device_id", "context", "batch_size")}
+    doc["records"] = [dict(report=sealed)]
+    (tmp_path / "records.json").write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match=reason):
+        read_measurements(cfg)
+    host = dict(
+        accuracy=1.0,
+        macro_f1=1.0,
+        samples=2,
+        split="val",
+        provisional=True,
+        runtime="litert_cpu" if report["runtime"] == "tflm" else "onnxruntime_cpu",
+    )
+    with pytest.raises(ValueError, match=reason):
+        runtime_score(cfg, bundle, GRAPH, host)
+
+    # Discarding rejected evidence must not permit promotion via a host fallback.
+    del cfg["optimization"]["measurements"]
+    values = read_measurements(cfg)
+    val = runtime_score(cfg, bundle, GRAPH, host)
+    point = dict(id="invalid", resources=res, validation=val)
+    assert not qualified(cfg, dict(compliance=assess(cfg, res, values)), val, 2)
+    result = rank_candidates([point], cfg, values)
+    assert result["outcome"] == "no_feasible_solution" and result["fronts"] == []
+    assert point["rank"] is None and point["compliance"]["status"] == "unverified"
+
+
+def change_benchmark(report, **changes):
+    raw = report["capture"].split("EDGE_BENCH ")[1].splitlines()[0]
+    row = {**json.loads(raw), **changes}
+    row["throughput_hz"] = round(1e6 * row["runs"] / row["elapsed_us"], 3)
+    report["capture"] = report["capture"].replace(raw, json.dumps(row))
+    report["benchmark"] = dict(
+        row,
+        latency_ms=row["p95_us"] / 1000,
+        internal_heap_high_water_bytes=row["internal_heap_total"] - row["internal_heap_min_free"],
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param(dict(elapsed_us=200), id="impossible-timing"),
+        pytest.param(dict(internal_heap_min_free=0), id="zero-min-heap"),
+        pytest.param(dict(internal_heap_total=11000), id="changed-capacity"),
+        pytest.param(dict(internal_heap_min_free=6000), id="rising-minimum"),
+    ],
+)
+def test_reject_inconsistent_benchmark(tmp_path, changes):
+    cfg, bundle, res, report = evidence(True, tmp_path)
+    change_benchmark(report, **changes)
+    if "elapsed_us" in changes or changes.get("internal_heap_min_free") == 0:
+        with pytest.raises(ValueError, match="benchmark"):
+            parse_log(report["capture"], GRAPH, 2)
+    assert_campaign_rejected(tmp_path, cfg, bundle, res, report, "benchmark|heap")
+
+
+@pytest.mark.parametrize("runs, p99, minimum", [(100, 200, 6440), (11, 160, 760)])
+def test_nearest_rank_elapsed_boundary(runs, p99, minimum):
+    # 100 runs: ranks 50, 95, 99. 11 runs: ranks 6, 11, 11.
+    report, _ = mcu()
+    for elapsed in (minimum, 50000):
+        change_benchmark(report, runs=runs, p99_us=p99, elapsed_us=elapsed)
+        assert parse_log(report["capture"], GRAPH, 2) == report["benchmark"]
+    change_benchmark(report, elapsed_us=minimum - 1)
+    with pytest.raises(ValueError, match="benchmark"):
+        parse_log(report["capture"], GRAPH, 2)
+
+
+def test_coincident_ranks_and_memory_history(tmp_path):
+    cfg, bundle, res, report = evidence(True, tmp_path)
+    change_benchmark(report, runs=11)
+    assert_campaign_rejected(tmp_path, cfg, bundle, res, report, "benchmark")
+
+
+@pytest.mark.parametrize(
+    "field", ["min_free_internal=7000", "stack_watermark=2048", "acquisition_stack=1024"]
+)
+def test_memory_watermarks_cannot_recover(field):
+    report, _ = mcu()
+    capture = report["capture"].replace(field, field.split("=")[0] + "=1", 1)
+    with pytest.raises(ValueError, match="heap"):
+        stream_summary(capture, report["build"])
+
+
+def test_live_memory_consistent_with_benchmark_snapshot(tmp_path):
+    cfg, bundle, res, report = evidence(True, tmp_path)
+    marker = "class=walk seq=128"
+    snapshot = (
+        "EDGE_MEMORY phase=benchmark free_internal=9000 min_free_internal=8500 "
+        "heap_total=10000 largest_block=6000 stack_watermark=2100 acquisition_stack=1100\n"
+    )
+    report["capture"] = report["capture"].replace(marker, snapshot + marker)
+    campaign([seal(report)])
+    report["capture"] = report["capture"].replace(
+        "min_free_internal=8500", "min_free_internal=6000"
+    )
+    assert_campaign_rejected(tmp_path, cfg, bundle, res, report, "heap")
+
+
 def test_live_cap_independent_of_model_and_no_energy_estimate_in_strict_mode(tmp_path):
     cfg, _, res, _ = evidence(True, tmp_path)
     cfg["target"].update(flash_budget_kb=1024, firmware_flash_budget_kb=512)
