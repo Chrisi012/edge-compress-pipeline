@@ -103,9 +103,9 @@ The [ablation plot](assets/ablation_eurosat.png) shows held-out metrics and foot
 
 ### Prospective analysis and evidence
 
-Use a fresh output directory for each study. Before training, archive the configuration, seed panel and rationale for any practical margins. The runner writes `analysis_plan.json` before loading data. The analysis plan and per-seed evidence are checked on resume. Archive the plan externally if independent evidence of registration time is needed.
+Use a fresh output directory for each study. Before training, archive the configuration, seed panel and rationale for any practical margins. Run `eval.run_ablation` with `--plan-only` first. The runner fingerprints the loaded splits and writes `analysis_plan.json` before training or scoring. Register the printed SHA-256 and plan externally with the study rationale. Repeat the command with `--resume --expected-plan-sha256 <digest>` in place of `--plan-only`. The digest binds effective seeds and order, arms, model, stage settings, deployment and ranking, observer implementations, split and preprocessing identities, backend, source and dependency fingerprints, endpoints, margins, alpha and bootstrap design. Changes require a fresh directory. A local file cannot prove registration time.
 
-Accuracy contrasts 1 and 5 above form the primary family. Other accuracy endpoints and all Macro-F1 endpoints form one exploratory family. Omitting scratch training removes contrasts 2, 3 and 6 before evaluation. Each family uses Holm-adjusted paired *t* tests at 0.05 and separately adjusted Wilcoxon sensitivity tests. A detected difference also requires at least five seeds and a paired 95% interval excluding zero. Only the primary tests support planned claims. See [inference and subject resampling](METHODOLOGY.md#62-paired-inference-on-a-fixed-split).
+Accuracy contrasts 1 and 5 above form the primary family. Other accuracy endpoints and all Macro-F1 endpoints form one exploratory family. Omitting scratch training removes contrasts 2, 3 and 6 before evaluation. For configured MinMax, contrast 5 uses PTQ MinMax and contrast 4 uses Histogram versus MinMax. Each family uses Holm-adjusted paired *t* tests at the prespecified alpha (at most 0.05) and separately adjusted Wilcoxon sensitivity tests. A detected difference also requires at least five seeds and a paired 95% interval excluding zero. Results remain descriptive (`claim_eligible=false`). Claims informed by previous test outcomes require an externally registered study on untouched confirmation data. New training seeds or perturbation draws on previously inspected data cannot satisfy this requirement. See [inference and subject resampling](METHODOLOGY.md#62-paired-inference-on-a-fixed-split).
 
 Leave `research.margins_pp` absent unless a practical limit is justified in advance. The following example illustrates syntax only. Its values carry no recommendation or empirical claim.
 
@@ -128,7 +128,7 @@ Historical five-seed summaries predate these rules. Corrected numerical results 
 
 ## 5. Robustness Perturbation Schedules (`eval/robustness.py`)
 
-Perturbations are injected into raw unstandardized held-out test inputs prior to frozen train-split standardization, averaged across all 5 seeds:
+Perturb raw inputs and reapply the frozen training transform. Default to validation and reserve test scoring for a qualified, frozen study. These severity levels are simulated assumptions. Report means, worst scheduled cells and per-family results using the [window and draw weights](METHODOLOGY.md#prospective-simulations).
 
 ### IMU Sensor Perturbations (`esp32`)
 | Perturbation | Physical Mechanism | Severities |
@@ -146,7 +146,7 @@ Perturbations are injected into raw unstandardized held-out test inputs prior to
 | `brightness_shift` | Solar irradiance / exposure offset | `0.05`, `0.12`, `0.22` |
 | `contrast_haze` | Atmospheric scattering / haze attenuation | `0.15`, `0.35`, `0.55` |
 | `gamma_shift` | Sensor tone-curve nonlinearity ($\gamma$) | `0.70`, `1.40`, `1.90` |
-| `radiometric_noise` | Optical readout / shot Gaussian noise ($\sigma$) | `0.02`, `0.05`, `0.10` |
+| `radiometric_noise` | Additive Gaussian noise in unit RGB ($\sigma$) | `0.02`, `0.05`, `0.10` |
 | `channel_gain` | Spectral band white-balance gain mismatch ($\pm \epsilon$) | `0.08`, `0.18`, `0.30` |
 | `hot_pixels` | Defective / cosmic-ray impulse pixels (fraction) | `0.002`, `0.010`, `0.025` |
 
@@ -184,27 +184,27 @@ Use separate directories for the corrected studies to preserve the original repo
 # 2. UCI-HAR 5-seed ablation + robustness (resumable per-seed)
 .venv/bin/python -m eval.run_ablation \
   --config configs/research/imu_esp32_uci_har_research.yaml \
-  --output-dir artifacts/uci_har_paired_v1 --resume \
-  --plot-out artifacts/uci_har_paired_v1/ablation.png
+  --output-dir artifacts/uci_har_paired_v2 --resume \
+  --plot-out artifacts/uci_har_paired_v2/ablation.png
 
 .venv/bin/python -m eval.robustness \
-  --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 \
+  --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 --confirmation-seeds 6101 6102 \
   --config configs/research/imu_esp32_uci_har_research.yaml \
-  --experiment-dirs artifacts/uci_har_paired_v1/ablation_runs/seed_{42,123,456,789,999} \
-  --output-dir artifacts/uci_har_paired_v1 \
-  --plot-out artifacts/uci_har_paired_v1/robustness.png
+  --experiment-dirs artifacts/uci_har_paired_v2/ablation_runs/seed_{42,123,456,789,999} \
+  --output-dir artifacts/uci_har_paired_v2 \
+  --plot-out artifacts/uci_har_paired_v2/robustness.png
 
 # 3. EuroSAT RGB 5-seed ablation + robustness (resumable per-seed; uses CUDA automatically when available)
 .venv/bin/python -m eval.run_ablation \
   --config configs/research/gpu_sbc_eurosat_research.yaml \
-  --output-dir artifacts/eurosat_paired_v1 --resume \
-  --plot-out artifacts/eurosat_paired_v1/ablation.png
+  --output-dir artifacts/eurosat_paired_v2 --resume \
+  --plot-out artifacts/eurosat_paired_v2/ablation.png
 
 .venv/bin/python -m eval.robustness \
-  --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 \
+  --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 --confirmation-seeds 6101 6102 \
   --config configs/research/gpu_sbc_eurosat_research.yaml \
-  --experiment-dirs artifacts/eurosat_paired_v1/ablation_runs/seed_{42,123,456,789,999} \
-  --output-dir artifacts/eurosat_paired_v1 \
+  --experiment-dirs artifacts/eurosat_paired_v2/ablation_runs/seed_{42,123,456,789,999} \
+  --output-dir artifacts/eurosat_paired_v2 \
   --max-samples 1000 \
-  --plot-out artifacts/eurosat_paired_v1/robustness.png
+  --plot-out artifacts/eurosat_paired_v2/robustness.png
 ```
