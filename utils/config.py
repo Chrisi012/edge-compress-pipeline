@@ -828,6 +828,9 @@ def validate_config(cfg: dict[str, Any], *, search: bool = False) -> None:
     if research is not None:
         if not isinstance(research, dict):
             raise ValueError("research must be a mapping when provided")
+        alpha = research.get("alpha", 0.05)
+        if not _is_finite_number(alpha) or not 0 < alpha <= 0.05:
+            raise ValueError("research.alpha must be in (0, 0.05]")
         if "seeds" in research:
             r_seeds = research["seeds"]
             if (

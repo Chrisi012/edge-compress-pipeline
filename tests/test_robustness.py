@@ -132,10 +132,19 @@ def test_robustness_suite_end_to_end_esp32_and_gpu_sbc(tmp_path: Path) -> None:
         plot_path=gpu_plot,
         max_samples=12,
         perturbation_seeds=[4, 9],
+        confirmation_seeds=[17, 26],
     )
     assert gpu_plot.is_file() and gpu_plot.stat().st_size > 5_000
     assert {"FP32 Base", "ONNX FP16 (ORT)", "ONNX INT8 QDQ (ORT)"} <= set(gpu_rep["models"])
 
+    panel = gpu_rep["confirmation"]
+    assert panel["perturbation_seeds"] == [17, 26]
+    for name in gpu_rep["models"]:
+        for run in (panel, gpu_rep):
+            summary = run["overall_summary"][name]
+            assert summary["worst_macro_f1_pct"] == min(
+                row["models"][name]["macro_f1_pct"]["mean"] for row in run["results"][1:])
+            assert set(summary["families"]) == {"brightness_shift", "contrast_haze"}
     assert gpu_rep["split"] == "val" and gpu_rep["num_test_samples"] is None
     assert gpu_rep["samples"] == 10 and len(set(gpu_rep["sample_indices"])) == 10
     assert min(gpu_rep["class_counts"]) >= 1
@@ -167,3 +176,33 @@ def test_sampling_is_stratified_and_spreads_windows_over_subjects():
     assert not np.array_equal(ids, stratified_indices(y, 16, 186, subjects))
     with pytest.raises(ValueError):
         stratified_indices(y, 1, 0)
+
+
+def imu(kind, severity, seed=2):
+    return apply_imu_perturbation(np.ones((8, 6, 32), np.float32), kind, severity,
+                                  channel_std=np.ones(6), seed=seed)
+
+
+def test_missing_prefix_never_propagates_unobserved_first_value():
+    assert np.all(imu("sample_dropout", 0.5)[0, :, :2] == 0)
+    assert np.all(imu("sample_dropout", 1) == 0)
+
+
+def test_spikes_nested_for_every_window():
+    low, high = (imu("transient_spikes", n) - 1 for n in (1, 6))
+    np.testing.assert_array_equal(low[low != 0], high[low != 0])
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("unknown", 0), ("sample_dropout", 1.01), ("axis_scale", -0.02),
+    ("transient_spikes", 1.4), ("bias_drift", float("nan")), ("clean", 1),
+])
+def test_bad_imu_severity(kind, value):
+    with pytest.raises(ValueError):
+        imu(kind, value)
+
+
+def test_bad_vision_severity():
+    for kind, value in [("translation", 1.9), ("hot_pixels", 2), ("radiometric_noise", -1)]:
+        with pytest.raises(ValueError):
+            apply_vision_perturbation(np.ones((1,3,4,4)),kind,value)

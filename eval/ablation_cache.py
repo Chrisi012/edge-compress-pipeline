@@ -12,7 +12,7 @@ from stages.export.integrity import expected_export_filenames
 from utils.artifacts import _digest, _run_manifest, atomic_write_json, file_sha256
 from utils.training import resolve_device
 
-SCHEMA = 5
+SCHEMA = 6
 
 
 def _versions():

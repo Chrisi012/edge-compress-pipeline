@@ -33,6 +33,25 @@ python -m eval.adaptive --config configs/ci/gpu_sbc_ci.yaml --output artifacts/s
 
 Use fresh output directories. `plan.json` fixes the search and validation probes. `screen.json` records every candidate, stress scores, timings, estimated costs and failures. Exit 2 with `no_feasible_solution` indicates no eligible export. The [methodology](METHODOLOGY.md#adaptive-screen) explains the unequal budgets.
 
+### Paired-draw validation audit
+
+The bounded `adaptive-v2` CPU runs used the two CI configurations above in WSL Ubuntu with two threads. Each screen trained a shared teacher, 20 recovery candidates and one QAT continuation for 44 training epochs in total. Each compared three PTQ methods with QAT. Each evaluated ten augmentation pairs at matched model compute. The following percentages are validation Macro-F1 on the same 40 windows or images. Fresh and shifted draws were evaluated after ranking.
+
+| Host graph | Clean | Selection stresses | Fresh draws | Shifted panel | Outcome |
+|---|---:|---:|---:|---:|---|
+| IMU LiteRT QAT | 75.11 | 74.21 | 72.47 | 66.78 | Provisional, estimated feasible |
+| Vision ORT signed QAT | 52.80 | 42.07 | 45.24 | 35.03 | Diagnostic only, recovery failed |
+
+- The IMU augmented pruned CE parent exceeded its matched plain CE control by 0.017 pp on the ranking draws. They tied on fresh draws. The gap offers little evidence for adding augmentation.
+- Every vision recovery missed at least one clean floor. The smallest maximum loss was 10.00 pp against the allowed 0.50 pp. The highest stress recovery used augmented pruning and KD (α = 0.5, T = 2). Its difference from its matched plain control changed from +1.70 pp to −0.26 pp on fresh draws. FP16 passed its diagnostic on this parent. Even though the downstream QAT graph cleared both clean floors, recovery failure still required abstention.
+- Estimated training costs across the entire search were 4.859 and 16.713 GFLOPs for IMU and vision. Training stages took 2.18 and 1.50 s, searches through ranking took 3.84 and 2.81 s, and total elapsed times including confirmation were 4.27 and 3.39 s. Timings are local observations with concurrent validation jobs. These single-seed comparisons cannot establish causal gains or device performance.
+
+The validation plan SHA-256 prefixes were `6df0661dbc29` and `79f75fdbeca8`. The QAT graph prefixes were `e1d074ad8285` and `5bcc6b00c811` respectively. The screen checks only the configured INT8 graph and any required compact source. Its partial inventory cannot stand in for the full deployment package. Standard Stage 4 still requires all configured artifacts.
+
+### Historical single-draw screen
+
+The following rows and FP16 failure belong to the earlier screen. They predate the revised sampling, export and confirmation checks.
+
 | CI profile and runtime | Clean accuracy % | Clean Macro-F1 % | Mean stress Macro-F1 % | Estimated training GFLOPs |
 |---|---:|---:|---:|---:|
 | IMU base | 60 | 50 | 49.778 | 0.382 |

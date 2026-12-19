@@ -59,7 +59,7 @@ def test_margin_tests_respect_direction_bounds_sample_size_and_multiplicity():
         with pytest.raises(ValueError, match="margin"):
             test([1, 2], margin=invalid)
     narrow = test([-0.2, -0.1, 0, 0.1, 0.2])
-    assert narrow["established"] and -1 < narrow["lower_95"] < narrow["upper_95"] < 1
+    assert narrow["established"] and -1 < narrow["ci_low"] < narrow["ci_high"] < 1
     assert not test([-4, -2, 0, 2, 4])["established"]
     assert not test([-0.01, 0.01])["established"]
     gain = [1, 2, 3, 4, 5]

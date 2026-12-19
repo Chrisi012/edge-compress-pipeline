@@ -95,12 +95,19 @@ def paired_comparison(
         raise ValueError("Expected aligned, non-empty paired observations")
     if not 0 < alpha <= 0.05 or not 0.95 <= confidence < 1:
         raise ValueError("Require alpha <= 0.05 and confidence >= 0.95")
+    # Use one subtraction tolerance for the t statistic, signed ranks and margins.
+    # An absolute floor of four ulps at unity also covers scores close to zero.
+    if not np.isfinite(cand).all() or not np.isfinite(ref).all():
+        raise ValueError("Expected finite paired metrics")
+    scale = max(1.0, np.abs(cand).max(), np.abs(ref).max())
+    tolerance = float(4 * np.finfo(float).eps * scale)
     deltas = cand - ref
+    deltas[np.abs(deltas) <= tolerance] = 0.0
+    varied = np.ptp(deltas) > tolerance
+    if not varied:
+        deltas.fill(float(f"{deltas.mean():.12g}"))
     summary = summarize_metric(deltas, confidence=confidence)
     n = len(deltas)
-    # Differences between two large scores can contain subtraction roundoff.
-    scale = max(np.abs(cand).max(), np.abs(ref).max())
-    varied = np.ptp(deltas) > 4 * np.finfo(float).eps * scale
     t = p = dz = dz_lo = dz_hi = excludes = wilcoxon = None
     if varied and summary["std"]:
         dz = summary["mean"] / summary["std"]
@@ -111,11 +118,13 @@ def paired_comparison(
     else:
         summary.update(ci_low=None, ci_high=None, ci_half_width=None)
         if n > 1:
-            summary.update(std=0.0, mean=round(summary["mean"], 12))
+            summary.update(std=0.0, mean=float(deltas[0]))
     if n >= 5 and np.count_nonzero(deltas) >= 5:
         wilcoxon = float(stats.wilcoxon(deltas, zero_method="wilcox").pvalue)
     result = dict(
         n=n,
+        alpha=alpha,
+        zero_tolerance=tolerance,
         deltas=deltas.tolist(),
         mean_delta=summary["mean"],
         std_delta=summary["std"],
@@ -139,12 +148,14 @@ def paired_comparison(
 
 def adjust_comparisons(family):
     """Correct t tests and sensitivity tests separately, then update decisions."""
+    if len({r["alpha"] for r in family}) > 1:
+        raise ValueError("Mixed alpha within a Holm family")
     for key in ("t_pvalue", "wilcoxon_pvalue"):
         adjusted = holm_adjust([r[key] for r in family])
         for r, p in zip(family, adjusted, strict=True):
             r[key + "_adjusted"] = p
     for r in family:
-        r["evidence"] = _decision(r, 0.05)
+        r["evidence"] = _decision(r, r["alpha"])
 
 
 def validate_margin(margin_pp):
@@ -153,7 +164,8 @@ def validate_margin(margin_pp):
 
 
 def paired_margin_test(comparison, *, kind, margin_pp):
-    """Higher is better. Use TOST or a one-sided lower bound at alpha 0.05."""
+    """Higher is better. Report the pointwise interval dual to the planned test."""
+    alpha = comparison["alpha"]
     validate_margin(margin_pp)
     if kind not in ("equivalence", "non_inferiority"):
         raise ValueError("Unknown margin test")
@@ -162,8 +174,11 @@ def paired_margin_test(comparison, *, kind, margin_pp):
         kind=kind,
         margin_pp=margin_pp,
         n=n,
-        lower_95=None,
-        upper_95=None,
+        alpha=alpha,
+        ci_level=1 - (2 * alpha if kind == "equivalence" else alpha),
+        interval_type="two-sided" if kind == "equivalence" else "one-sided lower",
+        ci_low=None,
+        ci_high=None,
         p_lower=None,
         p_upper=None,
         pvalue=None,
@@ -174,12 +189,12 @@ def paired_margin_test(comparison, *, kind, margin_pp):
         return result
     mean = comparison["mean_delta"]
     se = sd / math.sqrt(n)
-    half = float(stats.t.ppf(0.95, n - 1) * se)
+    half = float(stats.t.isf(alpha, n - 1) * se)
     p = float(stats.t.sf((mean + margin_pp) / se, n - 1))
-    result.update(p_lower=p, lower_95=mean - half)
+    result.update(p_lower=p, ci_low=mean - half)
     if kind == "equivalence":
         upper = float(stats.t.cdf((mean - margin_pp) / se, n - 1))
-        result.update(p_upper=upper, upper_95=mean + half)
+        result.update(p_upper=upper, ci_high=mean + half)
         p = max(p, upper)
     result["pvalue"] = p
     adjust_margin_tests([result])
@@ -187,15 +202,17 @@ def paired_margin_test(comparison, *, kind, margin_pp):
 
 
 def adjust_margin_tests(tests):
+    if len({r["alpha"] for r in tests}) > 1:
+        raise ValueError("Mixed alpha within a Holm family")
     adjusted = holm_adjust([r["pvalue"] for r in tests])
     for r, p in zip(tests, adjusted, strict=True):
         r["pvalue_adjusted"] = p
         r["established"] = (
             r["n"] >= 5
             and p is not None
-            and p < 0.05
-            and r["lower_95"] > -r["margin_pp"]
-            and (r["upper_95"] is None or r["upper_95"] < r["margin_pp"])
+            and p < r["alpha"]
+            and r["ci_low"] > -r["margin_pp"]
+            and (r["ci_high"] is None or r["ci_high"] < r["margin_pp"])
         )
 
 

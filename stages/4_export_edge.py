@@ -64,6 +64,7 @@ from stages.export.integrity import (
 from stages.export.publication import INVENTORY, publish, recover
 from stages.export.quality import validation_probes as _validation_probes
 from utils.artifacts import StageArtifactManager, atomic_write_bytes, file_sha256
+from utils.hardware import deployment_name
 from utils.training import load_model_from_checkpoint
 
 _stage3 = importlib.import_module("stages.3_quantize_qat")
@@ -161,12 +162,20 @@ def run(
     data_bundle: Any | None = None,
     *,
     validation_only: bool = False,
+    screen_only: bool = False,
 ) -> dict[str, Any]:
     """Execute Stage 4 target-aware edge export (TFLM for ESP32 or ONNX for GPU SBC)."""
     stage_cfg = cfg["stages"]["export_edge"]
     metrics_name = str(stage_cfg["metrics_name"])
     enabled = bool(stage_cfg.get("enabled", True))
 
+    # Adaptive search uses disposable, fresh directories. Its partial inventory
+    # cannot qualify as a normal Stage 4 package or replace an existing one.
+    if screen_only and (not validation_only or not enabled or any(
+        artifact_mgr.artifact_path(name).exists()
+        for name in _all_possible_export_filenames(cfg) | {metrics_name, INVENTORY, "hardware_report.json"}
+    )):
+        raise ValueError("A screen requires validation-only export into a fresh directory")
     sample_split = "val"
     if not enabled:
         data_bundle = data_bundle or build_dataloaders(cfg)
@@ -226,6 +235,13 @@ def run(
     }
 
     expected_files = expected_export_filenames(cfg)
+    if screen_only:
+        selected = deployment_name(cfg)
+        # Compact serialization also requires its exact source graph to pass.
+        expected_files = {selected, selected.replace("_compact_", "_")}
+        if not expected_files <= expected_export_filenames(cfg):
+            raise ValueError("Screen deployment is disabled")
+        export_metrics["scope"] = "adaptive_validation_only"
     final_targets = {fname: artifact_mgr.artifact_path(fname) for fname in expected_files}
 
     # Stage all exported files inside an isolated temporary directory so any parity,
@@ -237,39 +253,24 @@ def run(
         if arch == "edge_vision_2d_cnn" or target_name == "gpu_sbc":
             if bool(stage_cfg.get("export_onnx", True)):
                 opset = int(stage_cfg.get("onnx_opset", 17))
-                fp32_folded_state = _resolve_fp32_folded_state(
-                    cfg=cfg,
-                    artifact_mgr=artifact_mgr,
-                    checkpoint=ckpt,
-                )
-                tmp_fp32 = tmp_dir / "model_fp32.onnx"
-                export_metrics["onnx_fp32"] = export_vision_fp_onnx(
-                    arch_config=arch_config,
-                    folded_state=fp32_folded_state,
-                    onnx_path=tmp_fp32,
-                    fp16=False,
-                    opset_version=opset,
-                    eval_inputs=eval_inputs,
-                    eval_labels=eval_labels,
-                    seed=seed,
-                    thresholds=thresholds,
-                )
-                staged_files.append((tmp_fp32, final_targets["model_fp32.onnx"]))
-
-                if bool(stage_cfg.get("export_onnx_fp16", True)):
-                    tmp_fp16 = tmp_dir / "model_fp16.onnx"
-                    export_metrics["onnx_fp16"] = export_vision_fp_onnx(
-                        arch_config=arch_config,
-                        folded_state=fp32_folded_state,
-                        onnx_path=tmp_fp16,
-                        fp16=True,
-                        opset_version=opset,
-                        eval_inputs=eval_inputs,
-                        eval_labels=eval_labels,
-                        seed=seed,
-                        thresholds=thresholds,
-                    )
-                    staged_files.append((tmp_fp16, final_targets["model_fp16.onnx"]))
+                if not screen_only:
+                    fp32_folded_state = _resolve_fp32_folded_state(cfg, artifact_mgr, ckpt)
+                    for precision in ("fp32", "fp16"):
+                        dest = tmp_dir / f"model_{precision}.onnx"
+                        if dest.name not in expected_files:
+                            continue
+                        export_metrics[f"onnx_{precision}"] = export_vision_fp_onnx(
+                            arch_config=arch_config,
+                            folded_state=fp32_folded_state,
+                            onnx_path=dest,
+                            fp16=precision == "fp16",
+                            opset_version=opset,
+                            eval_inputs=eval_inputs,
+                            eval_labels=eval_labels,
+                            seed=seed,
+                            thresholds=thresholds,
+                        )
+                        staged_files.append((dest, final_targets[dest.name]))
 
                 for signed, mode, key in (
                     (False, "qdq", "onnx_int8_qdq"),
@@ -280,6 +281,8 @@ def run(
                         continue
                     for compact in (False, True):
                         dest = tmp_dir / f"model_int8_compact_{mode}.onnx" if compact else original
+                        if dest.name not in expected_files:
+                            continue
                         info = export_vision_qdq_onnx(
                             arch_config=arch_config, folded_state=folded_state,
                             quant_params=quant_params, onnx_path=dest, opset_version=opset,
@@ -289,7 +292,8 @@ def run(
                         )
                         export_metrics[f"onnx_compact_{mode}" if compact else key] = info
                         staged_files.append((dest, final_targets[dest.name]))
-                export_metrics["onnx"] = export_metrics["onnx_int8_qdq"]
+                if not screen_only:
+                    export_metrics["onnx"] = export_metrics["onnx_int8_qdq"]
 
             logger.info(
                 "[Stage 4] GPU/SBC export complete | FP32 ONNX=%.2f KB | FP16 ONNX=%.2f KB | INT8 QDQ ONNX=%.2f KB (TFLite/C-array skipped)",
@@ -298,7 +302,7 @@ def run(
                 export_metrics.get("onnx_int8_qdq", {}).get("onnx_size_kb", 0.0),
             )
         else:
-            if bool(stage_cfg.get("export_onnx", True)):
+            if "model.onnx" in expected_files:
                 tmp_onnx = tmp_dir / "model.onnx"
                 onnx_info = export_onnx_qdq(
                     arch_config=arch_config,
@@ -386,7 +390,7 @@ def run(
                         tfl_entry[key] = tfl_parity[key]
                 export_metrics["tflite"] = tfl_entry
 
-            if bool(stage_cfg.get("generate_c_array", True)):
+            if not screen_only and bool(stage_cfg.get("generate_c_array", True)):
                 assert tflite_bytes is not None
                 hdr_name = str(stage_cfg.get("c_header_name", "model_data.h"))
                 src_name = str(stage_cfg.get("c_source_name", "model_data.cc"))
@@ -453,7 +457,7 @@ def run(
         export_metrics["artifact_sha256"] = {
             staged.name: file_sha256(staged) for staged, _ in staged_files
         }
-        if "onnx_int8_qdq" in export_metrics or "tflite" in export_metrics:
+        if screen_only or "onnx_int8_qdq" in export_metrics or "tflite" in export_metrics:
             hardware = evaluate_deployment(cfg, tmp_dir, export_metrics, data_bundle.input_shape, checkpoint=ckpt)
             export_metrics["hardware"] = hardware
             if (not validation_only and target_name == "gpu_sbc"
