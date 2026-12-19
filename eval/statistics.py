@@ -97,6 +97,8 @@ def paired_comparison(
         raise ValueError("Require alpha <= 0.05 and confidence >= 0.95")
     # Use one subtraction tolerance for the t statistic, signed ranks and margins.
     # An absolute floor of four ulps at unity also covers scores close to zero.
+    if not np.isfinite(cand).all() or not np.isfinite(ref).all():
+        raise ValueError("Expected finite paired metrics")
     scale = max(1.0, np.abs(cand).max(), np.abs(ref).max())
     tolerance = float(4 * np.finfo(float).eps * scale)
     deltas = cand - ref
@@ -146,6 +148,8 @@ def paired_comparison(
 
 def adjust_comparisons(family):
     """Correct t tests and sensitivity tests separately, then update decisions."""
+    if len({r["alpha"] for r in family}) > 1:
+        raise ValueError("Mixed alpha within a Holm family")
     for key in ("t_pvalue", "wilcoxon_pvalue"):
         adjusted = holm_adjust([r[key] for r in family])
         for r, p in zip(family, adjusted, strict=True):
@@ -185,7 +189,7 @@ def paired_margin_test(comparison, *, kind, margin_pp):
         return result
     mean = comparison["mean_delta"]
     se = sd / math.sqrt(n)
-    half = float(stats.t.ppf(1 - alpha, n - 1) * se)
+    half = float(stats.t.isf(alpha, n - 1) * se)
     p = float(stats.t.sf((mean + margin_pp) / se, n - 1))
     result.update(p_lower=p, ci_low=mean - half)
     if kind == "equivalence":
@@ -198,6 +202,8 @@ def paired_margin_test(comparison, *, kind, margin_pp):
 
 
 def adjust_margin_tests(tests):
+    if len({r["alpha"] for r in tests}) > 1:
+        raise ValueError("Mixed alpha within a Holm family")
     adjusted = holm_adjust([r["pvalue"] for r in tests])
     for r, p in zip(tests, adjusted, strict=True):
         r["pvalue_adjusted"] = p

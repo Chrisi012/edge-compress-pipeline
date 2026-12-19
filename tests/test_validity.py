@@ -11,6 +11,10 @@ def test_strict_alpha_survives_holm():
     assert 0.01 < result["t_pvalue"] < 0.05
     adjust_comparisons([result])
     assert result["evidence"].startswith("inconclusive")
+    with pytest.raises(ValueError, match="Mixed alpha"):
+        adjust_comparisons([result, paired_comparison([1, 2], [0, 0])])
+    with pytest.raises(ValueError, match="finite"):
+        paired_comparison([np.inf], [1])
 
 
 def test_margin_confidence_matches_test():
