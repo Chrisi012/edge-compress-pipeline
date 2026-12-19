@@ -18,6 +18,7 @@ BUDGETS = {
     "energy_mj": ("energy_budget_mj", 1),
 }
 RUNTIME = {"sram_bytes", "arena_bytes", "latency_ms", "energy_mj", "flash_bytes"}
+LIVE_FLASH_LIMIT = 256 * 1024
 DEFAULT_OBJECTIVES = ["macs", "model_bytes", "sram_bytes"]
 
 
@@ -104,23 +105,46 @@ def measurement_context(cfg):
     context = cfg.get("optimization", {}).get("measurement_context")
     ds = cfg["dataset"]
     esp = cfg["target"]["name"] == "esp32"
-    shape = ([1, 1, ds["window_length"], ds["num_channels"]] if esp else
-             [1, ds["num_channels"], ds["image_size"], ds["image_size"]])
+    shape = (
+        [1, 1, ds["window_length"], ds["num_channels"]]
+        if esp
+        else [1, ds["num_channels"], ds["image_size"], ds["image_size"]]
+    )
     return validate_context(context, shape, esp)
 
 
 def validate_context(context, shape, esp):
-    if (not isinstance(shape, list) or len(shape) != 4 or shape[0] != 1
-            or any(type(dim) is not int or dim < 1 for dim in shape)
-            or (esp and shape[1] != 1) or (not esp and shape[2] != shape[3])):
+    if (
+        not isinstance(shape, list)
+        or len(shape) != 4
+        or shape[0] != 1
+        or any(type(dim) is not int or dim < 1 for dim in shape)
+        or (esp and shape[1] != 1)
+        or (not esp and shape[2] != shape[3])
+    ):
         raise ValueError("Invalid physical input_shape")
-    fields = {"hardware", "runtime_version", "precision", "power_mode", "clocks",
-              "protocol", "campaign_id"}
-    if (not isinstance(context, dict) or set(context) != fields
-            or any(not isinstance(value, str) or not value.strip() for value in context.values())
-            or context["precision"] != "int8" or context["protocol"] != "edge-p95-v1"
-            or (esp and context["hardware"] not in {"esp32", "esp32c3"})
-            or (not esp and not re.search(r"jetson|orin|xavier", context["hardware"], re.I))):
+    fields = {
+        "hardware",
+        "runtime_version",
+        "precision",
+        "power_mode",
+        "clocks",
+        "protocol",
+        "campaign_id",
+    }
+    if isinstance(context, dict) and context.get("protocol") == "edge-p95-v2":
+        fields.add("build_sha256")
+        if not re.fullmatch("[a-f0-9]{64}", str(context.get("build_sha256", ""))):
+            raise ValueError("Invalid build SHA-256")
+    if (
+        not isinstance(context, dict)
+        or set(context) != fields
+        or any(not isinstance(value, str) or not value.strip() for value in context.values())
+        or context["precision"] != "int8"
+        or context["protocol"] not in {"edge-p95-v1", "edge-p95-v2"}
+        or (esp and context["hardware"] not in {"esp32", "esp32c3"})
+        or (not esp and not re.search(r"jetson|orin|xavier", context["hardware"], re.I))
+    ):
         raise ValueError("Invalid or missing physical measurement_context")
     return dict(context, input_shape=shape)
 
@@ -148,11 +172,22 @@ def validate_campaign(doc: dict, target: dict, device_id: str, context: dict) ->
         or set(doc) != {*identity, "records"}
         or any(doc[k] != v for k, v in identity.items())
         or type(doc["batch_size"]) is not int
-        or not isinstance(doc["records"], list) or not doc["records"]
+        or not isinstance(doc["records"], list)
+        or not doc["records"]
     ):
         raise ValueError("Invalid hardware measurement identity or format")
     result = {}
     for row in doc["records"]:
+        if context["protocol"] == "edge-p95-v2":
+            from deployment.measurements import replay
+
+            if not isinstance(row, dict) or set(row) != {"report"}:
+                raise ValueError("Expected complete physical report")
+            key, metrics = replay(row["report"], identity)
+            if key in result:
+                raise ValueError("Invalid or duplicate artifact_sha256")
+            result[key] = metrics
+            continue
         if not isinstance(row, dict) or not isinstance(row.get("artifact_sha256"), str):
             raise ValueError("Invalid hardware measurement record")
         key = row["artifact_sha256"]
@@ -175,13 +210,27 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
     """Apply inclusive limits, with missing evidence blocking selection."""
     opt, target = cfg.get("optimization", {}), cfg["target"]
     measured = dict(measurements.get(resource["sha256"], {}))
-    if target["name"] == "esp32" and "flash_bytes" in measured:
+    proof = measured.pop("proof", None)
+    esp = target["name"] == "esp32"
+    strict = opt.get("require_measured", False)
+    contract = resource.get("acceptance")
+    if proof:
+        if (
+            not contract
+            or proof["graph_sha256"] != resource["sha256"]
+            or proof["model_bytes"] != resource["artifact_bytes"]
+            or proof["contract"] != {k: v for k, v in contract.items() if k != "classes"}
+            or proof.get("output_classes", contract["classes"]) != contract["classes"]
+            or any(p >= contract["classes"] for p in proof["predictions"])
+        ):
+            raise ValueError("Stale deployment or validation evidence")
+    if esp and "flash_bytes" in measured:
         # Legacy TFLM telemetry names the entire application image flash_bytes.
         measured["firmware_flash_bytes"] = measured["flash_bytes"]
     macs = resource["macs"]
     arena = resource["memory"]["peak_with_workspace_bytes"]
     resident = 0
-    if target["name"] == "gpu_sbc":
+    if not esp:
         resident = resource.get("weight_bytes_fp32") or resource["weight_bytes_int8_est"]
     reserved = opt.get("reserved_sram_bytes", 0)
     estimates = dict(
@@ -197,6 +246,12 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
         estimates["energy_mj"] = macs * opt["energy_nj_per_mac"] / 1e6
 
     values = {**estimates, **measured}
+    # A configured TensorRT workspace ceiling can bound the build. It is
+    # neither a TFLM arena nor an allocation to add to observed shared RAM.
+    if esp:
+        values["flash_bytes"] = resource["artifact_bytes"]
+    if not esp and proof:
+        values["arena_bytes"] = measured["workspace_limit_bytes"]
     # On a GPU, measured workspace alone does not include live activations.
     if "arena_bytes" in measured and "sram_bytes" not in measured:
         live = resource["memory"]["peak_activation_bytes"] if target["name"] == "gpu_sbc" else 0
@@ -209,6 +264,8 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
         raise ValueError("Measured flash cannot be smaller than the embedded FlatBuffer")
     required = {name for name, (key, _) in BUDGETS.items() if key in target}
     required.update(opt.get("objectives", DEFAULT_OBJECTIVES))
+    if esp and (strict or "firmware_flash_bytes" in measured):
+        required.add("firmware_flash_bytes")
     checks = {}
     for name, (key, unit) in BUDGETS.items():
         limit = target[key] * unit if key in target else None
@@ -216,6 +273,8 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
             # A measured plan must never exempt an oversized model file.
             limit = min(limit or math.inf, target["flash_budget_kb"] * 1024)
             required.add(name)
+        if name == "firmware_flash_bytes" and esp:
+            limit = min(limit or math.inf, LIVE_FLASH_LIMIT)
         value = values.get(name)
         source = (
             "measured"
@@ -228,13 +287,21 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
             if value is not None
             else "missing"
         )
+        if name == "flash_bytes" and esp:
+            source = "file_size"
+        if name == "arena_bytes" and proof:
+            source = "reserved_arena" if esp else "builder_workspace_limit"
         if name not in required:
             verdict = "unconstrained"
         elif value is None:
             verdict = "unknown"
         elif limit is not None and value > limit:
             verdict = "fail"
-        elif opt.get("require_measured") and name in RUNTIME and name not in measured:
+        elif (
+            strict
+            and name in RUNTIME
+            and (not proof or (name not in measured and name != "arena_bytes"))
+        ):
             verdict = "unknown"
         else:
             verdict = "pass"
@@ -246,23 +313,57 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
         else "unverified"
         if "unknown" in outcomes
         else "measured_feasible"
-        if required.intersection(RUNTIME) <= measured.keys()
+        if proof and required.intersection(RUNTIME) <= (measured.keys() | {"arena_bytes"})
         else "estimated_feasible"
     )
     return dict(
         model_bytes=resource["artifact_bytes"],
         firmware_flash_bytes=measured.get("firmware_flash_bytes"),
         engine_plan_bytes=measured.get("flash_bytes") if target["name"] == "gpu_sbc" else None,
-        measured_arena_bytes=measured.get("arena_bytes"),
+        live_tensor_bytes=resource["memory"].get("peak_activation_bytes"),
+        unknown_scratch_ops=resource["memory"].get("unknown_workspace_ops", []),
+        scratch_complete=not resource["memory"].get("unknown_workspace_ops", ["unspecified"]),
+        reserved_arena_bytes=measured.get("arena_bytes") if esp and proof else None,
+        measured_arena_bytes=measured.get("arena_used_bytes", measured.get("arena_bytes"))
+        if esp
+        else None,
+        builder_workspace_limit_bytes=measured.get("workspace_limit_bytes"),
+        engine_context_bytes=measured.get("context_bytes"),
+        binary_sha256=proof["binary_sha256"] if proof else None,
+        evidence_sha256=proof["evidence_sha256"] if proof else None,
+        ram_scope=("linked_plus_internal_heap_high_water" if esp else "system_ram_snapshot_max")
+        if proof
+        else None,
         measured_sram_bytes=measured.get("sram_bytes"),
         status=status,
         feasible=status in ("estimated_feasible", "measured_feasible"),
         checks=checks,
-        measurement_context=measurement_context(cfg) if measured and "measurements" in opt else None,
-        measured_minus_estimate={k: v-estimates[k] for k,v in measured.items()
-                                 if k in estimates and k != "flash_bytes"},
+        measurement_context=measurement_context(cfg)
+        if measured and "measurements" in opt
+        else None,
+        measured_minus_estimate={
+            k: v - estimates[k]
+            for k, v in measured.items()
+            if k in estimates and k not in ("flash_bytes", "arena_bytes")
+        },
         estimates=estimates,
         measured=measured,
+    )
+
+
+def matching_validation(cfg, compliance, val):
+    """Physical resource and prediction records must come from the very same binary."""
+    if compliance.get("status") != "measured_feasible":
+        return not cfg.get("optimization", {}).get("require_measured")
+    return (
+        val.get("provisional") is False
+        and val.get("runtime") == cfg["target"]["runtime"]
+        and val.get("split") == "val"
+        and bool(val.get("binary_sha256"))
+        and val.get("binary_sha256") == compliance.get("binary_sha256")
+        and val.get("evidence_sha256") == compliance.get("evidence_sha256")
+        and val.get("context") == compliance.get("measurement_context")
+        and val.get("device_id") == cfg.get("optimization", {}).get("device_id")
     )
 
 
@@ -278,8 +379,11 @@ def rank_candidates(points: list[dict], cfg: dict, measurements: dict) -> dict:
     for p in points:
         p["compliance"] = assess(cfg, p["resources"], measurements)
         val = p["validation"]
-        if (val.get("missing_target_evidence")
-                or val.get("host", val).get("runtime") == "eager_int8_proxy"):
+        if (
+            not matching_validation(cfg, p["compliance"], val)
+            or val.get("missing_target_evidence")
+            or val.get("host", val).get("runtime") == "eager_int8_proxy"
+        ):
             p["compliance"].update(feasible=False, reason="missing_runtime_validation")
             if p["compliance"]["status"] != "infeasible":
                 p["compliance"]["status"] = "unverified"

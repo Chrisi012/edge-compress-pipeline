@@ -18,7 +18,6 @@ from deployment.telemetry import energy_per_inference, parse_log
 from deployment.tensorrt_runner import parity, precision_report
 from run_pipeline import run_pipeline
 from utils.config import load_config
-from utils.hardware import read_measurements
 
 
 @pytest.fixture(params=["imu_esp32", "gpu_sbc"])
@@ -234,11 +233,9 @@ def test_telemetry_rejects_stale_incomplete_or_unverified():
     )
     from tests.test_hardware import BOUND
     report.update(context=dict(BOUND, hardware="esp32c3"), input_shape=BOUND["input_shape"])
-    assert campaign([report])["records"] == [
-        dict(artifact_sha256="a" * 64, latency_ms=0.16, arena_bytes=1000, flash_bytes=5000)
-    ]
-    with pytest.raises(ValueError, match="Mixed"):
-        campaign([report, {**report, "device_id": "other"}])
+    # A boot-only log has neither live memory nor an ordered target validation pass.
+    with pytest.raises(ValueError,match="v2"):
+        campaign([report])
     for change in (
         dict(numerical_parity=False),
         dict(vectors=1),
@@ -259,7 +256,10 @@ def test_precision_fallback_and_parity_require_evidence():
         "LayerType": "CaskConvolution",
         "Inputs": [{"Format/Datatype": "Row major linear FP16 format"}],
     }
-    assert precision_report([layer], "fp16")["verified_formats"]
+    assert not precision_report([layer], "fp16")["verified_formats"]
+    layer["Weights"] = {"Type": "Half"}
+    layer["Outputs"] = layer["Inputs"]
+    assert precision_report([layer],"fp16",{"conv":"Conv"})["verified_formats"]
     assert precision_report([layer], "int8")["fallback"] == ["conv"]
     assert not precision_report([], "fp16")["verified_formats"]
     assert not precision_report([{**layer, "Inputs": []}], "fp16")["verified_formats"]
@@ -291,7 +291,7 @@ def test_inspector_distinguishes_pooling_and_fused_gemm_from_qdq():
     report = precision_report(layers, "int8")
     assert report["fallback"] == ["avg", "classifier"]
     assert not report["verified_formats"]
-    assert precision_report(layers[-1:], "fp16")["verified_formats"]
+    assert not precision_report(layers[-1:], "fp16",{"/classifier/Gemm":"Gemm"})["verified_formats"]
     hidden = layer("kgen", "unspecified", "Int8")
     assert not precision_report([layers[0], hidden], "int8")["verified_formats"]
 
@@ -308,44 +308,12 @@ def test_preparation_layout_and_normalization():
         prepare(x.transpose(1, 2, 0), meta)
 
 
-def test_verified_gpu_campaign_matches_optimizer_contract(tmp_path):
-    report = dict(
-        device_id="test",
-        device="Jetson Orin fixture",
-        tensorrt="10",
-        target="gpu_sbc",
-        runtime="tensorrt",
-        batch_size=1,
-        mode="int8",
-        model_sha256="b" * 64,
-        plan_bytes=1000,
-        context_bytes=12,
-        latency=dict(p95_ms=1.2,p50_ms=1.0,p99_ms=1.4,warmup=10,runs=100,throughput_hz=800),
-        parity=dict(passed=True, samples=4, top1_matches=4, mismatches=[], out_of_tolerance=0),
-        precision=dict(verified_formats=True, fallback=[], layers=[dict(status="matched")]),
-    )
-    path = tmp_path / "measurements.json"
-    from tests.test_hardware import CONTEXT
-    context = dict(CONTEXT, hardware=report["device"], runtime_version="10")
-    report.update(input_shape=[1,3,32,32], context=dict(context, input_shape=[1,3,32,32]))
-    with pytest.raises(ValueError,match="Jetson"):
-        campaign([{**report, "device":"RTX 3050"}])
-    path.write_text(json.dumps(campaign([report])))
-    cfg = load_config("configs/gpu_sbc.yaml")
-    cfg["optimization"].update(device_id="test", measurements=str(path),measurement_context=context)
-    assert read_measurements(cfg) == {"b" * 64: {"flash_bytes": 1000, "latency_ms": 1.2}}
-    for change in (
-        dict(precision={"verified_formats": False}),
-        dict(parity={"passed": False}),
-        dict(parity=dict(report["parity"], top1_matches=3)),
-        dict(parity=dict(report["parity"], out_of_tolerance=1)),
-        dict(precision=dict(report["precision"], fallback=["pool"])),
-        dict(precision=dict(report["precision"], layers=[dict(status="unknown")])),
-    ):
-        with pytest.raises(ValueError, match="Verified"):
-            campaign([{**report, **change}])
-    with pytest.raises(ValueError, match="duplicate"):
-        campaign([report, report])
+def test_legacy_gpu_assertions_cannot_certify_a_plan():
+    from tests.test_hardware import BOUND
+    with pytest.raises(ValueError,match="v2"):
+        campaign([dict(target="gpu_sbc",runtime="tensorrt",device_id="fixture",
+                      context=dict(BOUND,hardware="Jetson Orin",input_shape=[1,3,32,32]),
+                      precision=dict(verified_formats=True),parity=dict(passed=True))])
 
 
 def test_live_latency_and_sensor_snapshots(tmp_path):

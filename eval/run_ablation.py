@@ -60,6 +60,7 @@ from utils.artifacts import (
     safe_load_checkpoint_payload,
 )
 from utils.config import load_config, validate_config
+from utils.hardware import matching_validation
 from utils.reproducibility import (
     make_loader,
     set_deterministic_seed,
@@ -688,8 +689,12 @@ def _run_single_seed_ablation(
             hardware = export_metrics["hardware"]
             path = q_mgr.experiment_dir / hardware["resources"]["filename"]
             q_val_diag = score_export(seed_cfg, data_bundle, path, split="val", eager=q_model)
-            if ((q_val_diag.get("missing_target_evidence") or q_val_diag["runtime"] == "eager_int8_proxy")
-                    and hardware["compliance"]["status"] != "infeasible"):
+            invalid_runtime = (
+                not matching_validation(seed_cfg, hardware["compliance"], q_val_diag)
+                or q_val_diag.get("missing_target_evidence")
+                or q_val_diag["runtime"] == "eager_int8_proxy"
+            )
+            if invalid_runtime and hardware["compliance"]["status"] != "infeasible":
                 hardware["compliance"].update(status="unverified", feasible=False,
                                               reason="missing_runtime_validation")
         t_exp = time.perf_counter() - t_exp0

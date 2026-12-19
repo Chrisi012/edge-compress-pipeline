@@ -291,7 +291,9 @@ def _finish(cfg, report, root, manager, plot_path):
                 100 * p["validation"]["macro_f1"],
                 p["macs"],
                 cell("model_bytes", 1024),
-                cell("flash_bytes", 1024) if checks["flash_bytes"]["source"] == "measured" else "—",
+                cell("firmware_flash_bytes" if cfg["target"]["name"] == "esp32" else "flash_bytes", 1024)
+                if p["compliance"].get("firmware_flash_bytes") or p["compliance"].get("engine_plan_bytes")
+                else "—",
                 cell("sram_bytes", 1024),
                 cell("arena_bytes", 1024),
                 cell("latency_ms"),

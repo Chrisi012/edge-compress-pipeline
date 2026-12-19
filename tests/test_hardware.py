@@ -126,8 +126,9 @@ def test_latency_energy_objectives_and_missing_evidence():
     cfg["optimization"]["require_measured"] = True
     assert rank_candidates([a, b], cfg, data)["selected_id"] is None
     data["b" * 64].update(flash_bytes=1024, sram_bytes=800, arena_bytes=700)
-    assert rank_candidates([a, b], cfg, data)["selected_id"] == "b"
-    assert b["compliance"]["status"] == "measured_feasible"
+    # Bare numbers and host scores lack binary-bound target validation.
+    assert rank_candidates([a, b], cfg, data)["selected_id"] is None
+    assert b["compliance"]["status"] == "unverified"
     assert b["compliance"]["checks"]["macs"]["source"] == "structural"
 
 
@@ -301,6 +302,8 @@ def test_model_limit_and_firmware_limit_are_independent():
     data["a" * 64]["flash_bytes"] = 2048
     assert assess(cfg, res, data)["feasible"]
     cfg["target"]["flash_budget_kb"] = 1
+    assert assess(cfg, res, data)["feasible"]  # Exact model and application limits.
+    cfg["target"]["flash_budget_kb"] = 0.99
     assert not assess(cfg, res, data)["feasible"]
     cfg["target"].update(flash_budget_kb=4, model_budget_kb=0.5)
     assert not assess(cfg, res, data)["feasible"]

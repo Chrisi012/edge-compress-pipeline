@@ -12,7 +12,7 @@ from eval.benchmark import (
     verify_tflite_litert,
 )
 from utils.artifacts import _digest, file_sha256, split_digest
-from utils.hardware import measurement_context
+from utils.hardware import measurement_context, read_measurements
 
 
 def score_export(cfg, bundle, path, *, split, manager=None, eager=None, frozen=None):
@@ -23,12 +23,19 @@ def score_export(cfg, bundle, path, *, split, manager=None, eager=None, frozen=N
         if not frozen:
             raise ValueError("Test scoring requires a frozen deployment")
         seed_dir = path.parent.parent
-        doc = json.loads((seed_dir.parent.parent/"validation_freeze.json").read_text(encoding="utf-8"))
+        doc = json.loads(
+            (seed_dir.parent.parent / "validation_freeze.json").read_text(encoding="utf-8")
+        )
         panel = doc["payload"]["panel"][seed_dir.name.removeprefix("seed_")]
         arm = panel["arms"][panel["winner"]]
-        if (doc["sha256"] != frozen or _digest(doc["payload"]) != frozen
-                or not arm["qualified"] or arm["folder"] != path.parent.name
-                or arm["filename"] != path.name or arm["sha256"] != file_sha256(path)):
+        if (
+            doc["sha256"] != frozen
+            or _digest(doc["payload"]) != frozen
+            or not arm["qualified"]
+            or arm["folder"] != path.parent.name
+            or arm["filename"] != path.name
+            or arm["sha256"] != file_sha256(path)
+        ):
             raise ValueError("Stale deployment winner")
     loader = bundle.val_loader if split == "val" else bundle.test_loader
     n = cfg["dataset"]["num_classes"]
@@ -74,19 +81,32 @@ def runtime_score(cfg, bundle, digest, host):
     """Use ordered predictions bound to the exact device, split and graph."""
     opt = cfg.get("optimization", {})
     source = opt.get("runtime_validation")
-    if not source:
+    proof = read_measurements(cfg).get(digest, {}).get("proof")
+    if not source and not proof:
+        if opt.get("require_measured"):
+            return {**host, "host": host, "missing_target_evidence": True}
         return host
     target = cfg["target"]
     dataset = bundle.datasets["val"]
-    doc = json.loads(Path(source).read_text(encoding="utf-8"))
     identity = dict(
         target=target["name"],
         runtime=target["runtime"],
         device_id=opt["device_id"],
-        batch_size=1, context=measurement_context(cfg),
+        batch_size=1,
+        context=measurement_context(cfg),
         split="val",
         split_sha256=split_digest(dataset),
     )
+    if proof:
+        if proof["contract"]["split_sha256"] != identity["split_sha256"]:
+            raise ValueError("Incompatible runtime validation split")
+        if source:
+            raise ValueError("Physical campaign already binds validation predictions")
+        doc = dict(
+            **identity, records=[dict(artifact_sha256=digest, predictions=proof["predictions"])]
+        )
+    else:
+        doc = json.loads(Path(source).read_text(encoding="utf-8"))
     if (
         not isinstance(doc, dict)
         or any(doc.get(k) != v for k, v in identity.items())
@@ -119,6 +139,8 @@ def runtime_score(cfg, bundle, digest, host):
         **identity,
         samples=len(dataset),
         provisional=False,
+        binary_sha256=proof["binary_sha256"] if proof else None,
+        evidence_sha256=proof["evidence_sha256"] if proof else None,
         host=host,
         accuracy=scores["accuracy"],
         macro_f1=scores["macro_f1"],

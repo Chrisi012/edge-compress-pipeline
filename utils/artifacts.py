@@ -566,7 +566,8 @@ def implementation_identity(cfg):
         "utils/training.py", "utils/reproducibility.py", "utils/hardware.py",
         "eval/study.py", "eval/adaptive.py", "eval/research.py", "eval/subject_bootstrap.py", "models/deployment.py",
         "models/liveness.py", "models/graph_geometry.py", "deployment/inference.py", "models/compact_qdq.py", "eval/run_ablation.py", "eval/ablation_cache.py", "eval/benchmark.py",
-        "eval/runtime.py", "eval/statistics.py", "eval/robustness.py", "eval/pareto_sweep.py",
+        "deployment/evidence.py", "deployment/measurements.py", "deployment/telemetry.py",
+        "deployment/tensorrt_runner.py", "eval/runtime.py", "eval/statistics.py", "eval/robustness.py", "eval/pareto_sweep.py",
     ]
     family = "imu" if cfg["target"]["name"] == "esp32" else "vision"
     sources.extend([f"data/{family}_dataset.py", f"models/{family}_net.py"])

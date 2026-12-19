@@ -350,6 +350,9 @@ def run_screen(cfg, root, limit, *, cap=128):
             export_seconds[method] = time.perf_counter() - t
         hw = export["hardware"]
         reasons[:] = _rejections(best is not None, hw["compliance"])
+        # A target's clean predictions cannot qualify host-only perturbed scores.
+        if cfg.get("optimization",{}).get("require_measured"):
+            reasons.append("target_stress_unverified")
         decisions[method].update(checks=hw["compliance"]["checks"])
         try:
             row = evaluate(

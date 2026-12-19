@@ -1,123 +1,301 @@
-"""Convert verified deployment reports into one device's optimization campaign."""
+"""Replay captured physical evidence before admitting any resource to strict selection."""
 
 import argparse
 import json
+import math
+import re
 from pathlib import Path
 
-from deployment.telemetry import parse_log
+import numpy as np
+
+from deployment.evidence import digest
+from deployment.telemetry import capture_evidence, integrate, parse_log
+from deployment.tensorrt_runner import parity, precision_report
 from utils.hardware import validate_campaign, validate_context
 
 
+def require(condition, reason):
+    if not condition:
+        raise ValueError(f"Unqualified measurement: {reason}")
+
+
+def sha(value):
+    require(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), "invalid SHA-256")
+    return value
+
+
+def positive(*values):
+    return all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values)
+
+
+def _mcu(report, context):
+    row = report["benchmark"]
+    build = report["build"]
+    raw = capture_evidence(report["capture"], build)
+    indices, expected, predicted, errors = zip(*raw["golden"], strict=True)
+    require(
+        parse_log(report["capture"], row["artifact_sha256"], len(indices))
+        == {k: v for k, v in row.items() if k != "energy_mj"}
+        and report["stream"] == raw["stream"]
+        and raw["predictions"] == report["validation"]["predictions"],
+        "serial replay",
+    )
+    require(
+        build["mode"] == "live"
+        and build["idf"] == "5.3.2"
+        and context["runtime_version"] == "1.4.4"
+        and context["hardware"] == build["chip"] == row["chip"]
+        and context["build_sha256"] == sha(build["sdkconfig_sha256"])
+        and build["window"] == context["input_shape"][2]
+        and 0 < build["hop"] < build["window"]
+        and build["period_us"] > 0
+        and sha(build["linker_map_sha256"])
+        and sha(build["lock_sha256"]),
+        "live build identity",
+    )
+    require(
+        all(
+            row[k] == build[k]
+            for k in (
+                "application_sha256",
+                "golden_sha256",
+                "flash_bytes",
+                "logit_tolerance",
+                "arena_capacity",
+            )
+        )
+        and row["warmup"] >= 10
+        and len(set(indices)) == len(indices) >= 2
+        and expected == predicted
+        and all(raw["predictions"][i] == v for i, v in zip(indices, expected, strict=True))
+        and type(row["logit_tolerance"]) is int
+        and max(errors) <= row["logit_tolerance"] <= 1,
+        "firmware or golden parity",
+    )
+    sections = build["sections"]
+    require(
+        {"dram0.data", "dram0.bss", "iram0.text"} <= sections.keys()
+        and all(type(n) is int and n >= 0 for n in sections.values())
+        and build["static_ram_bytes"] == sum(sections.values())
+        and sections["dram0.bss"] >= row["arena_capacity"],
+        "linked static memory",
+    )
+    # Stacks/queue are heap allocations. Arena is already in .bss. Sum neither twice.
+    peak = build["static_ram_bytes"] + max(
+        row["internal_heap_high_water_bytes"], raw["stream"]["heap_high_water_bytes"]
+    )
+    metrics = dict(
+        flash_bytes=row["flash_bytes"],
+        arena_bytes=row["arena_capacity"],
+        arena_used_bytes=row["arena_bytes"],
+        sram_bytes=peak,
+        latency_ms=row["latency_ms"],
+    )
+    if "energy_mj" in row:
+        sync = report["power_sync"]
+        require(
+            sync["clock"] == "esp_timer_us"
+            and sync["application_sha256"] == build["application_sha256"]
+            and sync["start_us"] == row["start_us"]
+            and sync["end_us"] == row["start_us"] + row["elapsed_us"]
+            and sha(sync["trace_sha256"])
+            and sync["method"].strip(),
+            "power clock alignment",
+        )
+        trace = np.asarray(report["power_trace"], dtype=float)
+        value = integrate(trace, row["start_us"], row["elapsed_us"], row["runs"])
+        require(positive(value) and math.isclose(value, row["energy_mj"]), "synchronized power")
+        metrics["energy_mj"] = value
+    contract = dict(
+        golden_sha256=sha(row["golden_sha256"]),
+        indices=list(indices),
+        expected=list(expected),
+        input_sha256=raw["input_sha256"],
+    )
+    return (
+        row["artifact_sha256"],
+        row["model_bytes"],
+        sha(row["application_sha256"]),
+        metrics,
+        contract,
+    )
+
+
+def _jetson(report, context):
+    require(
+        report["machine"] == "aarch64"
+        and "jetson" in report["board"].lower()
+        and context["hardware"] == report["device"]
+        and context["runtime_version"] == report["tensorrt"]
+        and not re.search("rtx|geforce", report["device"], re.I)
+        and report["mode"] == "int8",
+        "native Jetson INT8 required",
+    )
+    require(
+        context["build_sha256"] == digest(report["builder"])
+        and report["builder"]
+        == dict(
+            workspace_limit_mib=report["workspace_limit_mib"],
+            tf32=False,
+            fp16=True,
+            int8=True,
+            version=report["tensorrt"],
+        ),
+        "TensorRT build settings",
+    )
+    ops = report["expected_ops"]
+    precision = precision_report(report["inspector"], "int8", ops)
+    require(
+        precision == report["precision"] and precision["verified_formats"],
+        "unknown or mixed precision",
+    )
+    step = report["output_step"]
+    require(positive(step), "invalid quantization step")
+    logits = report["logits"]
+    actual = np.asarray(logits["actual"], dtype=np.float32)
+    checks = parity(np.asarray(logits["reference"], dtype=np.float32), actual, 2 * step + 1e-5, 0.0)
+    require(
+        checks["passed"]
+        and checks == report["parity"]
+        and checks["samples"] >= 2
+        and actual.argmax(1).tolist() == report["validation"]["predictions"],
+        "numerical parity",
+    )
+    timing = report["latency"]
+    times = timing["durations_ms"]
+    elapsed = timing["elapsed_seconds"]
+    require(
+        type(timing["runs"]) is int
+        and timing["runs"] == len(times) >= 10
+        and timing["warmup"] >= 10
+        and positive(elapsed, *times)
+        and sum(times) <= 1000 * elapsed + 1e-6
+        and math.isclose(timing["throughput_hz"], len(times) / elapsed)
+        and all(
+            np.percentile(times, q, method="inverted_cdf") == timing[f"p{q}_ms"]
+            for q in (50, 95, 99)
+        ),
+        "latency or throughput",
+    )
+    before, middle, after = timing["snapshots"]
+    require(
+        before["timestamp_ns"]
+        <= timing["start_ns"]
+        < middle["timestamp_ns"]
+        < timing["end_ns"]
+        <= after["timestamp_ns"]
+        and math.isclose((timing["end_ns"] - timing["start_ns"]) / 1e9, elapsed),
+        "sensor coverage",
+    )
+    for key in ("temperature_millicelsius", "power_microwatts"):
+        require(
+            before[key]["path"] == middle[key]["path"] == after[key]["path"]
+            and before[key]["path"]
+            and positive(*(s[key]["value"] for s in timing["snapshots"])),
+            "thermal/power samples",
+        )
+    peak = max(s["system_used_bytes"] for s in timing["snapshots"])
+    require(
+        all(
+            type(v) is int and v > 0
+            for v in (
+                report["plan_bytes"],
+                report["context_bytes"],
+                report["workspace_limit_mib"],
+                middle["system_used_bytes"],
+                before["system_used_bytes"],
+                after["system_used_bytes"],
+            )
+        )
+        and peak >= report["context_bytes"],
+        "Jetson memory",
+    )
+    # Shared RAM snapshots include CPU and GPU. Builder workspace is a limit, not usage.
+    metrics = dict(
+        flash_bytes=report["plan_bytes"],
+        sram_bytes=peak,
+        workspace_limit_bytes=report["workspace_limit_mib"] * 1024**2,
+        context_bytes=report["context_bytes"],
+        latency_ms=timing["p95_ms"],
+    )
+    contract = dict(expected_ops=ops, output_step=step, input_sha256=sha(report["golden_sha256"]))
+    return (
+        report["model_sha256"],
+        report["model_bytes"],
+        sha(report["plan_sha256"]),
+        metrics,
+        contract,
+    )
+
+
+def replay(report, identity):
+    try:
+        require(
+            digest({k: v for k, v in report.items() if k != "evidence_sha256"})
+            == report["evidence_sha256"],
+            "changed evidence",
+        )
+        require(
+            all(report[k] == v for k, v in identity.items())
+            and type(report["batch_size"]) is int
+            and report["input_shape"] == identity["context"]["input_shape"],
+            "campaign identity",
+        )
+        fn = {("esp32", "tflm"): _mcu, ("gpu_sbc", "tensorrt"): _jetson}[
+            report["target"], report["runtime"]
+        ]
+        graph, size, binary, metrics, contract = fn(report, identity["context"])
+        val = report["validation"]
+        preds = val["predictions"]
+        require(
+            type(size) is int
+            and size > 0
+            and val["split"] == "val"
+            and isinstance(preds, list)
+            and len(preds) >= 2
+            and all(type(v) is int and v >= 0 for v in preds),
+            "validation panel",
+        )
+        contract.update(samples=len(preds), split_sha256=sha(val["split_sha256"]))
+        return sha(graph), dict(
+            **metrics,
+            proof=dict(
+                binary_sha256=binary,
+                graph_sha256=graph,
+                model_bytes=size,
+                contract=contract,
+                predictions=preds,
+                **(
+                    {"output_classes": len(report["logits"]["actual"][0])}
+                    if report["runtime"] == "tensorrt"
+                    else {}
+                ),
+                evidence_sha256=report["evidence_sha256"],
+            ),
+        )
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
+        raise ValueError("Malformed physical evidence") from exc
+
+
 def campaign(reports: list[dict]) -> dict:
-    """Project batch-one p95 and storage, leaving unknown total SRAM absent."""
     if not reports:
         raise ValueError("No reports")
     first = reports[0]
     device = first.get("device_id")
-    if not isinstance(device, str) or not device.strip():
-        raise ValueError("Specify --device-id when collecting reports")
-    target, runtime = first["target"], first["runtime"]
-    context = first.get("context")
-    if (
-        not isinstance(context, dict)
-        or context.get("protocol") != "edge-p95-v1"
-        or context.get("precision") != "int8"
-    ):
-        raise ValueError("Missing or incompatible physical benchmark context")
-    fields = context.copy()
+    require(isinstance(device, str) and device.strip(), "device_id")
+    fields = dict(first.get("context") or {})
     shape = fields.pop("input_shape", None)
-    validate_context(fields, shape, target == "esp32")
-    records = []
-    hardware = set()
-    for report in reports:
-        if (
-            report["device_id"] != device
-            or report.get("context") != context
-            or report["target"] != target
-            or report["runtime"] != runtime
-            or type(report["batch_size"]) is not int
-            or report["batch_size"] != 1
-        ):
-            raise ValueError("Mixed campaign identity")
-        if (target, runtime) == ("esp32", "tflm"):
-            raw = report["benchmark"]
-            if type(raw["vectors"]) is not int or raw["vectors"] < 2:
-                raise ValueError("Multiple golden vectors required")
-            row = parse_log("EDGE_BENCH " + json.dumps(raw), raw["artifact_sha256"], raw["vectors"])
-            if (
-                context["hardware"] != row["chip"]
-                or context["input_shape"] != report["input_shape"]
-            ):
-                raise ValueError("Incompatible firmware context")
-            hardware.add(row["chip"])
-            records.append(
-                {
-                    k: row[k]
-                    for k in (
-                        "artifact_sha256",
-                        "latency_ms",
-                        "arena_bytes",
-                        "flash_bytes",
-                        "energy_mj",
-                    )
-                    if k in row
-                }
-            )
-        elif (target, runtime) == ("gpu_sbc", "tensorrt"):
-            parity = report["parity"]
-            precision = report["precision"]
-            if (
-                report["mode"] != "int8"
-                or parity["passed"] is not True
-                or type(parity.get("samples")) is not int
-                or parity["samples"] < 2
-                or parity.get("top1_matches") != parity["samples"]
-                or parity.get("mismatches") != []
-                or parity.get("out_of_tolerance") != 0
-                or precision["verified_formats"] is not True
-                or precision.get("fallback") != []
-                or not precision.get("layers")
-                or any(row.get("status") != "matched" for row in precision["layers"])
-            ):
-                raise ValueError("Verified INT8 precision and numerical parity required")
-            if (
-                context["hardware"] != report["device"]
-                or context["runtime_version"] != report["tensorrt"]
-                or context["input_shape"] != report["input_shape"]
-                or not any(
-                    name in report["device"].lower() for name in ("jetson", "orin", "xavier")
-                )
-            ):
-                raise ValueError("Only matching Jetson measurements qualify")
-            latency = report["latency"]
-            if not (
-                latency["runs"] >= 10
-                and 0 < latency["p50_ms"] <= latency["p95_ms"] <= latency["p99_ms"]
-                and latency["warmup"] >= 10
-                and latency["throughput_hz"] > 0
-            ):
-                raise ValueError("Incomplete TensorRT protocol")
-            hardware.add((report["device"], report["tensorrt"]))
-            records.append(
-                dict(
-                    artifact_sha256=report["model_sha256"],
-                    flash_bytes=report["plan_bytes"],
-                    latency_ms=report["latency"]["p95_ms"],
-                )
-            )
-        else:
-            raise ValueError("Unknown deployment runtime")
-    if len(hardware) != 1:
-        raise ValueError("Mixed device or runtime versions")
-    doc = dict(
-        target=target,
-        runtime=runtime,
-        device_id=device,
+    context = validate_context(fields, shape, first["target"] == "esp32")
+    require(context["protocol"] == "edge-p95-v2", "live v2 evidence required")
+    identity = dict(
+        target=first["target"],
+        runtime=first["runtime"],
         batch_size=1,
         context=context,
-        records=records,
+        device_id=device,
     )
-    validate_campaign(doc, {"name": target, "runtime": runtime}, device, context)
+    doc = dict(**identity, records=[dict(report=r) for r in reports])
+    validate_campaign(doc, {"name": first["target"], "runtime": first["runtime"]}, device, context)
     return doc
 
 
