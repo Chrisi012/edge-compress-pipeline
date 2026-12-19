@@ -92,13 +92,17 @@ def test_pipeline_export_never_reads_test_without_final_benchmark(tmp_path, monk
     guard = guard_test_data(bundle, monkeypatch)
     monkeypatch.setattr("run_pipeline.build_dataloaders", lambda _: bundle)
     observed = []
+    training_weights = []
     forward = FakeQuantize.forward
     calibrate = ablation.STAGE3_MOD.calibrate_ptq
 
     def track_fake_quant(self, x):
         if not torch.jit.is_tracing() and self.observer_enabled.item():
-            assert not self.training, "QAT updated an observer on a training batch"
-            observed.append(x.shape)
+            if self.dtype == torch.quint8:
+                assert not self.training, "QAT updated an activation observer on a training batch"
+                observed.append(x.shape)
+            elif self.training:
+                training_weights.append(x.shape)
         return forward(self, x)
 
     def track_ptq(fp32_model, calibration_loader, *args, **kwargs):
@@ -108,7 +112,7 @@ def test_pipeline_export_never_reads_test_without_final_benchmark(tmp_path, monk
     monkeypatch.setattr(ablation.STAGE3_MOD, "calibrate_ptq", track_ptq)
     monkeypatch.setattr(FakeQuantize, "forward", track_fake_quant)
     result = run_pipeline(cfg)
-    assert observed
+    assert observed and training_weights
     assert result["stages"]["export_edge"]["result"]["test_sample"]["split"] == "val"
     assert not guard["reads"]
 

@@ -644,6 +644,12 @@ def run(
         reset_training_rng(bundle.train_loader, seed)
         for epoch in range(1, qat_epochs + 1):
             qat_model.train()
+            # Optimizer updates change folded weights on every step. Only
+            # parameter observers may track them outside the calibration pass.
+            if epoch <= freeze_obs_after:
+                for layer in qat_model.modules():
+                    if hasattr(layer, "weight_fake_quant"):
+                        layer.weight_fake_quant.enable_observer()
             if epoch > freeze_bn_after:
                 qat_model.apply(freeze_bn_stats)
 
@@ -667,6 +673,7 @@ def run(
             if epoch <= freeze_obs_after:
                 observe_calibration()
 
+            qat_model.apply(disable_observer)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 candidate_int8 = convert(copy.deepcopy(qat_model).eval(), inplace=False)
