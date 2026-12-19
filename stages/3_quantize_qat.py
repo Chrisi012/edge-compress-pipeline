@@ -413,11 +413,9 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
         )
 
     q_prov = extra.get("quantization_provenance")
-    saved_backend = str(
-        (q_prov.get("resolved_backend") if isinstance(q_prov, dict) else None)
-        or extra.get("backend")
-        or "qnnpack"
-    ).strip()
+    if not isinstance(q_prov, dict) or not isinstance(q_prov.get("resolved_backend"), str):
+        raise ValueError("Missing quantization provenance")
+    saved_backend = q_prov["resolved_backend"]
     available = [
         str(eng)
         for eng in getattr(torch.backends.quantized, "supported_engines", ())
@@ -429,11 +427,20 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
             f"supported backends on this host are {available}."
         )
 
-    observer = str(
-        (q_prov.get("observer") if isinstance(q_prov, dict) else None)
-        or extra.get("observer")
-        or "histogram"
-    )
+    observer = q_prov.get("observer")
+    if (extra.get("backend") != saved_backend or not isinstance(observer, str)
+            or extra.get("observer") != observer or q_prov.get("fold_bn") is not True
+            or q_prov.get("activation_dtype") != "quint8"
+            or q_prov.get("activation_qscheme") != "per_tensor_affine"
+            or q_prov.get("weight_dtype") != "qint8"
+            or q_prov.get("weight_qscheme") != "per_tensor_symmetric"):
+        raise ValueError("Invalid quantization provenance")
+    for field, bounds in (("weight_code_range", _weight_bounds(saved_backend)),
+                          ("activation_code_range", (0, 255))):
+        codes = q_prov.get(field)
+        if (not isinstance(codes, list) or not all(type(v) is int for v in codes)
+                or codes != list(bounds)):
+            raise ValueError(f"Incompatible quantization provenance: {field}")
 
     torch.backends.quantized.engine = saved_backend
     model = build_model(arch_config).cpu().eval()
@@ -454,25 +461,19 @@ def load_quantized_model_from_checkpoint(checkpoint: dict[str, Any]) -> nn.Modul
         except RuntimeError as exc:
             raise ValueError(f"Incompatible quantized checkpoint state_dict: {exc}") from exc
 
-    expected_range = extra.get("weight_code_range") or (
-        q_prov.get("weight_code_range") if isinstance(q_prov, dict) else None
-    )
-    if isinstance(expected_range, (list, tuple)) and len(expected_range) == 2:
-        lo, hi = int(expected_range[0]), int(expected_range[1])
-        for idx, block in enumerate(int8_model.blocks):
-            w_int = block.conv.weight().int_repr()
-            if int(w_int.min()) < lo or int(w_int.max()) > hi:
-                raise ValueError(
-                    f"Quantized block {idx} weights [{int(w_int.min())}, {int(w_int.max())}] "
-                    f"exceed recorded weight_code_range [{lo}, {hi}]."
-                )
-        cls_w_int = int8_model.classifier.weight().int_repr()
-        if int(cls_w_int.min()) < lo or int(cls_w_int.max()) > hi:
-            raise ValueError(
-                f"Quantized classifier weights [{int(cls_w_int.min())}, {int(cls_w_int.max())}] "
-                f"exceed recorded weight_code_range [{lo}, {hi}]."
-            )
+    expected_range = extra.get("weight_code_range")
+    if (not isinstance(expected_range, list) or len(expected_range) != 2
+            or any(type(v) is not int for v in expected_range)):
+        raise ValueError("Malformed weight_code_range")
+    lo, hi = expected_range
+    layers = [(f"block {i}", b.conv) for i,b in enumerate(int8_model.blocks)]
+    for name, layer in [*layers, ("classifier", int8_model.classifier)]:
+        codes = layer.weight().int_repr()
+        if int(codes.min()) < lo or int(codes.max()) > hi:
+            raise ValueError(f"Quantized {name} weights exceed recorded weight_code_range [{lo}, {hi}].")
 
+    if expected_range != q_prov["weight_code_range"]:
+        raise ValueError("Inconsistent weight_code_range in quantization provenance")
     if extra["quant_params"] != extract_quant_params(int8_model):
         raise ValueError("Quantization metadata disagrees with packed checkpoint")
     folded = extract_folded_fp32_state_dict(int8_model)

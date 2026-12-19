@@ -462,6 +462,16 @@ def test_backend_bounds_provenance_and_x86_full_range_qdq_parity(tmp_path: Path)
     with pytest.raises(RuntimeError, match="Cannot load INT8 checkpoint packed"):
         stage3.load_quantized_model_from_checkpoint(bad_engine_ckpt)
 
+    for field, invalid in (
+        ("weight_code_range", [-127]), ("weight_code_range", [False, 127]),
+        ("activation_code_range", [0, 256]), ("weight_qscheme", "per_channel_affine"),
+        ("activation_dtype", "qint8"), ("fold_bn", False),
+    ):
+        malformed = copy.deepcopy(ckpt)
+        malformed["extra"]["quantization_provenance"][field] = invalid
+        with pytest.raises(ValueError, match="quantization provenance"):
+            stage3.load_quantized_model_from_checkpoint(malformed)
+
     bad_range_ckpt = copy.deepcopy(ckpt)
     bad_range_ckpt["extra"]["weight_code_range"] = [-1, 1]
     with pytest.raises(ValueError, match="exceed recorded weight_code_range"):
