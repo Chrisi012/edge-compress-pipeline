@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 import math
-import platform
 import warnings
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import onnx
-import onnxruntime as ort
 import torch
 import torch.nn as nn
 from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
 
+from deployment.inference import ort_session
+from models.compact_qdq import compact_qdq
 from models.imu_net import compute_conv1d_output_length
 from stages.export.integrity import ParityThresholds
-from stages.export.quality import ExportQualityError, enforce_quality, paired_quality
-from utils.artifacts import atomic_output_path
+from stages.export.quality import (
+    ExportQualityError,
+    enforce_conversion,
+    enforce_quality,
+    paired_quality,
+    validate_probes,
+)
+from utils.artifacts import _validate_quant_params_dict, atomic_output_path
 from utils.reproducibility import make_torch_generator
 
 
@@ -31,6 +37,9 @@ def _make_frozen_fake_quant(
     qscheme: torch.qscheme,
 ) -> FakeQuantize:
     """Create a frozen ``FakeQuantize`` node initialized with exact QParams."""
+    if (type(scale) not in (int,float) or not np.finfo(np.float32).tiny <= scale <= float(np.finfo(np.float32).max)
+            or type(zero_point) is not int or not quant_min <= zero_point <= quant_max):
+        raise ValueError("Invalid fake quantization scale or zero point")
     fq = FakeQuantize(
         observer=MovingAverageMinMaxObserver,
         quant_min=quant_min,
@@ -41,7 +50,7 @@ def _make_frozen_fake_quant(
     )
     fq.observer_enabled.fill_(0)
     fq.fake_quant_enabled.fill_(1)
-    fq.scale.fill_(max(float(scale), 1e-12))
+    fq.scale.fill_(float(scale))
     fq.zero_point.fill_(int(zero_point))
     # ONNX per-tensor QDQ requires scalars for ORT's fused quantized pool.
     fq.scale = fq.scale.reshape(())
@@ -119,6 +128,7 @@ class FoldedQDQIMUNet(nn.Module):
         quant_params: dict[str, Any],
     ) -> None:
         super().__init__()
+        _validate_quant_params_dict(quant_params, arch_config)
         self.in_fq = _make_frozen_fake_quant(
             scale=quant_params["input_scale"],
             zero_point=quant_params["input_zero_point"],
@@ -266,6 +276,7 @@ class FoldedQDQVisionNet(nn.Module):
         quant_params: dict[str, Any],
     ) -> None:
         super().__init__()
+        _validate_quant_params_dict(quant_params, arch_config)
         self.in_fq = _make_frozen_fake_quant(
             scale=quant_params["input_scale"],
             zero_point=quant_params["input_zero_point"],
@@ -396,6 +407,13 @@ def _signed_activation(affine: FakeQuantize) -> FakeQuantize:
     )
 
 
+def use_signed_activations(model):
+    model.in_fq = _signed_activation(model.in_fq)
+    model.cls_out_fq = _signed_activation(model.cls_out_fq)
+    for block in model.blocks:
+        block.act_fq = _signed_activation(block.act_fq)
+
+
 def _check_signed_qdq(model: onnx.ModelProto) -> None:
     """Require constant, signed, zero-valued zero points for every TensorRT Q/DQ."""
     constants = {t.name: onnx.numpy_helper.to_array(t) for t in model.graph.initializer}
@@ -409,40 +427,24 @@ def _check_signed_qdq(model: onnx.ModelProto) -> None:
             constants[node.output[0]] = constants[node.input[0]]
         elif node.op_type in {"QuantizeLinear", "DequantizeLinear"}:
             seen.add(node.op_type)
+            if len(node.input) != 3:
+                raise ValueError("Missing signed QDQ constants")
             scale = constants.get(node.input[1])
             zp = constants.get(node.input[2]) if len(node.input) == 3 else None
             if (
                 zp is None
                 or zp.dtype != np.int8
                 or np.any(zp != 0)
+                or zp.size != 1
                 or scale is None
+                or scale.size != 1
+                or scale.dtype != np.float32
                 or not np.isfinite(scale).all()
                 or np.any(scale <= 0)
             ):
                 raise ValueError(f"Invalid symmetric INT8 QDQ parameters at {node.name}")
     if len(seen) != 2:
         raise ValueError("Missing signed QDQ operators")
-
-
-def _requires_basic_ort_opt_on_x86(
-    qdq_model: nn.Module,
-    *,
-    unsigned_activations: bool,
-) -> bool:
-    """Return True when x86 ORT fused u8*s8 QLinearConv risks VPMADDUBSW int16 saturation."""
-    if not unsigned_activations or platform.machine().lower() not in {
-        "x86_64",
-        "amd64",
-        "i386",
-        "i686",
-    }:
-        return False
-    for block in getattr(qdq_model, "blocks", ()):
-        scale = torch.clamp(block.weight_fq.scale.detach(), min=1e-12)
-        codes = torch.clamp(torch.round(block.conv.weight.detach() / scale), -128, 127)
-        if bool((codes < -64).any() or (codes > 63).any()):
-            return True
-    return False
 
 
 def _build_probe_batch(
@@ -455,8 +457,8 @@ def _build_probe_batch(
     """Combine up to ``max_samples`` real samples with a seeded deterministic probe."""
     gen = make_torch_generator(seed)
     probe = torch.randn(single_shape, generator=gen, dtype=torch.float32)
-    if eval_inputs is None or len(eval_inputs) == 0:
-        return probe
+    if tuple(eval_inputs.shape[1:]) != single_shape[1:]:
+        raise ValueError("Wrong validation input shape")
     real_slice = eval_inputs[:max_samples].detach().cpu().to(torch.float32)
     return torch.cat([real_slice, torch.zeros_like(probe), probe], dim=0)
 
@@ -469,21 +471,17 @@ def _evaluate_ort_parity(
     probes: torch.Tensor,
     num_classes: int,
     fp16_input: bool = False,
-    basic_opt: bool = False,
+    eager_logits=None,
+    eager_step=None,
     eval_labels: np.ndarray | None,
     thresholds: ParityThresholds,
     step: float | None = None,
 ) -> tuple[float, tuple[int, ...], np.dtype[Any], dict]:
     """Run ORT sample-by-sample against ``ref_model`` and return max abs diff."""
-    sess_opts = ort.SessionOptions()
-    sess_opts.intra_op_num_threads = 1
+    if eval_labels is None or probes is None or len(probes) != len(eval_labels) + 2:
+        raise ValueError("Incomplete ONNX validation evidence")
     references, outputs = [], []
-    sess_opts.graph_optimization_level = (
-        ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-        if basic_opt
-        else ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    )
-    session = ort.InferenceSession(str(onnx_path), sess_opts, providers=["CPUExecutionProvider"])
+    session = ort_session(str(onnx_path))
     max_abs_diff = 0.0
     out_shape: tuple[int, ...] = ()
     out_dtype: np.dtype[Any] = np.dtype(np.float32)
@@ -495,6 +493,8 @@ def _evaluate_ort_parity(
             feed_arr = (
                 sample_fp32.half().numpy() if fp16_input else sample_fp32.numpy()
             )
+            if not np.isfinite(feed_arr).all():
+                raise ValueError("Non-finite ONNX input")
             ort_out = session.run(None, {input_name: feed_arr})[0]
             out_shape = tuple(int(d) for d in ort_out.shape)
             out_dtype = ort_out.dtype
@@ -514,13 +514,20 @@ def _evaluate_ort_parity(
                 raise ValueError(f"Non-finite ONNX output delta at {onnx_path}")
             max_abs_diff = max(max_abs_diff, diff)
 
-    quality = {}
-    if eval_labels is not None:
-        n = len(eval_labels)
-        quality = paired_quality(
-            np.concatenate(references[:n]), np.concatenate(outputs[:n]), eval_labels, step=step
-        )
-        enforce_quality(quality, thresholds, floating=step is None)
+    n = len(eval_labels)
+    wrapper = np.concatenate(references[:n])
+    graph = np.concatenate(outputs[:n])
+    quality = paired_quality(wrapper, graph, eval_labels, step=step)
+    enforce_quality(quality, thresholds, floating=step is None)
+    if step is not None:
+        if eager_logits is None or eager_step is None:
+            raise ValueError("Missing eager INT8 parity evidence")
+        quality = {"wrapper_to_graph": quality}
+        for leg, candidate in (("eager_to_wrapper", wrapper), ("eager_to_graph", graph)):
+            result = paired_quality(eager_logits, candidate, eval_labels, step=eager_step)
+            result["max_diff_graph_steps"] = result["max_abs_diff"] / step
+            enforce_conversion(result, thresholds, leg)
+            quality[leg] = result
     return max_abs_diff, out_shape, out_dtype, quality
 
 
@@ -531,6 +538,7 @@ def export_onnx_qdq(
     onnx_path: Path,
     opset_version: int = 17,
     *,
+    eager_logits: np.ndarray,
     eval_inputs: torch.Tensor | None = None,
     eval_labels: np.ndarray | None = None,
     seed: int = 0,
@@ -542,6 +550,7 @@ def export_onnx_qdq(
     in_channels = int(arch_config["in_channels"])
     window_len = int(arch_config["window_length"])
     num_classes = int(arch_config["num_classes"])
+    validate_probes(eval_inputs, eval_labels, num_classes, thr.eval_samples)
     probes = _build_probe_batch(
         (1, in_channels, window_len),
         eval_inputs=eval_inputs,
@@ -572,10 +581,6 @@ def export_onnx_qdq(
         if "QuantizeLinear" not in op_types or "DequantizeLinear" not in op_types:
             raise ValueError(f"Missing QDQ operators in {onnx_path}: {op_types}")
 
-        basic_opt = _requires_basic_ort_opt_on_x86(
-            qdq_model,
-            unsigned_activations=True,
-        )
         max_abs_diff, out_shape, _, quality = _evaluate_ort_parity(
             tmp_onnx,
             input_name="imu_window",
@@ -585,11 +590,12 @@ def export_onnx_qdq(
             thresholds=thr,
             num_classes=num_classes,
             fp16_input=False,
-            basic_opt=basic_opt,
+            eager_logits=eager_logits,
+            eager_step=quant_params["classifier"]["output_scale"],
             step=float(qdq_model.cls_out_fq.scale.item()),
         )
         output_step = float(qdq_model.cls_out_fq.scale.item())
-        max_diff_steps = max_abs_diff / max(output_step, 1e-12)
+        max_diff_steps = max_abs_diff / output_step
         if max_diff_steps > thr.onnx_qdq_max_diff_steps:
             raise ExportQualityError(
                 f"1D ONNX QDQ parity failure for {onnx_path.name}: "
@@ -606,8 +612,11 @@ def export_onnx_qdq(
         "op_types": op_types,
         "ort_output_shape": list(out_shape),
         "ort_max_abs_diff": max_abs_diff,
-        "validation_quality": quality,
-        "ort_graph_optimization": "ORT_ENABLE_BASIC" if basic_opt else "ORT_ENABLE_ALL",
+        "validation_quality": quality["wrapper_to_graph"],
+        "comparisons": quality,
+        "activation_scales": [float(fq.scale.item()) for fq in
+                              (qdq_model.in_fq, *(b.act_fq for b in qdq_model.blocks), qdq_model.cls_out_fq)],
+        "ort_graph_optimization": "ORT_ENABLE_BASIC",
         "eval_probes": int(probes.shape[0]),
         "checker_passed": True,
     }
@@ -631,6 +640,7 @@ def export_vision_fp_onnx(
     in_ch = int(arch_config["in_channels"])
     img_sz = int(arch_config["image_size"])
     num_classes = int(arch_config["num_classes"])
+    validate_probes(eval_inputs, eval_labels, num_classes, thr.eval_samples)
     probes = _build_probe_batch(
         (1, in_ch, img_sz, img_sz),
         eval_inputs=eval_inputs,
@@ -707,6 +717,8 @@ def export_vision_qdq_onnx(
     onnx_path: Path,
     opset_version: int = 17,
     *,
+    eager_logits: np.ndarray,
+    compact_source: Path | None = None,
     tensorrt: bool = False,
     eval_inputs: torch.Tensor | None = None,
     eval_labels: np.ndarray | None = None,
@@ -717,15 +729,13 @@ def export_vision_qdq_onnx(
     thr = thresholds or ParityThresholds()
     qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu()
     if tensorrt:
-        qdq_model.in_fq = _signed_activation(qdq_model.in_fq)
-        qdq_model.cls_out_fq = _signed_activation(qdq_model.cls_out_fq)
-        for block in qdq_model.blocks:
-            block.act_fq = _signed_activation(block.act_fq)
+        use_signed_activations(qdq_model)
     qdq_model.eval()
 
     in_ch = int(arch_config["in_channels"])
     img_sz = int(arch_config["image_size"])
     num_classes = int(arch_config["num_classes"])
+    validate_probes(eval_inputs, eval_labels, num_classes, thr.eval_samples)
     probes = _build_probe_batch(
         (1, in_ch, img_sz, img_sz),
         eval_inputs=eval_inputs,
@@ -735,18 +745,22 @@ def export_vision_qdq_onnx(
     dummy_input = probes[-1:]
 
     with atomic_output_path(onnx_path) as tmp_onnx:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            torch.onnx.export(
-                qdq_model,
-                dummy_input,
-                str(tmp_onnx),
-                opset_version=int(opset_version),
-                dynamo=False,
-                do_constant_folding=True,
-                input_names=["image"],
-                output_names=["logits"],
-            )
+        compact_info = {}
+        if compact_source is not None:
+            compact_info = compact_qdq(compact_source, tmp_onnx, eval_inputs.cpu().numpy())
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                torch.onnx.export(
+                    qdq_model,
+                    dummy_input,
+                    str(tmp_onnx),
+                    opset_version=int(opset_version),
+                    dynamo=False,
+                    do_constant_folding=True,
+                    input_names=["image"],
+                    output_names=["logits"],
+                )
 
         onnx_model = onnx.load(str(tmp_onnx))
         onnx.checker.check_model(onnx_model)
@@ -759,10 +773,6 @@ def export_vision_qdq_onnx(
         if tensorrt:
             _check_signed_qdq(onnx_model)
 
-        basic_opt = _requires_basic_ort_opt_on_x86(
-            qdq_model,
-            unsigned_activations=not tensorrt,
-        )
         max_abs_diff, out_shape, out_dtype, quality = _evaluate_ort_parity(
             tmp_onnx,
             input_name="image",
@@ -772,11 +782,12 @@ def export_vision_qdq_onnx(
             thresholds=thr,
             num_classes=num_classes,
             fp16_input=False,
-            basic_opt=basic_opt,
+            eager_logits=eager_logits,
+            eager_step=quant_params["classifier"]["output_scale"],
             step=float(qdq_model.cls_out_fq.scale.item()),
         )
         output_step = float(qdq_model.cls_out_fq.scale.item())
-        max_diff_steps = max_abs_diff / max(output_step, 1e-12)
+        max_diff_steps = max_abs_diff / output_step
         if max_diff_steps > thr.onnx_qdq_max_diff_steps:
             raise ExportQualityError(
                 f"2D ONNX QDQ parity failure for {onnx_path.name}: "
@@ -786,6 +797,7 @@ def export_vision_qdq_onnx(
     return {
         "output_step": output_step,
         "ort_max_diff_steps": max_diff_steps,
+        **compact_info,
         "onnx_path": str(onnx_path),
         "precision": "int8_qdq",
         "profile": "tensorrt_symmetric" if tensorrt else "ort_affine",
@@ -797,8 +809,11 @@ def export_vision_qdq_onnx(
         "ort_output_dtype": str(out_dtype),
         "ort_output_shape": list(out_shape),
         "ort_max_abs_diff": max_abs_diff,
-        "validation_quality": quality,
-        "ort_graph_optimization": "ORT_ENABLE_BASIC" if basic_opt else "ORT_ENABLE_ALL",
+        "validation_quality": quality["wrapper_to_graph"],
+        "comparisons": quality,
+        "activation_scales": [float(fq.scale.item()) for fq in
+                              (qdq_model.in_fq, *(b.act_fq for b in qdq_model.blocks), qdq_model.cls_out_fq)],
+        "ort_graph_optimization": "ORT_ENABLE_BASIC",
         "eval_probes": int(probes.shape[0]),
         "checker_passed": True,
     }

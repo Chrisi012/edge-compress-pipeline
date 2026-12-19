@@ -37,6 +37,9 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
     hardware = export.get("hardware")
     if hardware is None:
         raise ValueError("Enable deployment export in Stage 4")
+    if esp and (export["tflite"].get("litert_checked") is not True
+                or export.get("test_sample", {}).get("parity_backend") != "ai_edge_litert"):
+        raise ValueError("Regenerate Stage 4 with LiteRT for firmware validation")
     if not hardware["compliance"]["feasible"] and not for_measurement:
         raise ValueError("No feasible deployment. Use --for-measurement to collect evidence.")
     selected = hardware["resources"]["filename"]
@@ -60,6 +63,10 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
         models=models,
         default=default,
         hardware=hardware,
+        export_inventory=mgr.load_metrics("export_inventory.json"),
+        validation_probe_sha256=export["probe_sha256"],
+        validation_runtime=export["runtime"],
+        parity_thresholds=export["parity_thresholds"],
         measurement_only=for_measurement,
         layout="CT" if esp else "CHW RGB",
         standardizer=ckpt["extra"].get("standardizer"),
@@ -70,8 +77,6 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
     files = {name: name for name in models.values()}
     scripts = ["inference.py"]
     if esp:
-        if export["test_sample"]["parity_backend"] != "ai_edge_litert":
-            raise ValueError("Regenerate Stage 4 with LiteRT for firmware validation")
         if (
             export["test_sample"].get("model_sha256")
             != export["artifact_sha256"]["model_int8.tflite"]

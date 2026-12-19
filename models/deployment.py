@@ -3,12 +3,15 @@
 from pathlib import Path
 
 from models import build_model, profile_model
+from models.graph_geometry import verify_geometry
 from models.liveness import deployment_memory
 from utils.artifacts import file_sha256
 from utils.hardware import assess, deployment_name, read_measurements
 
 
-def evaluate_deployment(cfg: dict, directory: Path, export: dict, input_shape: tuple) -> dict:
+def evaluate_deployment(
+    cfg: dict, directory: Path, export: dict, input_shape: tuple, *, checkpoint: dict
+) -> dict:
     name = deployment_name(cfg)
     path = directory / name
     if (
@@ -16,7 +19,13 @@ def evaluate_deployment(cfg: dict, directory: Path, export: dict, input_shape: t
         or file_sha256(path) != export["artifact_sha256"][name]
     ):
         raise ValueError(f"Missing or changed deployment artifact {name}")
-    profile = profile_model(build_model(export["arch_config"]), input_shape)
+    arch = checkpoint["arch_config"]
+    if export.get("arch_config") != arch:
+        raise ValueError("Export provenance mismatch: checkpoint geometry changed")
+    profile = profile_model(build_model(arch), input_shape)
+    for artifact in export["artifact_sha256"]:
+        if artifact.endswith((".onnx", ".tflite")):
+            verify_geometry(directory / artifact, arch, input_shape, profile)
     opt = cfg.get("optimization", {})
     resources = dict(
         representation="deployment",
@@ -29,7 +38,12 @@ def evaluate_deployment(cfg: dict, directory: Path, export: dict, input_shape: t
         structural_int8_activation_bytes=profile.peak_sram_bytes_int8,
         memory=deployment_memory(path, opt.get("workspace_bytes")),
     )
-    return _assessment(cfg, resources)
+    result = _assessment(cfg, resources)
+    if path.suffix == ".tflite" and export["tflite"].get("litert_checked") is not True:
+        compliance = result["compliance"]
+        if compliance["status"] != "infeasible":
+            compliance.update(status="unverified", feasible=False, reason="missing_litert_parity")
+    return result
 
 
 def evaluate_checkpoint(cfg: dict, path: Path, profile) -> dict:

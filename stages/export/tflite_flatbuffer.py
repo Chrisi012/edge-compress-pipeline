@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from typing import Any
 
 import flatbuffers
@@ -13,7 +14,24 @@ import torch.nn as nn
 
 from models.imu_net import compute_conv1d_output_length
 from stages.export.integrity import ParityThresholds
-from stages.export.quality import ExportQualityError, enforce_quality, paired_quality
+from stages.export.quality import (
+    ExportQualityError,
+    enforce_quality,
+    paired_quality,
+    validate_probes,
+)
+from utils.artifacts import _validate_quant_params_dict
+
+
+def _bias_codes(values, scale):
+    bounds = np.finfo(np.float32)
+    if not bounds.tiny <= scale <= float(bounds.max):
+        raise ValueError("Invalid bias quantization scale")
+    codes = np.rint(np.asarray(values, dtype=np.float64) / scale)
+    limits = np.iinfo(np.int32)
+    if not np.isfinite(codes).all() or np.any((codes < limits.min) | (codes > limits.max)):
+        raise ValueError("INT32 bias overflow")
+    return codes.astype(np.int32)
 
 
 def _fb_create_int32_vec(builder: flatbuffers.Builder, values: list[int]) -> int:
@@ -95,6 +113,7 @@ def build_tflite_v3_int8_flatbuffer(
     quant_params: dict[str, Any],
 ) -> bytes:
     """Serialize quantized INT8 ``IMUNet`` into a TFLite v3 (``TFL3``) FlatBuffer."""
+    _validate_quant_params_dict(quant_params, arch_config)
     tfl_int32 = 2
     tfl_int8 = 9
     op_avg_pool_2d = 1
@@ -214,8 +233,8 @@ def build_tflite_v3_int8_flatbuffer(
             if conv.bias() is not None
             else np.zeros(conv.out_channels, dtype=np.float32)
         )
-        bias_scale = max(prev_scale * w_scale, 1e-12)
-        bias_int32 = np.round(bias_fp32 / bias_scale).astype(np.int32)
+        bias_scale = prev_scale * w_scale
+        bias_int32 = _bias_codes(bias_fp32, bias_scale)
         b_buf = add_buffer(np.ascontiguousarray(bias_int32, dtype="<i4").tobytes())
         b_tensor_idx = add_tensor(
             name=f"blocks.{idx}.conv.bias",
@@ -332,8 +351,8 @@ def build_tflite_v3_int8_flatbuffer(
         if cls.bias() is not None
         else np.zeros(cls.out_features, dtype=np.float32)
     )
-    cls_bias_scale = max(prev_scale * cls_w_scale, 1e-12)
-    cls_bias_int32 = np.round(cls_bias_fp32 / cls_bias_scale).astype(np.int32)
+    cls_bias_scale = prev_scale * cls_w_scale
+    cls_bias_int32 = _bias_codes(cls_bias_fp32, cls_bias_scale)
     cls_b_buf = add_buffer(np.ascontiguousarray(cls_bias_int32, dtype="<i4").tobytes())
     cls_b_idx = add_tensor(
         name="classifier.bias",
@@ -514,7 +533,11 @@ def verify_tflite_flatbuffer_structure(tflite_bytes: bytes) -> dict[str, Any]:
         current = op.Outputs(0)
         if x.Type() != tflite.TensorType.INT8 or y.Type() != tflite.TensorType.INT8:
             raise ValueError("Expected INT8 activations")
-        peak = max(peak, int(np.prod(x.ShapeAsNumpy()) + np.prod(y.ShapeAsNumpy())))
+        for activation in (x,y):
+            q = activation.Quantization()
+            if q.ScaleLength() != 1 or not -128 <= q.ZeroPoint(0) <= 127:
+                raise ValueError("Invalid INT8 activation quantization")
+        peak = max(peak, sum(math.prod(map(int,t.ShapeAsNumpy())) for t in (x,y)))
         if code in (34, 1, 22):
             for field in ("ScaleAsNumpy", "ZeroPointAsNumpy"):
                 if not np.array_equal(
@@ -538,7 +561,14 @@ def verify_tflite_flatbuffer_structure(tflite_bytes: bytes) -> dict[str, Any]:
             w, b = tensor(op.Inputs(1)), tensor(op.Inputs(2))
             weights = model.Buffers(w.Buffer()).DataAsNumpy().view(np.int8)
             if (
-                weights.size != np.prod(w.ShapeAsNumpy())
+                w.Type() != tflite.TensorType.INT8 or b.Type() != tflite.TensorType.INT32
+                or weights.size != math.prod(map(int,w.ShapeAsNumpy()))
+                or w.Quantization().ScaleLength() != (w.Shape(0) if code == 3 else 1)
+                or w.Quantization().QuantizedDimension() != 0
+                or b.Quantization().ScaleLength() != w.Quantization().ScaleLength()
+                or np.any(b.Quantization().ZeroPointAsNumpy() != 0)
+                or list(b.ShapeAsNumpy()) != [w.Shape(0)]
+                or model.Buffers(b.Buffer()).DataLength() != 4 * w.Shape(0)
                 or np.any(weights == -128)
                 or np.any(w.Quantization().ZeroPointAsNumpy() != 0)
             ):
@@ -585,7 +615,8 @@ def verify_tflite_int8_parity(
     """Check FlatBuffer structure and LiteRT numerical parity before persisting ``.tflite``."""
     fb_structure = verify_tflite_flatbuffer_structure(tflite_bytes)
     thr = thresholds or ParityThresholds()
-    if importlib.util.find_spec("ai_edge_litert") is None or eval_inputs is None or len(eval_inputs) == 0:
+    validate_probes(eval_inputs, eval_labels, int8_model.classifier.out_features, thr.eval_samples)
+    if importlib.util.find_spec("ai_edge_litert") is None:
         return {
             **fb_structure,
             "litert_checked": False,
@@ -620,7 +651,8 @@ def verify_tflite_int8_parity(
 
     tfl_logits: list[np.ndarray] = []
     windows = sample_x.numpy().transpose(0, 2, 1)
-    xq = np.clip(np.rint(windows / in_s) + in_zp, -128, 127).astype(np.int8)
+    with np.errstate(over="raise", invalid="raise"):
+        xq = np.clip(np.rint(windows / in_s) + in_zp, -128, 127).astype(np.int8)
     for win_q in xq:
         interp.set_tensor(in_det["index"], np.ascontiguousarray(win_q[None, None, :, :]))
         interp.invoke()
@@ -631,10 +663,8 @@ def verify_tflite_int8_parity(
     if not np.isfinite(litert_arr).all() or not np.isfinite(eager_logits).all():
         raise ValueError("Non-finite output encountered during LiteRT export parity verification.")
 
-    quality = {}
-    if eval_labels is not None:
-        quality = paired_quality(eager_logits, litert_arr, eval_labels, step=float(out_s))
-        enforce_quality(quality, thr)
+    quality = paired_quality(eager_logits, litert_arr, eval_labels, step=float(out_s))
+    enforce_quality(quality, thr)
     diff = np.abs(eager_logits - litert_arr)
     max_abs_diff = float(diff.max())
     mean_abs_diff = float(diff.mean())

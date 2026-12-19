@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata
+import importlib.util
+import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import onnxruntime
+import torch
+
 from data import build_dataloaders
 from models.deployment import evaluate_deployment
-from utils.artifacts import StageArtifactManager, file_sha256
+from stages.export.publication import INVENTORY, JOURNAL, verify_inventory
+from stages.export.quality import enforce_conversion, enforce_quality, validation_probes
+from utils.artifacts import StageArtifactManager, _digest, file_sha256
 from utils.hardware import deployment_name
 
 _BASE_KNOWN_EXPORT_FILES: frozenset[str] = frozenset(
@@ -42,6 +51,24 @@ class ParityThresholds:
     max_metric_drop_pp: float = 0.5
     eval_samples: int = 32
 
+    # Conversion has a separate error budget, in the original eager grid.
+    conversion_max_eager_steps: float = 255 * 0.05
+    conversion_mean_eager_steps: float = 255 * 0.01
+
+    def __post_init__(self):
+        for key, value in asdict(self).items():
+            if key == "eval_samples":
+                valid = type(value) is int and value > 0
+            else:
+                valid = (
+                    type(value) in (float, int)
+                    and math.isfinite(value)
+                    and (value >= 0 if key == "max_metric_drop_pp" else value > 0)
+                    and (not key.endswith(("_pct", "_pp")) or value <= 100)
+                )
+            if not valid:
+                raise ValueError(f"Invalid parity.{key}")
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize parity thresholds cleanly for export metrics provenance."""
         return asdict(self)
@@ -52,19 +79,16 @@ def resolve_parity_thresholds(cfg: dict[str, Any]) -> ParityThresholds:
     raw = cfg.get("stages", {}).get("export_edge", {}).get("parity") or {}
     for key in ("min_top1_agreement_pct", "min_fp_top1_agreement_pct", "max_metric_drop_pp"):
         value = raw.get(key)
-        if type(value) not in (int, float) or not 0 <= value <= 100 or (value == 0 and key.startswith("min")):
+        if (
+            type(value) not in (int, float)
+            or not 0 <= value <= 100
+            or (value == 0 and key.startswith("min"))
+        ):
             raise ValueError(f"Explicit valid export parity.{key} required")
-    return ParityThresholds(
-        onnx_fp32_max_abs_diff=float(raw.get("onnx_fp32_max_abs_diff", 1e-4)),
-        onnx_fp16_max_abs_diff=float(raw.get("onnx_fp16_max_abs_diff", 2.5e-2)),
-        onnx_qdq_max_diff_steps=float(raw.get("onnx_qdq_max_diff_steps", 2.5)),
-        tflite_max_diff_steps=float(raw.get("tflite_max_diff_steps", 20.0)),
-        tflite_max_mean_diff_steps=float(raw.get("tflite_max_mean_diff_steps", 4.0)),
-        min_top1_agreement_pct=float(raw["min_top1_agreement_pct"]),
-        min_fp_top1_agreement_pct=float(raw["min_fp_top1_agreement_pct"]),
-        max_metric_drop_pp=float(raw["max_metric_drop_pp"]),
-        eval_samples=int(raw.get("eval_samples", 32)),
-    )
+    defaults = ParityThresholds().to_dict()
+    if any(key not in defaults or key.startswith("conversion_") for key in raw):
+        raise ValueError("Unknown or fixed parity threshold")
+    return ParityThresholds(**raw)
 
 
 def expected_export_filenames(cfg: dict[str, Any]) -> set[str]:
@@ -115,7 +139,11 @@ def has_any_export_artifacts_on_disk(
 ) -> bool:
     """Return True if Stage 4 metrics or any exported artifact file exists on disk."""
     metrics_name = str(cfg["stages"]["export_edge"]["metrics_name"])
-    if artifact_mgr.metrics_exists(metrics_name):
+    if (
+        artifact_mgr.metrics_exists(metrics_name)
+        or artifact_mgr.metrics_exists(INVENTORY)
+        or (artifact_mgr.experiment_dir / JOURNAL).exists()
+    ):
         return True
     exp_dir = artifact_mgr.experiment_dir
     for fname in _all_possible_export_filenames(cfg) | expected_export_filenames(cfg):
@@ -156,7 +184,9 @@ def verify_export_artifacts(
         exp_dir = artifact_mgr.experiment_dir
         stray = [
             fname
-            for fname in sorted(_all_possible_export_filenames(cfg) | expected_export_filenames(cfg))
+            for fname in sorted(
+                _all_possible_export_filenames(cfg) | expected_export_filenames(cfg)
+            )
             if (exp_dir / fname).exists()
         ]
         if stray:
@@ -194,7 +224,9 @@ def verify_export_artifacts(
         or exp_prov.get("stage_sha256") != artifact_mgr.stage_hash("export_edge")
         or exp_prov.get("ancestor_stage_hashes") != expected_ancestors
     ):
-        raise ValueError("Export provenance mismatch: run or stage configuration changed. Rerun Stage 4.")
+        raise ValueError(
+            "Export provenance mismatch: run or stage configuration changed. Rerun Stage 4."
+        )
 
     expected_files = expected_export_filenames(cfg)
     recorded_hashes = metrics.get("artifact_sha256")
@@ -220,8 +252,134 @@ def verify_export_artifacts(
             f"Export provenance mismatch: unexpected stale artifact(s) on disk: {stale_files}. Rerun Stage 4."
         )
 
+    verify_inventory(artifact_mgr, metrics_name, metrics)
+    thr = resolve_parity_thresholds(cfg)
+    x, y, indices = validation_probes(bundle, thr.eval_samples)
+    validate_evidence(
+        metrics, ckpt, thr, indices, probe_identity(x, y, indices, cfg["experiment"]["seed"])
+    )
+    if metrics.get("runtime") != runtime_identity(cfg):
+        raise ValueError("Export provenance mismatch: execution runtime")
     if deployment_name(cfg) in expected_files:
-        metrics["hardware"] = evaluate_deployment(
-            cfg, artifact_mgr.experiment_dir, metrics, bundle.input_shape
+        updated = evaluate_deployment(
+            cfg, artifact_mgr.experiment_dir, metrics, bundle.input_shape, checkpoint=ckpt
         )
+        recorded = metrics.get("hardware", {}).get("resources", {})
+        if any(recorded.get(k) != v for k, v in updated["resources"].items() if k != "memory"):
+            raise ValueError("Export provenance mismatch: hardware resource geometry")
+        metrics["hardware"] = updated
     return metrics
+
+
+def runtime_identity(cfg):
+    info = dict(
+        onnxruntime=onnxruntime.__version__,
+        provider="CPUExecutionProvider",
+        optimization="ORT_ENABLE_BASIC",
+        intra_op_threads=1,
+        torch=str(torch.__version__),
+    )
+    if cfg["target"]["name"] == "esp32":
+        info["litert"] = (
+            importlib.metadata.version("ai-edge-litert")
+            if importlib.util.find_spec("ai_edge_litert") is not None
+            else None
+        )
+    return info
+
+
+def probe_identity(inputs, labels, indices, seed):
+    digest = hashlib.sha256(_digest([indices, labels.tolist(), list(inputs.shape), seed]).encode())
+    digest.update(inputs.contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+_ONNX_KEYS = {
+    "model.onnx": "onnx",
+    "model_fp32.onnx": "onnx_fp32",
+    "model_fp16.onnx": "onnx_fp16",
+    "model_int8_qdq.onnx": "onnx_int8_qdq",
+    "model_int8_trt_qdq.onnx": "onnx_tensorrt_qdq",
+    "model_int8_compact_qdq.onnx": "onnx_compact_qdq",
+    "model_int8_compact_trt_qdq.onnx": "onnx_compact_trt_qdq",
+}
+
+
+def validate_evidence(metrics, checkpoint, gates, indices, probe_id):
+    """Check mandatory parity evidence both before publication and at reuse."""
+
+    def require(ok):
+        if not ok:
+            raise ValueError("Export provenance mismatch: missing or invalid parity evidence")
+
+    def check(q, *, floating=False):
+        require(isinstance(q, dict) and q.get("samples") == len(indices))
+        require(
+            all(
+                k in q
+                for k in (
+                    "reference",
+                    "candidate",
+                    "per_class_disagreements",
+                    "per_class_samples",
+                    "relative_l1",
+                    "disagreements",
+                )
+            )
+        )
+        for unit in ["abs_diff"] if floating else ["abs_diff", "diff_steps"]:
+            for stat in ("mean", "p95", "p99", "max"):
+                value = q.get(f"{stat}_{unit}")
+                require(type(value) in (float, int) and math.isfinite(value) and value >= 0)
+        enforce_quality(q, gates, floating=floating)
+
+    params = checkpoint["extra"]["quant_params"]
+    require(metrics.get("arch_config") == checkpoint["arch_config"])
+    require(metrics.get("quant_params") == params)
+    require(metrics.get("parity_thresholds") == gates.to_dict())
+    require(
+        metrics.get("probe_sha256") == probe_id and metrics.get("validation_indices") == indices
+    )
+    for filename in metrics["artifact_sha256"]:
+        if filename == "model_int8.tflite":
+            entry = metrics.get("tflite", {})
+            checked = metrics["runtime"].get("litert") is not None
+            require(entry.get("litert_checked") is checked)
+            if checked:
+                check(entry.get("validation_quality"))
+                require(entry.get("litert_max_diff_steps", math.inf) <= gates.tflite_max_diff_steps)
+                require(
+                    entry.get("litert_mean_diff_steps", math.inf)
+                    <= gates.tflite_max_mean_diff_steps
+                )
+        if filename not in _ONNX_KEYS:
+            continue
+        entry = metrics.get(_ONNX_KEYS[filename], {})
+        require(
+            entry.get("checker_passed") is True and entry.get("eval_probes") == len(indices) + 2
+        )
+        q = entry.get("validation_quality")
+        floating = filename in ("model_fp32.onnx", "model_fp16.onnx")
+        check(q, floating=floating)
+        if floating:
+            limit = (
+                gates.onnx_fp16_max_abs_diff if "fp16" in filename else gates.onnx_fp32_max_abs_diff
+            )
+            require(entry.get("ort_max_abs_diff", math.inf) <= limit)
+            continue
+        require(entry.get("ort_max_diff_steps", math.inf) <= gates.onnx_qdq_max_diff_steps)
+        require(entry.get("ort_graph_optimization") == "ORT_ENABLE_BASIC")
+        comparisons = entry.get("comparisons", {})
+        require(comparisons.get("wrapper_to_graph") == q)
+        scales = entry.get("activation_scales")
+        require(
+            isinstance(scales, list)
+            and len(scales) == len(params["blocks"]) + 2
+            and all(type(v) is float and math.isfinite(v) and v > 0 for v in scales)
+        )
+        require(entry.get("output_step") == q.get("output_step") == scales[-1])
+        for leg in ("eager_to_graph", "eager_to_wrapper"):
+            result = comparisons.get(leg)
+            check(result)
+            require(result.get("output_step") == params["classifier"]["output_scale"])
+            enforce_conversion(result, gates, leg)

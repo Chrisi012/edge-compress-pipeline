@@ -19,17 +19,14 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
-import os
 import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import onnx
 import torch
 
 from data import build_dataloaders
-from models.compact_qdq import compact_qdq
 from models.deployment import evaluate_deployment
 from stages.export import (
     FoldedFP32VisionNet,
@@ -58,6 +55,14 @@ from stages.export import (
     verify_tflite_flatbuffer_structure,
     verify_tflite_int8_parity,
 )
+from stages.export.integrity import (
+    _all_possible_export_filenames,
+    probe_identity,
+    runtime_identity,
+    validate_evidence,
+)
+from stages.export.publication import INVENTORY, publish, recover
+from stages.export.quality import validation_probes as _validation_probes
 from utils.artifacts import StageArtifactManager, atomic_write_bytes, file_sha256
 from utils.training import load_model_from_checkpoint
 
@@ -136,34 +141,6 @@ def _resolve_fp32_folded_state(
     }
 
 
-def _validation_probes(bundle, limit):
-    """Cover every available class, starting with its low/high-amplitude examples."""
-    dataset = bundle.datasets["val"]
-    if not len(dataset):
-        raise ValueError("Export requires validation data")
-    groups = {}
-    for i, (x, y) in enumerate(zip(dataset.x, dataset.y, strict=True)):
-        groups.setdefault(int(y), []).append((float(x.abs().max()), i))
-    if limit < len(groups):
-        raise ValueError("eval_samples must cover every validation class")
-    if limit >= len(dataset):
-        indices = list(range(len(dataset)))
-    else:
-        counts = dict.fromkeys(groups, 0)
-        remaining = limit
-        while remaining:
-            for label, group in groups.items():
-                if remaining and counts[label] < len(group):
-                    counts[label] += 1
-                    remaining -= 1
-        indices = []
-        for label, group in groups.items():
-            ordered = sorted(group)
-            for position in np.linspace(0, len(group) - 1, counts[label], dtype=int):
-                indices.append(ordered[position][1])
-    return dataset.x[indices].float().cpu(), dataset.y[indices].cpu().numpy(), indices
-
-
 def _rewrite_promoted_paths(
     export_metrics: dict[str, Any],
     artifact_mgr: StageArtifactManager,
@@ -194,11 +171,11 @@ def run(
     if not enabled:
         data_bundle = data_bundle or build_dataloaders(cfg)
         metrics = verify_export_artifacts(cfg, artifact_mgr, data_bundle=data_bundle)
-        if "hardware" in metrics:
-            artifact_mgr.save_metrics("hardware_report.json", metrics["hardware"])
         logger.info("[Stage 4] Verified existing export metrics '%s'", metrics_name)
         return metrics
 
+    possible = _all_possible_export_filenames(cfg)
+    recover(artifact_mgr, possible | {INVENTORY, metrics_name, "hardware_report.json"})
     ckpt_name = str(stage_cfg.get("checkpoint_name", "quantized_qat.pth"))
     if artifact_mgr.checkpoint_exists(ckpt_name):
         ckpt_path = artifact_mgr.checkpoint_path(ckpt_name)
@@ -221,14 +198,15 @@ def run(
     thresholds = resolve_parity_thresholds(cfg)
     eval_inputs, eval_labels, probe_indices = _validation_probes(data_bundle, thresholds.eval_samples)
     seed = int(cfg["experiment"]["seed"])
+    probe_id = probe_identity(eval_inputs, eval_labels, probe_indices, seed)
     flash_budget_kb = float(cfg["target"]["flash_budget_kb"])
     arena_budget_kb = float(cfg["target"]["arena_budget_kb"])
 
     int8_model = load_quantized_model_from_checkpoint(ckpt)
-    quant_params = extra.get("quant_params") or extract_quant_params(int8_model)
-    folded_state = extra.get("folded_fp32_state_dict") or extract_folded_fp32_state_dict(
-        int8_model
-    )
+    quant_params = extract_quant_params(int8_model)
+    folded_state = extract_folded_fp32_state_dict(int8_model)
+    with torch.inference_mode():
+        eager_logits = torch.cat([int8_model(x) for x in eval_inputs.split(1)]).numpy()
 
     exp_dir = artifact_mgr.experiment_dir
     source_sha = file_sha256(ckpt_path)
@@ -242,6 +220,9 @@ def run(
         "parity_thresholds": thresholds.to_dict(),
         "evaluation_split": sample_split,
         "validation_indices": probe_indices,
+        "quant_params": quant_params,
+        "probe_sha256": probe_id,
+        "runtime": runtime_identity(cfg),
     }
 
     expected_files = expected_export_filenames(cfg)
@@ -290,52 +271,25 @@ def run(
                     )
                     staged_files.append((tmp_fp16, final_targets["model_fp16.onnx"]))
 
-                tmp_qdq = tmp_dir / "model_int8_qdq.onnx"
-                qdq_info = export_vision_qdq_onnx(
-                    arch_config=arch_config,
-                    folded_state=folded_state,
-                    quant_params=quant_params,
-                    onnx_path=tmp_qdq,
-                    opset_version=opset,
-                    eval_inputs=eval_inputs,
-                    eval_labels=eval_labels,
-                    seed=seed,
-                    thresholds=thresholds,
-                )
-                staged_files.append((tmp_qdq, final_targets["model_int8_qdq.onnx"]))
-
-                if stage_cfg.get("export_tensorrt_qdq", False):
-                    tmp_trt = tmp_dir / "model_int8_trt_qdq.onnx"
-                    export_metrics["onnx_tensorrt_qdq"] = export_vision_qdq_onnx(
-                        arch_config=arch_config,
-                        folded_state=folded_state,
-                        quant_params=quant_params,
-                        onnx_path=tmp_trt,
-                        opset_version=opset,
-                        tensorrt=True,
-                        eval_inputs=eval_inputs,
-                        eval_labels=eval_labels,
-                        seed=seed,
-                        thresholds=thresholds,
-                    )
-                    staged_files.append((tmp_trt, final_targets["model_int8_trt_qdq.onnx"]))
-
-                export_metrics["onnx_int8_qdq"] = qdq_info
-                export_metrics["onnx"] = qdq_info
-                for mode in ("qdq", "trt_qdq"):
-                    filename = f"model_int8_compact_{mode}.onnx"
-                    if filename not in expected_files:
+                for signed, mode, key in (
+                    (False, "qdq", "onnx_int8_qdq"),
+                    (True, "trt_qdq", "onnx_tensorrt_qdq"),
+                ):
+                    original = tmp_dir / f"model_int8_{mode}.onnx"
+                    if original.name not in expected_files:
                         continue
-                    dest = tmp_dir / filename
-                    info = compact_qdq(
-                        tmp_dir / f"model_int8_{mode}.onnx", dest, eval_inputs.numpy()
-                    )
-                    original = "onnx_tensorrt_qdq" if mode == "trt_qdq" else "onnx_int8_qdq"
-                    info["validation_quality"] = export_metrics[original]["validation_quality"]
-                    if mode == "trt_qdq":
-                        _check_signed_qdq(onnx.load(dest))
-                    export_metrics[f"onnx_compact_{mode}"] = info
-                    staged_files.append((dest, final_targets[filename]))
+                    for compact in (False, True):
+                        dest = tmp_dir / f"model_int8_compact_{mode}.onnx" if compact else original
+                        info = export_vision_qdq_onnx(
+                            arch_config=arch_config, folded_state=folded_state,
+                            quant_params=quant_params, onnx_path=dest, opset_version=opset,
+                            tensorrt=signed, compact_source=original if compact else None,
+                            eval_inputs=eval_inputs, eval_labels=eval_labels,
+                            eager_logits=eager_logits, seed=seed, thresholds=thresholds,
+                        )
+                        export_metrics[f"onnx_compact_{mode}" if compact else key] = info
+                        staged_files.append((dest, final_targets[dest.name]))
+                export_metrics["onnx"] = export_metrics["onnx_int8_qdq"]
 
             logger.info(
                 "[Stage 4] GPU/SBC export complete | FP32 ONNX=%.2f KB | FP16 ONNX=%.2f KB | INT8 QDQ ONNX=%.2f KB (TFLite/C-array skipped)",
@@ -351,6 +305,7 @@ def run(
                     folded_state=folded_state,
                     quant_params=quant_params,
                     onnx_path=tmp_onnx,
+                    eager_logits=eager_logits,
                     opset_version=int(stage_cfg.get("onnx_opset", 17)),
                     eval_inputs=eval_inputs,
                     eval_labels=eval_labels,
@@ -499,28 +454,23 @@ def run(
             staged.name: file_sha256(staged) for staged, _ in staged_files
         }
         if "onnx_int8_qdq" in export_metrics or "tflite" in export_metrics:
-            hardware = evaluate_deployment(cfg, tmp_dir, export_metrics, data_bundle.input_shape)
+            hardware = evaluate_deployment(cfg, tmp_dir, export_metrics, data_bundle.input_shape, checkpoint=ckpt)
             export_metrics["hardware"] = hardware
             if (not validation_only and target_name == "gpu_sbc"
                     and hardware["compliance"]["checks"]["flash_bytes"]["verdict"] == "fail"):
                 raise ValueError(f"Selected ONNX exceeds target.flash_budget_kb ({flash_budget_kb} KB)")
-        for staged_path, final_path in staged_files:
-            os.replace(staged_path, final_path)
+        export_metrics["provenance"] = {
+            "run": artifact_mgr.run_manifest,
+            "stage": "export_edge",
+            "stage_sha256": artifact_mgr.stage_hash("export_edge"),
+            "ancestor_stage_hashes": {
+                **ckpt_prov.get("ancestor_stage_hashes", {}),
+                str(ckpt.get("stage", "quantize_qat")): ckpt_prov.get("stage_sha256"),
+            },
+            "source_checkpoint": ckpt_path.name,
+            "source_sha256": source_sha,
+        }
         _rewrite_promoted_paths(export_metrics, artifact_mgr)
-        cleanup_unselected_exports(cfg, artifact_mgr, expected_files)
-
-    export_metrics["provenance"] = {
-        "run": artifact_mgr.run_manifest,
-        "stage": "export_edge",
-        "stage_sha256": artifact_mgr.stage_hash("export_edge"),
-        "ancestor_stage_hashes": {
-            **ckpt_prov.get("ancestor_stage_hashes", {}),
-            str(ckpt.get("stage", "quantize_qat")): ckpt_prov.get("stage_sha256"),
-        },
-        "source_checkpoint": ckpt_path.name,
-        "source_sha256": source_sha,
-    }
-    if "hardware" in export_metrics:
-        artifact_mgr.save_metrics("hardware_report.json", export_metrics["hardware"])
-    artifact_mgr.save_metrics(metrics_name, export_metrics)
+        validate_evidence(export_metrics, ckpt, thresholds, probe_indices, probe_id)
+        publish(artifact_mgr, tmp_dir, expected_files, possible - expected_files, metrics_name, export_metrics)
     return export_metrics
