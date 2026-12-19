@@ -362,6 +362,7 @@ def _run_single_seed_ablation(
     shared_bundle: Any | None = None,
 ) -> tuple[dict[str, Any], Any]:
     """Execute all controlled ablation configurations for a single deterministic seed."""
+    search_start = time.perf_counter()
     seed_work_dir = output_dir / "ablation_runs" / f"seed_{seed}"
     seed_work_dir.mkdir(parents=True, exist_ok=False)
 
@@ -738,6 +739,7 @@ def _run_single_seed_ablation(
             "split_seed": seed_cfg["dataset"]["split_seed"],
             "order_seed": order_seed,
             "kd_minus_ce_pp": None,
+            "validation_search_seconds": time.perf_counter() - search_start,
             "pruned_arch_config": expected_arch,
             "rows": rows,
             "validation_selection": selection,
@@ -811,9 +813,9 @@ def _score_frozen_seed(seed_cfg, data_bundle, root, entry, frozen):
                 held_out_delta_accuracy_pct=round(100 * result["accuracy"] - baseline_acc, 4),
             )
     row_by_name = {r["configuration"]: r for r in rows}
-    kd_minus_ce_pp = round(
+    kd_minus_ce_pp = (
         row_by_name["+ Retrain (CE + KD)"]["accuracy_pct"]
-        - row_by_name["+ Retrain (CE only, KD disabled)"]["accuracy_pct"], 6,
+        - row_by_name["+ Retrain (CE only, KD disabled)"]["accuracy_pct"]
     )
 
 
@@ -1250,12 +1252,17 @@ def _study_plan(cfg, seeds, ratio, scratch, identity):
         excluded_from_selection=["Baseline FP32", "+ Structured Pruning"],
         test_arm_runtime="pytorch_cpu",
         stages=cfg["stages"],
+        model=cfg["model"],
+        split_seed=identity["run"]["split_seed"],
+        splits=identity["run"]["splits"],
         effective_kd=_configure_stage2_kd(cfg, kd_enabled=True)["stages"]["retrain"],
         qat_method=method,
         qat_activation=type(qat.activation_post_process).__name__,
         ptq_activations={m: type(STAGE3_MOD.build_ptq_qconfig(m, backend).activation()).__name__
                          for m in ("minmax", other)},
         margin_rationale=research.get("margin_rationale"),
+        margin_families={kind: sorted(mapping) for kind, mapping in plan["margins_pp"].items()},
+        minimum_seed_count=5, matched_by="training_seed",
     )
     return plan
 

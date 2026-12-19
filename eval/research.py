@@ -122,6 +122,7 @@ def research_summary(report, identity, inventories, bundle, cfg):
             }
         per_seed[key] = dict(
             order_seed=result["order_seed"],
+            validation_search_seconds=result["validation_search_seconds"],
             arms=rows,
             artifact_sha256=inventories[key],
             selection={
@@ -139,6 +140,9 @@ def research_summary(report, identity, inventories, bundle, cfg):
         splits[name] = {**info, "class_counts": counts}
     return dict(
         schema="research-summary-v1",
+        total_validation_search_seconds=sum(
+            result["validation_search_seconds"] for result in report["per_seed"].values()
+        ),
         total_incremental_train_gflops=sum(
             row["estimated_train_gflops"]
             for result in report["per_seed"].values()
