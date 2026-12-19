@@ -17,11 +17,11 @@ from typing import Any
 
 import matplotlib
 import numpy as np
-import onnxruntime as ort
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from data import build_dataloaders
+from deployment.inference import ort_session
 from eval.benchmark import compute_classification_metrics
 from eval.statistics import adjust_comparisons, paired_comparison, summarize_metric
 from utils.artifacts import (
@@ -411,7 +411,7 @@ def _eval_ort_numpy(
     """Evaluate exported static-batch ONNX graph under ONNX Runtime CPU."""
     if not onnx_path.is_file():
         return None
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    session = ort_session(str(onnx_path))
     in_name = session.get_inputs()[0].name
     dtype = np.float16 if fp16 else np.float32
     preds: list[int] = []

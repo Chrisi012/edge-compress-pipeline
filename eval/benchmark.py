@@ -23,12 +23,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import onnxruntime as ort
 import torch
 import torch.nn as nn
 from tabulate import tabulate
 
 from data import build_dataloaders
+from deployment.inference import ort_session
 from models import build_model, profile_model
 from stages.export import has_any_export_artifacts_on_disk, verify_export_artifacts
 from utils.artifacts import StageArtifactManager, atomic_write_text, file_sha256
@@ -210,10 +210,10 @@ def measure_cpu_latency_ms(
     }
 
 
-def _paired_logits(reference: np.ndarray, candidate: np.ndarray, labels: np.ndarray) -> dict[str, Any]:
+def _paired_logits(reference: np.ndarray, candidate: np.ndarray, labels: np.ndarray, *, step=None) -> dict[str, Any]:
     from stages.export.quality import paired_quality
 
-    return paired_quality(reference, candidate, labels)
+    return paired_quality(reference, candidate, labels, step=step)
 
 
 @torch.inference_mode()
@@ -285,6 +285,8 @@ def verify_tflite_litert(
     if not litert_logits:
         raise ValueError("Cannot verify LiteRT on an empty test split")
     logits = np.concatenate(litert_logits)
+    if not np.isfinite(logits).all():
+        raise ValueError("Non-finite LiteRT logits")
     y_pred_litert = logits.argmax(axis=1)
     diag = compute_classification_metrics(
         y_true=y_true,
@@ -328,9 +330,9 @@ def evaluate_onnx_classifier(
     signed_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a static batch-1 ONNX classifier sample-by-sample with ORT."""
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    session = ort_session(str(onnx_path))
     input_name = session.get_inputs()[0].name
-    signed = ort.InferenceSession(str(signed_path), providers=["CPUExecutionProvider"]) if signed_path else None
+    signed = ort_session(str(signed_path)) if signed_path else None
     eager_logits, wrapper_logits, ort_logits, signed_logits = [], [], [], []
     y_true_list: list[int] = []
     y_pred_list: list[int] = []
@@ -351,6 +353,8 @@ def evaluate_onnx_classifier(
                     signed_logits.append(signed.run(None, {input_name: x_np[i : i + 1]})[0])
             if inferred_classes is None:
                 inferred_classes = int(logits.shape[1])
+            if logits.shape != (1, inferred_classes) or not np.isfinite(logits).all():
+                raise ValueError("Invalid ONNX classifier output")
             pred = int(np.argmax(logits, axis=1)[0])
             y_true_list.append(int(y_np[i]))
             y_pred_list.append(pred)
@@ -367,15 +371,17 @@ def evaluate_onnx_classifier(
     if references is not None:
         labels = np.asarray(y_true_list)
         ref, fake, exported = map(np.concatenate, (eager_logits, wrapper_logits, ort_logits))
+        eager_step = float(eager.classifier.scale)
+        graph_step = float(wrapper.cls_out_fq.scale.item())
         diag["parity"] = {
-            "eager_vs_wrapper": _paired_logits(ref, fake, labels),
-            "wrapper_vs_ort": _paired_logits(fake, exported, labels),
-            "eager_vs_ort": _paired_logits(ref, exported, labels),
+            "eager_vs_wrapper": _paired_logits(ref, fake, labels, step=eager_step),
+            "wrapper_vs_ort": _paired_logits(fake, exported, labels, step=graph_step),
+            "eager_vs_ort": _paired_logits(ref, exported, labels, step=eager_step),
         }
         if signed_logits:
             candidate = np.concatenate(signed_logits)
             diag["parity"]["eager_vs_symmetric_ort"] = {
-                **_paired_logits(ref, candidate, labels),
+                **_paired_logits(ref, candidate, labels, step=eager_step),
                 "accuracy_pct": float(100 * np.mean(candidate.argmax(1) == labels)),
                 "runtime": "onnxruntime_cpu",
             }
@@ -394,7 +400,7 @@ def measure_onnx_latency_ms(
     if timed_runs < 1:
         raise ValueError(f"timed_runs must be >= 1, got {timed_runs}")
 
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    session = ort_session(str(onnx_path))
     input_name = session.get_inputs()[0].name
     static_shape = (1, *input_shape[1:])
     rng = np.random.default_rng(0)
@@ -589,6 +595,10 @@ def run(
                     arch_config, _stage3.extract_folded_fp32_state_dict(eval_model),
                     _stage3.extract_quant_params(eval_model),
                 ).eval()
+                if "trt_qdq" in deployment_name(cfg):
+                    from stages.export.onnx_export import use_signed_activations
+
+                    use_signed_activations(wrapper)
                 references = (eval_model, wrapper)
             peak_sram_kb = profile.peak_sram_kb_int8
             weight_flash_kb = profile.weight_kb_int8_est
@@ -685,7 +695,7 @@ def run(
             disk_kb = onnx_path.stat().st_size / 1024.0
             qdq = stage_key == "export_onnx_int8_qdq"
             weight_bytes = (last_profile.weight_bytes_int8_est if qdq
-                            else last_profile.total_params * np_dtype.itemsize)
+                            else last_profile.folded_params * np_dtype.itemsize)
             signed_path = artifact_mgr.experiment_dir / "model_int8_trt_qdq.onnx"
             onnx_eval = evaluate_onnx_classifier(
                 onnx_path,

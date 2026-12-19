@@ -4,7 +4,8 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-import onnxruntime as ort
+
+from deployment.inference import ort_session
 
 
 def compact_qdq(source: Path, destination: Path, validation=None) -> dict:
@@ -19,9 +20,13 @@ def compact_qdq(source: Path, destination: Path, validation=None) -> dict:
             arrays[node.output[0]] = onnx.numpy_helper.to_array(node.attribute[0].t)
         elif node.op_type == "QuantizeLinear" and node.input[0] in arrays:
             weight, scale, zero = (arrays[n] for n in node.input)
-            if scale.size != 1 or zero.dtype != np.int8 or zero.size != 1 or scale.item() <= 0:
+            if scale.size != 1 or zero.dtype != np.int8 or zero.size != 1 or not np.isfinite(scale).all() or scale.item() <= 0 or zero.item() != 0:
                 raise ValueError("Compact export requires scalar INT8 weight quantization")
-            codes = np.clip(np.rint(weight / scale) + zero, -128, 127).astype(np.int8)
+            with np.errstate(over="ignore", invalid="ignore"):
+                codes = np.rint(weight / scale) + zero
+            if not np.isfinite(codes).all() or np.any((codes < -128) | (codes > 127)):
+                raise ValueError("Invalid or overflowing INT8 weight codes")
+            codes = codes.astype(np.int8)
             graph.initializer.append(onnx.numpy_helper.from_array(codes, node.output[0]))
             graph.node.remove(node)
             folded += 1
@@ -32,10 +37,8 @@ def compact_qdq(source: Path, destination: Path, validation=None) -> dict:
     if not folded:
         raise ValueError("No constant weights found for QDQ compaction")
     onnx.checker.check_model(model)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
     sessions = [
-        ort.InferenceSession(blob, options, providers=["CPUExecutionProvider"])
+        ort_session(blob)
         for blob in (str(source), model.SerializeToString())
     ]
     meta = sessions[0].get_inputs()[0]
