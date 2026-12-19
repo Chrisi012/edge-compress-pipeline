@@ -208,23 +208,40 @@ def _assert_finite_tensor(tensor: torch.Tensor, label: str) -> None:
             raise ValueError(f"Checkpoint tensor '{label}' contains non-finite (NaN/Inf) values.")
 
 
-def _validate_quant_params_dict(quant_params: Any) -> None:
-    """Verify serialized Stage 3 quantization metadata has positive finite scales."""
-    if not isinstance(quant_params, dict):
-        raise ValueError("Checkpoint extra.quant_params must be a dictionary when provided.")
-    in_scale = quant_params.get("input_scale")
-    if not isinstance(in_scale, (int, float)) or isinstance(in_scale, bool) or not math.isfinite(float(in_scale)) or float(in_scale) <= 0.0:
-        raise ValueError(f"Checkpoint quant_params has invalid input_scale: {in_scale!r}")
-    for idx, block in enumerate(quant_params.get("blocks", [])):
-        for s_key in ("weight_scale", "output_scale"):
-            val = block.get(s_key)
-            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
-                raise ValueError(f"Checkpoint quant_params.blocks[{idx}].{s_key} invalid: {val!r}")
-    cls_meta = quant_params.get("classifier", {})
-    for s_key in ("weight_scale", "output_scale"):
-        val = cls_meta.get(s_key)
-        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
-            raise ValueError(f"Checkpoint quant_params.classifier.{s_key} invalid: {val!r}")
+def _validate_quant_params_dict(q: Any, arch: dict | None = None) -> None:
+    """Validate the scalar activation and symmetric weight contract before casting."""
+    def grid(row, prefix):
+        scale = row.get(prefix + "_scale")
+        zero = row.get(prefix + "_zero_point")
+        bounds = torch.finfo(torch.float32)
+        if (type(scale) not in (int, float) or not bounds.tiny <= scale <= bounds.max
+                or type(zero) is not int
+                or (zero != 0 if prefix == "weight" else not 0 <= zero <= 255)):
+            raise ValueError(f"Invalid quant_params {prefix} scale or zero point")
+
+    if (not isinstance(q, dict) or not isinstance(q.get("blocks"), list)
+            or not q["blocks"] or not isinstance(q.get("classifier"), dict)):
+        raise ValueError("Incomplete quant_params")
+    grid(q, "input")
+    for row in [*q["blocks"], q["classifier"]]:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid quant_params entry")
+        grid(row, "weight")
+        grid(row, "output")
+    if arch is None:
+        return
+    prev = arch["in_channels"]
+    for row, width, kernel, stride in zip(q["blocks"], arch["conv_channels"],
+                                          arch["kernel_sizes"], arch["strides"], strict=True):
+        expected = dict(conv_dim=1 if "window_length" in arch else 2, in_channels=prev,
+                        out_channels=width, kernel_size=kernel, stride=stride, padding=kernel//2)
+        if (row.get("has_bias") is not True or
+                any(type(row.get(k)) is not int or row[k] != v for k,v in expected.items())):
+            raise ValueError("Invalid quant_params convolution geometry")
+        prev = width
+    for key, value in (("in_features", prev), ("out_features", arch["num_classes"])):
+        if type(q["classifier"].get(key)) is not int or q["classifier"][key] != value:
+            raise ValueError("quant_params classifier geometry mismatch")
 
 
 def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
@@ -373,8 +390,7 @@ def validate_checkpoint_contract(checkpoint: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(
                 f"Incompatible quantized checkpoint: unfolded BatchNorm keys present ({unfolded_bn_keys[:3]})."
             )
-        if "quant_params" in extra and extra["quant_params"] is not None:
-            _validate_quant_params_dict(extra["quant_params"])
+        _validate_quant_params_dict(extra.get("quant_params"), arch_config)
         if "folded_fp32_state_dict" in extra and extra["folded_fp32_state_dict"] is not None:
             folded_sd = extra["folded_fp32_state_dict"]
             if not isinstance(folded_sd, dict):
@@ -549,7 +565,7 @@ def implementation_identity(cfg):
         "models/quant_diagnostics.py", "utils/artifacts.py", "utils/config.py",
         "utils/training.py", "utils/reproducibility.py", "utils/hardware.py",
         "eval/study.py", "eval/adaptive.py", "eval/research.py", "eval/subject_bootstrap.py", "models/deployment.py",
-        "models/liveness.py", "models/compact_qdq.py", "eval/run_ablation.py", "eval/ablation_cache.py", "eval/benchmark.py",
+        "models/liveness.py", "models/graph_geometry.py", "deployment/inference.py", "models/compact_qdq.py", "eval/run_ablation.py", "eval/ablation_cache.py", "eval/benchmark.py",
         "eval/runtime.py", "eval/statistics.py", "eval/robustness.py", "eval/pareto_sweep.py",
     ]
     family = "imu" if cfg["target"]["name"] == "esp32" else "vision"

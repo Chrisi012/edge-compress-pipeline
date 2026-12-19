@@ -1,6 +1,7 @@
 """Streaming validation diagnostics at quantized operator boundaries."""
 
 import copy
+import math
 
 import torch
 import torch.nn.functional as F
@@ -42,10 +43,16 @@ def layer_errors(reference, quantized, loader):
                     module.dilation,
                     module.groups,
                 )
-            codes = torch.round(raw / output.q_scale()) + output.q_zero_point()
+            if not torch.isfinite(raw).all() or not torch.isfinite(baseline[name]).all():
+                raise ValueError(f"Non-finite diagnostic inputs at {name}")
+            if not math.isfinite(output.q_scale()) or output.q_scale() <= 0:
+                raise ValueError(f"Invalid scale at {name}")
+            codes = torch.round(raw.double() / output.q_scale()) + output.q_zero_point()
             q = output.int_repr()
             limits = torch.iinfo(q.dtype)
-            error = (output.dequantize() - baseline[name]).abs()
+            error = (output.dequantize().double() - baseline[name]).abs()
+            if not torch.isfinite(error).all() or not torch.isfinite(codes).all():
+                raise ValueError(f"Invalid quantization diagnostics at {name}")
             item = stats.setdefault(
                 name,
                 dict(
@@ -59,8 +66,8 @@ def layer_errors(reference, quantized, loader):
                 ),
             )
             item["elements"] += q.numel()
-            item["ref_sum"] += baseline[name].sum().item()
-            item["ref_sq_sum"] += baseline[name].square().sum().item()
+            item["ref_sum"] += baseline[name].double().sum().item()
+            item["ref_sq_sum"] += baseline[name].double().square().sum().item()
             item["abs_sum"] += error.sum().item()
             item["max_abs"] = max(error.max().item(), item["max_abs"])
             item["endpoints"] += int(((q == limits.min) | (q == limits.max)).sum())
@@ -73,7 +80,7 @@ def layer_errors(reference, quantized, loader):
     pairs = [("input", folded.quant, quantized.quant)]
     pairs.extend(
         (f"conv_{i}", ref.conv, q.conv)
-        for i, (ref, q) in enumerate(zip(folded.blocks, quantized.blocks))
+        for i, (ref, q) in enumerate(zip(folded.blocks, quantized.blocks, strict=True))
     )
     pairs.append(("classifier", folded.classifier, quantized.classifier))
     try:
@@ -86,6 +93,8 @@ def layer_errors(reference, quantized, loader):
     finally:
         for handle in handles:
             handle.remove()
+    if len(stats) != len(pairs):
+        raise ValueError("Missing quantization observations")
     for item in stats.values():
         n = item["elements"]
         item["reference_mean"] = item.pop("ref_sum") / n

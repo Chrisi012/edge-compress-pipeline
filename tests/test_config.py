@@ -207,7 +207,9 @@ def test_checkpoint_contract_rejects_mismatched_arch_config_and_bad_schema(
         model_state_dict=int8_model.state_dict(),
         model_config=arch_cfg,
         stage="quantize_qat",
-        extra={"backend": "qnnpack", "observer": "minmax"},
+        extra={"backend": "qnnpack", "observer": "minmax",
+               "quant_params": stage3.extract_quant_params(int8_model),
+               "folded_fp32_state_dict": stage3.extract_folded_fp32_state_dict(int8_model)},
     )
     q_ckpt = mgr.load_checkpoint("quantized.pth")
     bad_q_cls = {**q_ckpt, "arch_config": {**arch_cfg, "num_classes": 7}}

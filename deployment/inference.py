@@ -8,6 +8,16 @@ from pathlib import Path
 import numpy as np
 
 
+def ort_session(source):
+    """Use one CPU execution contract, including unfused Q/DQ on x86."""
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    return ort.InferenceSession(source, options, providers=["CPUExecutionProvider"])
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -27,6 +37,10 @@ def verify(root):
     meta = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
     if not set(meta["models"].values()) <= files.keys():
         raise ValueError("Unverified model")
+    if "export_inventory" in meta:
+        verified = meta["export_inventory"]["files"]
+        if any(verified.get(name) != files[name] for name in meta["models"].values()):
+            raise ValueError("Model disagrees with export inventory")
     if "hardware" in meta:
         selected = meta["models"][meta["default"]]
         resources = meta["hardware"]["resources"]
@@ -68,11 +82,7 @@ def predict(root, meta, mode, samples):
             logits = interpreter.get_tensor(out["index"])[0].astype(np.float32)
             yield (logits - out_zero) * out_scale
     else:
-        import onnxruntime as ort
-
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+        session = ort_session(str(path))
         dtype = np.float16 if mode == "fp16" else np.float32
         name = session.get_inputs()[0].name
         for x in samples:

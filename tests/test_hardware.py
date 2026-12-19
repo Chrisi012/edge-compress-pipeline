@@ -1,6 +1,7 @@
 """Boundary, evidence, Pareto, liveness and immutable search regression tests."""
 
 import copy
+import importlib.util
 import json
 from pathlib import Path
 
@@ -212,7 +213,10 @@ def test_cold_sweep_never_iterates_test_and_can_rescore(tmp_path, monkeypatch):
     source = root / "pareto_sweep.json"
     snapshot = source.read_bytes()
     replay = sweep.run_pareto_sweep(cfg, rescore=source)
-    assert replay["selection"]["selected_id"]
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        assert replay["selection"]["selected_id"] is None
+    else:
+        assert replay["selection"]["selected_id"]
     assert replay["report_dir"] != str(root)
     assert snapshot == source.read_bytes()
     assert replay["points"][0]["compliance"]["checks"]["latency_ms"]["source"] == "measured"
@@ -225,7 +229,7 @@ def test_cold_sweep_never_iterates_test_and_can_rescore(tmp_path, monkeypatch):
     stale["optimization"].pop("measurements")
     with pytest.raises(ValueError, match="runtime|identity"):
         sweep.run_pareto_sweep(stale, rescore=source)
-    Path(replay["selection"]["artifact"]).write_bytes(b"changed")
+    (root / p["run_dir"] / p["resources"]["filename"]).write_bytes(b"changed")
     with pytest.raises(ValueError, match="binary"):
         sweep.run_pareto_sweep(cfg, rescore=source)
 

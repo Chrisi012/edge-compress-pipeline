@@ -14,7 +14,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from utils.artifacts import atomic_write_text, validate_artifact_filename
+from utils.artifacts import (
+    _validate_quant_params_dict,
+    atomic_write_text,
+    validate_artifact_filename,
+)
 
 _C_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -241,10 +245,14 @@ def generate_test_sample_header(
     in_c, win_len = int(window_ct.shape[0]), int(window_ct.shape[1])
     window_tc = np.ascontiguousarray(window_ct.T, dtype=np.float32)  # (T, C)
 
-    in_scale = max(float(quant_params["input_scale"]), 1e-12)
+    _validate_quant_params_dict(quant_params)
+    labels = [ground_truth_class, *(label for _,label,_ in additional_windows)]
+    if any(type(y) is not int or not 0 <= y < int8_model.classifier.out_features for y in labels):
+        raise ValueError("Invalid golden vector labels")
+    in_scale = float(quant_params["input_scale"])
     in_zp = int(quant_params["input_zero_point"]) - 128
     cls_meta = quant_params["classifier"]
-    out_scale = max(float(cls_meta["output_scale"]), 1e-12)
+    out_scale = float(cls_meta["output_scale"])
     out_zp = int(cls_meta["output_zero_point"]) - 128
 
     if importlib.util.find_spec("ai_edge_litert") is not None:
@@ -255,29 +263,9 @@ def generate_test_sample_header(
         in_det = interp.get_input_details()[0]
         out_det = interp.get_output_details()[0]
 
-        det_in_s, det_in_zp = in_det.get("quantization", (0.0, 0))
-        if det_in_s == 0.0 and "quantization_parameters" in in_det:
-            scales = in_det["quantization_parameters"].get("scales", [])
-            zps = in_det["quantization_parameters"].get("zero_points", [])
-            if len(scales) > 0:
-                det_in_s = float(scales[0])
-            if len(zps) > 0:
-                det_in_zp = int(zps[0])
-        if det_in_s > 0.0:
-            in_scale = float(det_in_s)
-            in_zp = int(det_in_zp)
-
-        det_out_s, det_out_zp = out_det.get("quantization", (0.0, 0))
-        if det_out_s == 0.0 and "quantization_parameters" in out_det:
-            scales = out_det["quantization_parameters"].get("scales", [])
-            zps = out_det["quantization_parameters"].get("zero_points", [])
-            if len(scales) > 0:
-                det_out_s = float(scales[0])
-            if len(zps) > 0:
-                det_out_zp = int(zps[0])
-        if det_out_s > 0.0:
-            out_scale = float(det_out_s)
-            out_zp = int(det_out_zp)
+        for det, scale, zero in ((in_det, in_scale, in_zp), (out_det, out_scale, out_zp)):
+            if (det["dtype"] != np.int8 or det.get("quantization") != (float(np.float32(scale)), zero)):
+                raise ValueError("Golden vector quantization disagrees with LiteRT")
 
         xq_tc = np.clip(np.round(window_tc / in_scale) + in_zp, -128, 127).astype(np.int8)
         xq_nhwc = np.ascontiguousarray(xq_tc.reshape(1, 1, win_len, in_c), dtype=np.int8)

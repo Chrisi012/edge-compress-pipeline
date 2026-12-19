@@ -4,7 +4,7 @@
 
 The published five-seed UCI-HAR and EuroSAT tables, robustness results, plots and selections retain their original RC1 protocol. The old export probes drew on held-out data, QAT observers could update on training batches, and the selector could favor checkpoint-only arms or return a budget violator. A validation ranking alone cannot establish independence of that entire workflow. Historical held-out scores remain descriptive. Neither study has been repeated under the revised controls.
 
-Training and early stopping use training and validation respectively. PTQ and QAT observer updates use only calibration batches. Stage 4 uses validation for numerical acceptance, class comparisons and firmware vectors. The ablation freezes the complete study across seeds and arms before evaluating any test example. Eager test metrics for the scientific controls and the selected export's final host score are reported separately.
+Training and early stopping use training and validation respectively. PTQ and QAT activation observers update only on calibration batches. QAT weight observers track changing parameters through the configured freeze epoch. Stage 4 uses validation for numerical acceptance, class comparisons and firmware vectors. The ablation freezes the complete study across seeds and arms before evaluating any test example. Eager test metrics for the scientific controls and the selected export's final host score are reported separately.
 
 Only passing exports with sufficient budget evidence can win. Checkpoint-only controls remain in the study, with deployment status `unverified`. An empty eligible set returns `no_feasible_solution` and CLI status 2. A blocked seed has no held-out score. The study does not aggregate a partial set of winners. See [runtime scoring and resource limits](hardware_optimization.md).
 
@@ -41,7 +41,35 @@ Drops are reference minus graph, in percentage points. All unlisted classes had 
 | Affine QDQ | 2700 (100%) | None | 91.2222 (0) | 90.8871 (0) |
 | Signed QDQ | 2696 (99.8519%) | AnnualCrop 1/300, Highway 1/250, River 2/250 | 91.0370 (+0.0741) | 90.6850 (+0.0870) |
 
+## RC1 numerical audit and signed drift
+
+The preceding historical INT8 rows compare each wrapper with its own graph. They measure serialization error. A signed wrapper changes the grid on which inference runs, so one step of serialization error does not bound the difference from eager QAT.
+
+A validation-only replay used the two ONNX hashes and ordered split hash above, ORT 1.32.0 CPU, basic optimizations, one intra-op thread and batch size one. This replay could verify the original graphs and 2,700 ordered examples. The matching QAT checkpoint and original inventory were unavailable. The **18.53049 signed steps** below are independently reproduced **against affine ONNX**. The reported historical eager comparison remains unverified.
+
+| Reference → candidate | Mean absolute | P95 | P99 | Max | Max in reference steps | Top-1 matches | Accuracy drop | Macro-F1 drop |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Affine → signed | 0.161529 | 0.523016 | 1.011743 | 3.068428 | 23.92914 | 2,685/2,700 | 0.18519 pp | 0.20209 pp |
+
+The output step changes from 0.128230 to 0.165588. Per-class disagreements in dataset label order were `[5, 2, 4, 1, 0, 1, 0, 0, 2, 0]`. Nine predictions went from correct to incorrect and four changed the other way.
+
+To isolate the cause, start each diagnostic from the affine graph. Keep all weights, weight scales and biases identical. Replace each selected activation scale with the signed graph's corresponding initializer and point **both** Q and DQ zero inputs at a scalar INT8 zero. Run the same validation inputs again without optimizing any thresholds.
+
+| Grids replaced | Max absolute change | Top-1 changes |
+| --- | ---: | ---: |
+| Input only | 2.308135 | 17 |
+| Four block outputs including pooled output | 1.923447 | 9 |
+| Classifier output only | 3.730780 | 2 |
+| All activation grids | 3.068428 | 15 |
+
+Replacing all six grids reproduced the signed graph's logits exactly. These effects interact. The affine output zero point of 164 limits positive logits to `91 × 0.128230 ≈ 11.67`. Zero-centering expands the positive endpoint to `127 × 0.165588 ≈ 21.03` and coarsens the grid. The input step also changes from 0.026178 to 0.039988. This explains why a small wrapper-to-graph error can accompany substantial conversion drift. No historical graph is newly qualified by this diagnostic.
+
 ## Acceptance policy
+
+- Each affine, signed and compact graph must pass three comparisons on identical labeled validation indices. Wrapper → graph retains the **2.5 graph-step** serialization maximum including the extra numerical probes. Eager → wrapper and eager → final graph each have independent limits of **12.75 maximum and 2.55 mean eager steps** over labeled probes. These RC1 engineering budgets limit any one logit to 5% of the original 255-interval span and average drift to 1%. A coarser candidate scale cannot make these limits easier to pass. The existing top-1 and metric gates apply to each comparison. Compact logits must also equal source logits exactly.
+- Export, compaction, scoring, robustness and bundled inference share ORT CPU basic optimization with one intra-op thread. The inventory binds model hashes, the hardware report and complete export metrics, including ordered probe identity, runtime versions, scales, thresholds and all three comparisons. Checkpoint geometry and graph operators must agree. Earlier exports without this evidence require regeneration in a fresh directory.
+- Stage 4 uses a single-writer rollback journal and publishes the inventory last. Readers reject an unfinished transaction. The next enabled export restores the previous generation before retrying. Preserve the journal and previous files together. These hashes detect changes against retained evidence and provide no signature against replacement of the entire directory.
+- Without LiteRT, IMU structural exports remain diagnostic. Eager predictions cannot qualify a bundle, Pareto point or final deployment. Physical validation remains pending on both targets.
 
 - The research FP16 cap is **0.10**. Rounding the observed maximum up to the next hundredth leaves 0.00744 headroom. There is no evidence here requiring 0.15. The standard vision limit stays at 0.025. The QDQ limit stays at 2.5 output steps, half a step beyond the observed affine maximum.
 - Real-data profiles require at least 99.9% floating and 99% INT8 agreement, and at most 0.5 pp degradation in **each** of accuracy and Macro-F1. At 2,700 examples these allow at most two and 27 flips respectively and 13 net lost correct predictions. The separate F1 cap also protects minority classes. Synthetic profiles use a smoke-test policy of 99.9% floating, 90% INT8 and 10 pp loss, allowing at most 12 INT8 flips on 128 probes. These are engineering acceptance rules. They provide no confidence bound on generalization.

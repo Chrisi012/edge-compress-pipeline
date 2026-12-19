@@ -1,10 +1,44 @@
 """Paired validation metrics shared by the graph exporters and host benchmarks."""
 
+import math
+
 import numpy as np
 
 
 class ExportQualityError(ValueError):
     """An evaluated graph failed an acceptance threshold."""
+
+
+def validate_probes(inputs, labels, classes, limit):
+    if (
+        not hasattr(inputs, "is_floating_point")
+        or not inputs.is_floating_point()
+        or inputs.ndim not in (3, 4)
+        or type(limit) is not int
+        or not 0 < len(inputs) <= limit
+        or not inputs.numel()
+        or not inputs.float().isfinite().all()
+    ):
+        raise ValueError("Invalid or missing validation probes")
+    y = np.asarray(labels)
+    if y.shape != (len(inputs),) or y.dtype.kind not in "iu" or y.min() < 0 or y.max() >= classes:
+        raise ValueError("Invalid or missing validation labels")
+
+
+def enforce_conversion(result, thresholds, leg):
+    enforce_quality(result, thresholds)
+    for field in ("max_diff_steps", "mean_diff_steps"):
+        value = result.get(field)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Missing or non-finite {leg} step error")
+    if (
+        result["max_diff_steps"] > thresholds.conversion_max_eager_steps
+        or result["mean_diff_steps"] > thresholds.conversion_mean_eager_steps
+    ):
+        raise ExportQualityError(
+            f"{leg} parity failure in eager steps: max={result['max_diff_steps']:.5g}, "
+            f"mean={result['mean_diff_steps']:.5g}"
+        )
 
 
 def paired_quality(reference, candidate, labels, *, step=None):
@@ -14,6 +48,7 @@ def paired_quality(reference, candidate, labels, *, step=None):
     if (
         ref.ndim != 2
         or not len(ref)
+        or ref.shape[1] < 2
         or ref.shape != got.shape
         or not np.isfinite(ref).all()
         or not np.isfinite(got).all()
@@ -24,7 +59,11 @@ def paired_quality(reference, candidate, labels, *, step=None):
     ):
         raise ValueError("Invalid paired logits or labels")
     n = ref.shape[1]
-    error = np.abs(got - ref)
+    labels = labels.astype(np.int64)
+    with np.errstate(over="ignore"):
+        error = np.abs(got - ref)
+        if not np.isfinite(error.sum()) or not np.isfinite(np.abs(ref).sum()):
+            raise ValueError("Overflow computing logit errors")
     a, b = ref.argmax(1), got.argmax(1)
 
     def scores(pred):
@@ -55,15 +94,27 @@ def paired_quality(reference, candidate, labels, *, step=None):
         macro_f1_drop_pp=before["macro_f1_pct"] - after["macro_f1_pct"],
     )
     if step is not None:
-        if not np.isfinite(step) or step <= 0:
+        if (
+            not isinstance(step, (int, float, np.floating))
+            or isinstance(step, bool)
+            or not math.isfinite(step)
+            or step <= 0
+        ):
             raise ValueError("Invalid quantization step")
+        step = float(step)
         result["output_step"] = step
         for key in ("max", "mean", "p95", "p99"):
             result[key + "_diff_steps"] = result[key + "_abs_diff"] / step
+    if any(isinstance(v, float) and not math.isfinite(v) for v in result.values()):
+        raise ValueError("Non-finite parity metric")
     return result
 
 
 def enforce_quality(result, thresholds, *, floating=False):
+    for key in ("top1_agreement_pct", "accuracy_drop_pp", "macro_f1_drop_pp"):
+        v = result.get(key)
+        if type(v) not in (int, float) or not math.isfinite(v) or not -100 <= v <= 100:
+            raise ValueError(f"Missing or invalid parity metric {key}")
     minimum = thresholds.min_top1_agreement_pct
     if floating:
         minimum = max(minimum, thresholds.min_fp_top1_agreement_pct)
@@ -74,3 +125,32 @@ def enforce_quality(result, thresholds, *, floating=False):
             f"(minimum {minimum}%), worst metric drop {loss:.4f} pp "
             f"(limit {thresholds.max_metric_drop_pp} pp)"
         )
+
+
+def validation_probes(bundle, limit):
+    """Cover every available class, starting with its low/high-amplitude examples."""
+    dataset = bundle.datasets["val"]
+    if not len(dataset):
+        raise ValueError("Export requires validation data")
+    validate_probes(dataset.x, dataset.y.cpu().numpy(), len(bundle.class_names), len(dataset))
+    groups = {}
+    for i, (x, y) in enumerate(zip(dataset.x, dataset.y, strict=True)):
+        groups.setdefault(int(y), []).append((float(x.abs().max()), i))
+    if type(limit) is not int or limit < len(groups):
+        raise ValueError("eval_samples must cover every validation class")
+    if limit >= len(dataset):
+        indices = list(range(len(dataset)))
+    else:
+        counts = dict.fromkeys(groups, 0)
+        remaining = limit
+        while remaining:
+            for label, group in groups.items():
+                if remaining and counts[label] < len(group):
+                    counts[label] += 1
+                    remaining -= 1
+        indices = []
+        for label, group in groups.items():
+            ordered = sorted(group)
+            for position in np.linspace(0, len(group) - 1, counts[label], dtype=int):
+                indices.append(ordered[position][1])
+    return dataset.x[indices].float().cpu(), dataset.y[indices].cpu().numpy(), indices

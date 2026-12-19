@@ -277,7 +277,9 @@ def rank_candidates(points: list[dict], cfg: dict, measurements: dict) -> dict:
     remaining = {}
     for p in points:
         p["compliance"] = assess(cfg, p["resources"], measurements)
-        if p["validation"].get("missing_target_evidence"):
+        val = p["validation"]
+        if (val.get("missing_target_evidence")
+                or val.get("host", val).get("runtime") == "eager_int8_proxy"):
             p["compliance"].update(feasible=False, reason="missing_runtime_validation")
             if p["compliance"]["status"] != "infeasible":
                 p["compliance"]["status"] = "unverified"

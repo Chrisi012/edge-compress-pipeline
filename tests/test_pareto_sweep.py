@@ -115,7 +115,11 @@ def test_pareto_sweep_reuses_baseline_and_generates_reports_and_plot(
     assert reversed_run["candidate_root"] != report["candidate_root"]
     assert reversed_run["selection"]["fronts"] == report["selection"]["fronts"]
     assert reversed_run["selection"]["selected_id"] == report["selection"]["selected_id"]
-    assert Path(report["selection"]["artifact"]).is_file()
+    if importlib.util.find_spec("ai_edge_litert") is None:
+        assert report["selection"]["selected_id"] is None
+        assert all(p["rank"] is None for p in points)
+    else:
+        assert Path(report["selection"]["artifact"]).is_file()
 
     required_keys = {
         "target_ratio",

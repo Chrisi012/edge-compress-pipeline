@@ -90,7 +90,7 @@ def _files(root, cfg):
         if folder.name.startswith(("04_", "05_", "06_")):
             names.update(cfg["stages"][k]["checkpoint_name"] for k in ("quantize_qat","retrain"))
             if (folder / metrics).is_file():
-                names.update(required | {metrics})
+                names.update(required | {metrics, "export_inventory.json", "hardware_report.json"})
         for name in sorted(names):
             path = folder / name
             if path.is_symlink() or not path.is_file():
