@@ -10,8 +10,10 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
+    from .evidence import digest, seal
     from .inference import sha, verify
 else:
+    from evidence import digest, seal
     from inference import sha, verify
 
 
@@ -21,7 +23,16 @@ def energy_per_inference(path, start, elapsed, runs):
         if reader.fieldnames != ["timestamp_us", "power_mw"]:
             raise ValueError("Expected timestamp_us,power_mw")
         samples = np.array([[float(r["timestamp_us"]), float(r["power_mw"])] for r in reader])
-    if len(samples) < 2 or not np.isfinite(samples).all():
+    return integrate(samples, start, elapsed, runs)
+
+
+def integrate(samples, start, elapsed, runs):
+    if (
+        samples.ndim != 2
+        or samples.shape[1] != 2
+        or len(samples) < 2
+        or not np.isfinite(samples).all()
+    ):
         raise ValueError("Invalid power trace")
     times, power = samples.T
     end = start + elapsed
@@ -49,7 +60,11 @@ def parse_log(text, digest, vectors):
         raise ValueError("Expected exactly one complete benchmark")
     row = rows[0]
     if (
-        row["artifact_sha256"] != digest
+        type(vectors) is not int
+        or vectors < 2
+        or type(row["vectors"]) is not int
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+        or row["artifact_sha256"] != digest
         or row["numerical_parity"] is not True
         or row["vectors"] != vectors
         or row["chip"] not in ("esp32", "esp32c3")
@@ -87,11 +102,16 @@ def parse_log(text, digest, vectors):
     return row
 
 
-def stream_summary(text):
+def stream_summary(text, build=None):
     """Summarize live windows separately from inference-only EDGE_BENCH."""
     rows = []
     memory = []
     for line in text.splitlines():
+        if build and ("EDGE_MEMORY phase=stream " in line or "jitter_abs_mean_us=" in line):
+            if ("EDGE_MEMORY phase=stream " in line) != (
+                len(rows) == len(memory) + 1
+            ) or "=-" in line:
+                raise ValueError("Unpaired live telemetry")
         if "EDGE_MEMORY phase=stream " in line:
             memory.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
         if "jitter_abs_mean_us=" in line:
@@ -121,7 +141,42 @@ def stream_summary(text):
         not {"stack_watermark", "min_free_internal"} <= r.keys() for r in memory
     ):
         raise ValueError("Incomplete live memory telemetry")
+    extra = {}
+    if build:
+        if len(rows) < 10 or any(
+            row["seq"] != build["window"] + i * build["hop"]
+            or row["dropped"]
+            or row["errors"]
+            or row["gaps"]
+            or row["queue"] >= build["queue_depth"]
+            or not 0 < row["last_sample_to_result_us"] < row["window_to_result_us"]
+            or row["jitter_max_us"] > build["period_us"] // 2
+            or abs(
+                row["window_to_result_us"]
+                - row["last_sample_to_result_us"]
+                - (build["window"] - 1) * build["period_us"]
+            )
+            > (build["window"] - 1) * build["period_us"] // 2
+            for i, row in enumerate(rows)
+        ):
+            raise ValueError("Insufficient or discontinuous live stream")
+        if any(
+            not (
+                0 < m["acquisition_stack"] <= 4096
+                and 0 < m["stack_watermark"] <= 8192
+                and 0 < m["min_free_internal"] <= m["free_internal"] <= m["heap_total"]
+                and 0 < m["largest_block"] <= m["free_internal"]
+            )
+            for m in memory
+        ):
+            raise ValueError("Invalid task or heap telemetry")
+        extra = dict(
+            min_acquisition_stack=min(m["acquisition_stack"] for m in memory),
+            peak_sampled_heap_bytes=max(m["heap_total"] - m["free_internal"] for m in memory),
+            heap_high_water_bytes=max(m["heap_total"] - m["min_free_internal"] for m in memory),
+        )
     return dict(
+        **extra,
         windows=len(rows),
         min_stack_watermark=min(r["stack_watermark"] for r in memory),
         min_free_internal=min(r["min_free_internal"] for r in memory),
@@ -138,10 +193,51 @@ def stream_summary(text):
     )
 
 
+def capture_evidence(text, build):
+    """Retain the measurements needed to replay qualification without raw sensor samples."""
+    lines = [
+        line
+        for line in text.splitlines()
+        if any(
+            tag in line
+            for tag in (
+                "Golden index=",
+                "EDGE_PRED ",
+                "EDGE_BENCH ",
+                "EDGE_MEMORY phase=stream ",
+                "jitter_abs_mean_us=",
+            )
+        )
+    ]
+    golden = [
+        list(map(int, values))
+        for values in re.findall(
+            r"Golden index=(\d+) expected=(\d+) predicted=(\d+) max_int8_diff=(\d+)", text
+        )
+    ]
+    predictions = re.findall(r"EDGE_PRED (\d+) (\d+) ([0-9a-f]{64})\b", text)
+    if not predictions or any(int(v[0]) != i for i, v in enumerate(predictions)):
+        raise ValueError("Missing or unordered validation predictions")
+    stream = stream_summary(text, build)
+    if not stream:
+        raise ValueError("Missing live stream")
+    return dict(
+        capture="\n".join(lines),
+        stream=stream,
+        golden=golden,
+        input_sha256=digest([v[2] for v in predictions]),
+        predictions=[int(v[1]) for v in predictions],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--power", type=Path)
+    parser.add_argument(
+        "--power-sync", type=Path, help="Synchronization record in the ESP timer domain"
+    )
+    parser.add_argument("--build", type=Path, help="Live build acceptance.json")
     parser.add_argument("--device-id", required=True)
     parser.add_argument("--context", type=Path, help="Predeclared physical campaign context JSON")
     parser.add_argument("--output", type=Path, required=True)
@@ -156,19 +252,56 @@ def main():
     )
     if row["model_bytes"] != model.stat().st_size:
         raise ValueError("Model payload size mismatch")
-    if args.power:
-        row["energy_mj"] = energy_per_inference(
-            args.power, row["start_us"], row["elapsed_us"], row["runs"]
-        )
     report = dict(
         device_id=args.device_id, runtime="tflm", target="esp32", batch_size=1, benchmark=row
     )
     report["stream"] = stream_summary(args.log.read_text(encoding="utf-8"))
     report["input_shape"] = [1, 1, meta["input_shape"][2], meta["input_shape"][1]]
+    if args.build:
+        build = json.loads(args.build.read_text(encoding="utf-8"))
+        image = args.build.parent / "esp32_imu_classifier.bin"
+        if (
+            sha(image) != build["application_sha256"]
+            or image.stat().st_size != build["flash_bytes"]
+        ):
+            raise ValueError("Wrong linked image")
+        for name, path in {
+            "linker_map_sha256": image.with_suffix(".map"),
+            "sdkconfig_sha256": image.parent.parent / "sdkconfig",
+            "lock_sha256": image.parent.parent / "dependencies.lock",
+            "golden_sha256": root / "firmware/main/test_sample.h",
+        }.items():
+            if sha(path) != build[name]:
+                raise ValueError(f"Stale build evidence: {name}")
+        build.update(
+            window=meta["input_shape"][2], period_us=int(1e6 / meta["sensor"]["sample_rate_hz"])
+        )
+        raw = capture_evidence(args.log.read_text(encoding="utf-8"), build)
+        report.update(
+            build=build,
+            capture=raw["capture"],
+            stream=raw["stream"],
+            validation=dict(
+                split="val", split_sha256=meta["validation_sha256"], predictions=raw["predictions"]
+            ),
+        )
+    if bool(args.power) != bool(args.power_sync):
+        parser.error("Provide both a power trace and its synchronization record")
+    if args.power:
+        report["power_sync"] = json.loads(args.power_sync.read_text(encoding="utf-8"))
+        if report["power_sync"]["trace_sha256"] != sha(args.power):
+            raise ValueError("Wrong synchronized trace")
+        row["energy_mj"] = energy_per_inference(
+            args.power, row["start_us"], row["elapsed_us"], row["runs"]
+        )
+        with args.power.open(encoding="utf-8") as f:
+            report["power_trace"] = [
+                [float(r["timestamp_us"]), float(r["power_mw"])] for r in csv.DictReader(f)
+            ]
     if args.context:
         report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
     with args.output.open("x", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, allow_nan=False)
+        json.dump(seal(report), f, indent=2, allow_nan=False)
 
 
 if __name__ == "__main__":

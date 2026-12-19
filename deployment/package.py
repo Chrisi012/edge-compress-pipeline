@@ -10,8 +10,9 @@ import numpy as np
 
 from data import build_dataloaders
 from deployment.inference import sha, verify
+from models.deployment import compute_ops
 from stages.export import verify_export_artifacts
-from utils.artifacts import StageArtifactManager
+from utils.artifacts import StageArtifactManager, split_digest
 from utils.config import load_config, validate_config
 
 HERE = Path(__file__).resolve().parent
@@ -37,8 +38,10 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
     hardware = export.get("hardware")
     if hardware is None:
         raise ValueError("Enable deployment export in Stage 4")
-    if esp and (export["tflite"].get("litert_checked") is not True
-                or export.get("test_sample", {}).get("parity_backend") != "ai_edge_litert"):
+    if esp and (
+        export["tflite"].get("litert_checked") is not True
+        or export.get("test_sample", {}).get("parity_backend") != "ai_edge_litert"
+    ):
         raise ValueError("Regenerate Stage 4 with LiteRT for firmware validation")
     if not hardware["compliance"]["feasible"] and not for_measurement:
         raise ValueError("No feasible deployment. Use --for-measurement to collect evidence.")
@@ -75,7 +78,7 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
         architecture=ckpt["arch_config"],
     )
     files = {name: name for name in models.values()}
-    scripts = ["inference.py"]
+    scripts = ["inference.py", "evidence.py"]
     if esp:
         if (
             export["test_sample"].get("model_sha256")
@@ -97,10 +100,13 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
         }
         for name in ("model_data.h", "model_data.cc", "sensor_params.h", "test_sample.h"):
             files[name] = "firmware/main/" + name
-        scripts.extend(["recording.py", "telemetry.py"])
+        scripts.extend(["recording.py", "telemetry.py", "serial_validation.py"])
     else:
         if "int8" in models:
             meta["output_step"] = export["onnx_tensorrt_qdq"]["output_step"]
+        meta["compute_ops"] = {
+            key: compute_ops(mgr.experiment_dir / name) for key, name in models.items()
+        }
         scripts.append("tensorrt_runner.py")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -133,13 +139,17 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
         for script in scripts:
             shutil.copy2(HERE / script, root / script)
         val = bundle.datasets["val"]
+        meta["validation_sha256"] = split_digest(val)
+        if for_measurement:
+            samples = len(val)
         indices = np.linspace(0, len(val) - 1, min(len(val), samples), dtype=int)
         meta["sample_indices"] = indices.tolist()
         np.save(root / "samples.npy", np.stack([val[int(i)][0].numpy() for i in indices]))
         (root / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         (root / "labels.json").write_text(json.dumps(list(bundle.class_names)), encoding="utf-8")
         (root / "requirements.txt").write_text(
-            "numpy>=1.26,<3\n" + ("ai-edge-litert==2.4.1\n" if esp else "onnxruntime==1.32.0\n"),
+            "numpy>=1.26,<3\n"
+            + ("ai-edge-litert==2.4.1\npyserial==3.5\n" if esp else "onnxruntime==1.32.0\n"),
             encoding="utf-8",
         )
         (root / "README.md").write_text(

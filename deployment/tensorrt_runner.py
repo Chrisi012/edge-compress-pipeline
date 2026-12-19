@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import platform
 import re
 import time
 from contextlib import ExitStack
@@ -10,66 +11,118 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
+    from .evidence import sample_hash, seal
     from .inference import predict, sha, verify
 else:
+    from evidence import sample_hash, seal
     from inference import predict, sha, verify
 
 
-def precision_report(layers, requested):
-    """Report observable input/weight formats. Never infer precision from builder flags."""
+def _dtype(value):
+    aliases = {"half": "fp16", "float16": "fp16", "float": "fp32", "float32": "fp32"}
+    tokens = re.findall(
+        r"\b(?:int8|half|fp16|float16|fp32|float32|float|bf16|int32|int4|fp8)\b", str(value), re.I
+    )
+    types = {aliases.get(t.lower(), t.lower()) for t in tokens}
+    return types.pop() if len(types) == 1 else None
+
+
+def precision_report(layers, requested, expected=None):
+    """Match inspector records to named graph compute nodes, including fused activations."""
+    if requested not in ("fp32", "fp16", "int8") or not isinstance(layers, list):
+        raise ValueError("Invalid precision inspection")
+    expected = expected or {}
+    coverage = {name: [] for name in expected}
     compute = []
     for layer in layers:
         kind = str(layer.get("LayerType", "")) + " " + str(layer.get("ParameterType", ""))
-        # TensorRT can emit the classifier as a kgen kernel with only ONNX metadata.
-        # Leave explicit Q/DQ and reformat boundaries out of compute coverage.
+        name = layer.get("Name") or "<unnamed>"
         metadata = str(layer.get("Metadata", ""))
-        identified = re.search(
-            "convolution|gemm|matmul|matrixmultiply|fullyconnected|pool|foreignnode",
-            kind + " " + metadata,
-            re.I,
-        )
-        opaque = (
-            not identified and "kgen" in kind.lower() and "quantizelinear" not in metadata.lower()
-        )
-        if not identified and not opaque:
-            continue
-        inputs = layer.get("Inputs") or []
-        fmt = inputs[0].get("Format/Datatype", "") if inputs and isinstance(inputs[0], dict) else ""
-        weights = layer.get("Weights", {})
-        weight_type = weights.get("Type", "") if isinstance(weights, dict) else ""
-
-        def dtype(name):
-            match = re.search(r"\b(int8|fp16|half|float16|fp32|float32|float|bf16)\b", name, re.I)
-            if not match:
-                return None
-            value = match[1].lower()
-            return {"half": "fp16", "float16": "fp16", "float": "fp32", "float32": "fp32"}.get(
-                value, value
+        nodes = re.findall(r"\[ONNX Layer: ([^\]]+)\]", metadata)
+        covered = sorted(set(expected).intersection(nodes or [name]))
+        # Ignore only identifiable transport, shape or quantization boundaries.
+        if not covered and (
+            kind.strip().lower().split(" ")[0] in {"reformat", "noop", "shuffle", "constant"}
+            or (
+                "kgen" in kind.lower()
+                and nodes
+                and all(
+                    re.fullmatch(r"(?:Dequantize|Quantize)Linear(?:_\d+)?", n.split("/")[-1])
+                    for n in nodes
+                )
             )
-
-        types = [dtype(fmt), dtype(weight_type)]
-        observed = {x for x in types if x}
+        ):
+            continue
+        for node in covered:
+            coverage[node].append(name)
+        operands = layer.get("Inputs") or []
+        formats = [v.get("Format/Datatype", "") if isinstance(v, dict) else "" for v in operands]
+        weights = layer.get("Weights")
+        weight_type = weights.get("Type") if isinstance(weights, dict) else None
+        types = [_dtype(v) for v in formats]
+        if weights is not None:
+            types.append(_dtype(weight_type))
+        outputs = [
+            v.get("Format/Datatype", "") if isinstance(v, dict) else ""
+            for v in layer.get("Outputs", []) or []
+        ]
+        types.extend(_dtype(v) for v in outputs)
+        for field in ("Precision", "ComputePrecision"):
+            if field in layer:
+                types.append(_dtype(layer[field]))
+        bias = layer.get("Bias")
+        if bias is not None and (not isinstance(bias, dict) or bias.get("Count", 1)):
+            dtype = _dtype(bias.get("Type")) if isinstance(bias, dict) else None
+            if (requested, dtype) != ("int8", "int32"):
+                types.append(dtype)
+        ops = {expected[n] for n in covered}
+        weighted = bool(ops & {"Conv", "Gemm", "MatMul"}) or re.search(
+            "convolution|gemm|matmul|matrixmultiply|fullyconnected", kind + " " + metadata, re.I
+        )
+        unknown = (
+            not covered
+            or not formats
+            or not outputs
+            or "<unnamed>" == name
+            or bool(
+                ops
+                - {"Gemm", "MatMul", "Conv", "Clip", "AveragePool", "GlobalAveragePool", "MaxPool"}
+            )
+            or not re.search(
+                "convolution|gemm|matmul|matrixmultiply|fullyconnected|pool|activation|pointwise|kgen",
+                kind,
+                re.I,
+            )
+            or sum(expected[n] in ("Gemm", "MatMul", "Conv") for n in covered) > 1
+            or None in types
+            or (weighted and len(formats) < 2 and not weight_type)
+            or bool(re.search("foreignnode|plugin|opaque", kind, re.I))
+        )
         status = (
-            "fallback"
-            if observed - {requested}
-            else "unknown"
-            if not types[0] or opaque or "foreignnode" in kind.lower()
-            else "matched"
+            "fallback" if set(types) - {None, requested} else "unknown" if unknown else "matched"
         )
         compute.append(
             dict(
-                name=layer.get("Name"),
+                name=name,
                 operation=kind.strip(),
                 metadata=metadata,
-                input_format=fmt,
+                covered=covered,
+                input_formats=formats,
+                output_formats=outputs,
+                bias=bias,
                 weight_type=weight_type,
                 status=status,
             )
         )
+    unresolved = [n for n, owners in coverage.items() if len(owners) != 1]
     return dict(
         layers=compute,
+        coverage=coverage,
+        unresolved=unresolved,
         fallback=[x["name"] for x in compute if x["status"] == "fallback"],
-        verified_formats=bool(compute) and all(x["status"] == "matched" for x in compute),
+        verified_formats=bool(coverage and compute)
+        and not unresolved
+        and all(x["status"] == "matched" for x in compute),
     )
 
 
@@ -115,7 +168,19 @@ def cuda(result):
     return values[0] if len(values) == 1 else values
 
 
-def execute(engine, trt, runtime, samples, runs):
+def _system_memory():
+    """System-wide shared RAM in use. Do not add process RSS or CUDA allocations."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    data = {
+        name: int(value)
+        for name, value in re.findall(r"^(MemTotal|MemFree):\s+(\d+)", meminfo.read_text(), re.M)
+    }
+    return (data["MemTotal"] - data["MemFree"]) * 1024
+
+
+def execute(engine, trt, runtime, samples, runs, sensors):
     context = engine.create_execution_context()
     if context is None:
         raise RuntimeError("Could not create execution context")
@@ -156,16 +221,26 @@ def execute(engine, trt, runtime, samples, runs):
             outputs.append(y[0].astype(np.float32, copy=True))
         for _ in range(10):
             invoke()
+        snapshots = [sensor_snapshot(*sensors)]
         times = []
         start = time.perf_counter_ns()
-        for _ in range(runs):
+        for i in range(runs):
+            if i == runs // 2 and all(sensors):
+                snapshots.append(sensor_snapshot(*sensors))
             t = time.perf_counter_ns()
             invoke()
             times.append((time.perf_counter_ns() - t) / 1e6)
-        elapsed = (time.perf_counter_ns() - start) / 1e9
+        end = time.perf_counter_ns()
+        elapsed = (end - start) / 1e9
+        snapshots.append(sensor_snapshot(*sensors))
         return np.stack(outputs), dict(
+            snapshots=snapshots,
+            durations_ms=times,
+            start_ns=start,
+            end_ns=end,
             runs=runs,
             warmup=10,
+            elapsed_seconds=elapsed,
             throughput_hz=runs / elapsed,
             **{
                 f"p{q}_ms": float(np.percentile(times, q, method="inverted_cdf"))
@@ -174,7 +249,7 @@ def execute(engine, trt, runtime, samples, runs):
         )
 
 
-def build_and_run(root, meta, mode, output, runs, workspace_mib):
+def build_and_run(root, meta, mode, output, runs, workspace_mib, sensors=(None, None)):
     import tensorrt as trt
 
     try:
@@ -220,13 +295,19 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib):
     details = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
     (output / f"{mode}.layers.json").write_text(details, encoding="utf-8")
     layers = json.loads(details)
-    formats = precision_report(layers["Layers"] if isinstance(layers, dict) else layers, mode)
-    actual, latency = execute(engine, trt, runtime, samples, runs)
+    layers = layers["Layers"] if isinstance(layers, dict) else layers
+    expected = meta["compute_ops"][key]
+    formats = precision_report(layers, mode, expected)
+    actual, latency = execute(engine, trt, runtime, samples, runs, sensors)
     atol, rtol = (2 * meta["output_step"] + 1e-5, 0.0) if mode == "int8" else (0.025, 0.02)
     if mode == "fp32":
         atol, rtol = 1e-4, 1e-5
     return dict(
         input_shape=meta["input_shape"],
+        machine=platform.machine(),
+        board=Path("/proc/device-tree/model").read_text().strip("\x00")
+        if Path("/proc/device-tree/model").is_file()
+        else None,
         mode=mode,
         device=bytes(props.name).split(b"\0")[0].decode(),
         tensorrt=trt.__version__,
@@ -234,13 +315,31 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib):
         model_sha256=sha(model),
         plan_sha256=sha(plan),
         plan_bytes=plan.stat().st_size,
+        model_bytes=model.stat().st_size,
         workspace_limit_mib=workspace_mib,
+        builder=dict(
+            workspace_limit_mib=workspace_mib,
+            tf32=False,
+            fp16=mode != "fp32",
+            int8=mode == "int8",
+            version=trt.__version__,
+        ),
         context_bytes=int(
             engine.device_memory_size_v2
             if hasattr(engine, "device_memory_size_v2")
             else engine.device_memory_size
         ),
         precision=formats,
+        inspector=layers,
+        expected_ops=expected,
+        output_step=meta.get("output_step"),
+        golden_sha256=sample_hash(samples),
+        validation=dict(
+            split="val",
+            split_sha256=meta["validation_sha256"],
+            predictions=actual.argmax(1).tolist(),
+        ),
+        logits=dict(reference=reference.tolist(), actual=actual.tolist()),
         parity=parity(reference, actual, atol, rtol),
         latency=latency,
     )
@@ -248,7 +347,7 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib):
 
 def sensor_snapshot(temperature, power):
     """Optional operator-selected Linux hwmon readings, outside timed invocations."""
-    result = {"timestamp_ns": time.time_ns()}
+    result = {"timestamp_ns": time.perf_counter_ns(), "system_used_bytes": _system_memory()}
     for key, path in (("temperature_millicelsius", temperature), ("power_microwatts", power)):
         if path is not None:
             value = int(path.read_text().strip())
@@ -278,17 +377,19 @@ def main():
     success = True
     modes = {"both": ["fp16", "int8"], "all": ["fp32", "fp16", "int8"]}
     for mode in modes.get(args.mode, [args.mode]):
-        before = sensor_snapshot(args.temperature, args.power)
-        report = build_and_run(root, meta, mode, args.output, args.runs, args.workspace_mib)
-        if args.temperature or args.power:
-            report["build_and_run_snapshots"] = [
-                before,
-                sensor_snapshot(args.temperature, args.power),
-            ]
+        report = build_and_run(
+            root,
+            meta,
+            mode,
+            args.output,
+            args.runs,
+            args.workspace_mib,
+            (args.temperature, args.power),
+        )
         report.update(device_id=args.device_id, runtime="tensorrt", target="gpu_sbc")
         if args.context:
             report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
-        payload = json.dumps(report, indent=2, allow_nan=False)
+        payload = json.dumps(seal(report), indent=2, allow_nan=False)
         (args.output / f"{mode}.json").write_text(payload, encoding="utf-8")
         print(payload)
         if not report["precision"]["verified_formats"]:
