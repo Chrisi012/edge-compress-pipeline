@@ -262,7 +262,8 @@ def verify_export_artifacts(
         raise ValueError("Export provenance mismatch: execution runtime")
     if deployment_name(cfg) in expected_files:
         updated = evaluate_deployment(
-            cfg, artifact_mgr.experiment_dir, metrics, bundle.input_shape, checkpoint=ckpt
+            cfg, artifact_mgr.experiment_dir, metrics, bundle.input_shape,
+            checkpoint=ckpt, validation=bundle.datasets["val"],
         )
         recorded = metrics.get("hardware", {}).get("resources", {})
         if any(recorded.get(k) != v for k, v in updated["resources"].items() if k != "memory"):

@@ -24,7 +24,7 @@ Set `enabled: false` to reuse a stage checkpoint. Keep the original data availab
 
 **Retain RC1.** A [300-image EuroSAT validation diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md) reproduced the noise sensitivity across FP32, QAT INT8 and ORT. The historical 52.56% retention averages 18 stresses. At σ = 0.10 the historical 6.17% is absolute Macro-F1. See the [validation curves](docs/assets/radiometric_validation.svg) and [adaptive screen](docs/METHODOLOGY.md#adaptive-screen) before interpreting either number.
 
-Both live ESP32 builds exceeded the 256 KiB example Flash constraint. The RTX 3050 host showed floating-point pooling in an INT8 request. Physical ESP32, ESP32-C3 and Jetson acceptance remains blocked. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
+Both size-optimized synthetic live builds now fit the unchanged 256 KiB application Flash cap. See the [linker and runtime evidence](docs/ROBUSTNESS_ACCEPTANCE.md#hardware-evidence). The RTX 3050 host showed floating-point pooling in an INT8 request. Physical ESP32, ESP32-C3 and Jetson acceptance remains blocked. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
 
 ## Statistical reporting for new studies
 

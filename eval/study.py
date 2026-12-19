@@ -6,7 +6,7 @@ from pathlib import Path
 
 from eval.ablation_cache import cache_identity, load_seed
 from utils.artifacts import _digest, atomic_write_json, file_sha256
-from utils.hardware import deployment_name
+from utils.hardware import deployment_name, matching_validation
 from utils.reproducibility import loader_settings
 
 
@@ -31,6 +31,7 @@ def qualified(cfg, hardware, validation, size):
         compliance.get("feasible") is True
         and compliance["status"] in {"estimated_feasible", "measured_feasible"}
         and (not opt.get("require_measured") or compliance["status"] == "measured_feasible")
+        and matching_validation(cfg,compliance,validation)
         and not validation.get("missing_target_evidence")
         and (not opt.get("runtime_validation") or validation.get("provisional") is False)
         and host.get("runtime") == required

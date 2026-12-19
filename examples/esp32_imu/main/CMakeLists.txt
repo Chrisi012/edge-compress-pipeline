@@ -22,4 +22,6 @@ idf_component_register(
     REQUIRES driver esp_timer esp-tflite-micro esp_partition app_update bootloader_support mbedtls
 )
 
+file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/test_sample.h" GOLDEN_HEADER_SHA)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE EDGE_GOLDEN_SHA="${GOLDEN_HEADER_SHA}")
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)

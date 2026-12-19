@@ -458,7 +458,10 @@ def run(
             staged.name: file_sha256(staged) for staged, _ in staged_files
         }
         if screen_only or "onnx_int8_qdq" in export_metrics or "tflite" in export_metrics:
-            hardware = evaluate_deployment(cfg, tmp_dir, export_metrics, data_bundle.input_shape, checkpoint=ckpt)
+            hardware = evaluate_deployment(
+                cfg, tmp_dir, export_metrics, data_bundle.input_shape,
+                checkpoint=ckpt, validation=data_bundle.datasets["val"],
+            )
             export_metrics["hardware"] = hardware
             if (not validation_only and target_name == "gpu_sbc"
                     and hardware["compliance"]["checks"]["flash_bytes"]["verdict"] == "fail"):

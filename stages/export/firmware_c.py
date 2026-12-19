@@ -381,5 +381,6 @@ def generate_test_sample_header(
         "output_zero_point": int(out_zp),
         "parity_backend": parity_backend,
         "golden_indices": [int(v[0]) for v in vectors],
+        "golden_predictions": [int(np.argmax(v[3])) for v in vectors],
         "model_sha256": digest,
     }

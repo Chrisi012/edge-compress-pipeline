@@ -1,6 +1,6 @@
 # Edge Deployment Guide
 
-See [RC1 build sizes, host precision and blockers](ROBUSTNESS_ACCEPTANCE.md#hardware-evidence) before deployment. Both live images exceed the example Flash limit. Capture [campaign context](hardware_optimization.md#re-score-hardware-results) before collecting target evidence.
+See [RC1 build sizes, host precision and blockers](ROBUSTNESS_ACCEPTANCE.md#hardware-evidence) before deployment. Both optimized CI examples fit the 256 KiB application cap. Repeat the check for every live image. Capture [campaign context](hardware_optimization.md#re-score-hardware-results) before collecting target evidence.
 
 This guide documents end-to-end artifact generation, host-side runtime parity checks, and target deployment procedures for both supported hardware classes in `edge-compress-pipeline`:
 
