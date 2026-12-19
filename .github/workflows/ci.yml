@@ -58,7 +58,18 @@ jobs:
           done
       - name: Synthetic pipelines and numerical export verification
         run: |
-          python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # This lock has no LiteRT. Require the precise blocked outcome.
+            python - <<'PY'
+          from run_pipeline import run_pipeline
+          from utils.config import load_config
+          result = run_pipeline(load_config("configs/ci/imu_esp32_ci.yaml"))
+          assert result["hardware"]["reason"] == "missing_litert_parity"
+          assert not result["hardware"]["feasible"] and "validation_freeze_sha256" not in result
+          PY
+          else
+            python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml
+          fi
           python run_pipeline.py --config configs/ci/gpu_sbc_ci.yaml
       - name: Verify the vision bundle with ONNX Runtime
         run: |

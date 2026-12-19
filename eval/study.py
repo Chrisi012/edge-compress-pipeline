@@ -158,6 +158,8 @@ def single_panel(cfg, manager, bundle, export, *, create=False):
     ]:
         raise ValueError("Use the complete ablation study for a multi-seed test")
     artifacts = dict(export["artifact_sha256"])
+    for filename in ("export_inventory.json", "hardware_report.json"):
+        artifacts[filename] = file_sha256(manager.metrics_path(filename))
     lineage = {}
     manager.bind_run(cfg, bundle)
     for key in ("train_base", "prune", "retrain", "quantize_qat"):

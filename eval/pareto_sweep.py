@@ -114,7 +114,9 @@ def _candidate(cfg, bundle, root, baseline, ratio, round_to, min_channels):
         }
     else:
         point["int8_tflite_flash_kb"] = point["deployed_size_kb"]
-    manager.save_metrics("candidate.json", point)
+    manager.save_metrics("candidate.json", dict(
+        point, inventory_sha256=file_sha256(manager.metrics_path("export_inventory.json"))
+    ))
     return point
 
 
@@ -394,6 +396,15 @@ def run_pareto_sweep(
                 or file_sha256(path) != resource["sha256"]
             ):
                 raise ValueError("Deployment binary or profile changed")
+            manager = StageArtifactManager(folder.name, folder.parent)
+            verified = stage4.verify_export_artifacts(config, manager, bundle)
+            inventory = file_sha256(manager.metrics_path("export_inventory.json"))
+            actual = verified["hardware"]["resources"]
+            if (inventory != saved["inventory_sha256"]
+                    or p["macs"] != actual["macs"]
+                    or p["channels"] != verified["arch_config"]["conv_channels"]
+                    or any(resource.get(k) != v for k,v in actual.items() if k != "memory")):
+                raise ValueError("Changed deployment evidence")
             host = saved["validation"].get("host", saved["validation"]).copy()
             host.pop("missing_target_evidence", None)
             p["validation"] = runtime_score(cfg, bundle, resource["sha256"], host)
