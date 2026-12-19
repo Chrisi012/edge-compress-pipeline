@@ -33,7 +33,7 @@ namespace {
 
 constexpr const char* kTag = "esp32_imu_tflm";
 constexpr size_t kTensorArenaSize = CONFIG_EDGE_ARENA_BYTES;
-constexpr int kWarmupRuns = 5;
+constexpr int kWarmupRuns = 10;
 constexpr int kBenchmarkRuns = CONFIG_EDGE_BENCH_RUNS;
 
 alignas(16) uint8_t tensor_arena[kTensorArenaSize];
@@ -96,7 +96,7 @@ bool VerifyGolden(tflite::MicroInterpreter& interpreter, TfLiteTensor* input,
       max_diff = std::max(max_diff, std::abs(output->data.int8[c] - vector.logits[c]));
     }
     const int predicted = ArgmaxInt8(output->data.int8, kNumClasses);
-    ESP_LOGI(kTag, "Golden index=%d expected=%d predicted=%d max_int8_diff=%d",
+    std::printf("Golden index=%d expected=%d predicted=%d max_int8_diff=%d\n",
              vector.index, vector.predicted, predicted, max_diff);
     if (predicted != vector.predicted ||
         (kGoldenFromLiteRT && max_diff > CONFIG_EDGE_LOGIT_TOLERANCE)) return false;
@@ -112,13 +112,23 @@ bool VerifyModelHash() {
   return std::strcmp(hex, kModelSHA256) == 0;
 }
 
+#ifdef CONFIG_EDGE_LIVE_IMU
+TaskHandle_t acquisition_task;
+#endif
+
 void LogMemory(const char* phase) {
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-  ESP_LOGI(kTag, "EDGE_MEMORY phase=%s free_internal=%u min_free_internal=%u "
-           "largest_block=%u stack_watermark=%u", phase,
+  std::printf("EDGE_MEMORY phase=%s free_internal=%u min_free_internal=%u "
+           "largest_block=%u stack_watermark=%u heap_total=%u acquisition_stack=%u\n", phase,
            unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_minimum_free_size(caps)),
            unsigned(heap_caps_get_largest_free_block(caps)),
-           unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+           unsigned(uxTaskGetStackHighWaterMark(nullptr)), unsigned(heap_caps_get_total_size(caps)),
+#ifdef CONFIG_EDGE_LIVE_IMU
+           acquisition_task ? unsigned(uxTaskGetStackHighWaterMark(acquisition_task)) : 0U
+#else
+           0U
+#endif
+  );
 }
 
 bool Benchmark(tflite::MicroInterpreter& interpreter, TfLiteTensor* input) {
@@ -141,15 +151,28 @@ bool Benchmark(tflite::MicroInterpreter& interpreter, TfLiteTensor* input) {
   const esp_partition_pos_t part{app->address, app->size};
   esp_image_metadata_t meta{};
   if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &part, &meta) != ESP_OK) return false;
+  // Hash exactly the linked application binary, including the appended image hash.
+  esp_partition_mmap_handle_t mapping;
+  const void* image = nullptr;
+  if (esp_partition_mmap(app, 0, meta.image_len, ESP_PARTITION_MMAP_DATA, &image, &mapping) != ESP_OK)
+    return false;
+  unsigned char digest[32];
+  const int status = mbedtls_sha256(static_cast<const unsigned char*>(image), meta.image_len, digest, 0);
+  esp_partition_munmap(mapping);
+  if (status != 0) return false;
+  char hex[65]{};
+  for (int i = 0; i < 32; ++i) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-  ESP_LOGI(kTag,
+  std::printf(
            "EDGE_BENCH {\"chip\":\"%s\",\"artifact_sha256\":\"%s\","
-           "\"vectors\":%d,\"numerical_parity\":%s,\"runs\":%d,"
+           "\"application_sha256\":\"%s\",\"golden_sha256\":\"%s\","
+           "\"logit_tolerance\":%d,\"warmup\":%d,\"vectors\":%d,\"numerical_parity\":%s,\"runs\":%d,"
            "\"start_us\":%lld,\"elapsed_us\":%lld,\"p50_us\":%u,\"p95_us\":%u,"
            "\"p99_us\":%u,\"throughput_hz\":%.3f,\"model_bytes\":%u,"
            "\"flash_bytes\":%u,\"arena_bytes\":%u,\"arena_capacity\":%u,"
-           "\"internal_heap_total\":%u,\"internal_heap_min_free\":%u}",
-           CONFIG_IDF_TARGET, kModelSHA256, kGoldenCount, kGoldenFromLiteRT ? "true" : "false",
+           "\"internal_heap_total\":%u,\"internal_heap_min_free\":%u}\n",
+           CONFIG_IDF_TARGET, kModelSHA256, hex, EDGE_GOLDEN_SHA, CONFIG_EDGE_LOGIT_TOLERANCE,
+           kWarmupRuns, kGoldenCount, kGoldenFromLiteRT ? "true" : "false",
            kBenchmarkRuns, static_cast<long long>(start), static_cast<long long>(elapsed),
            unsigned(percentile(50)), unsigned(percentile(95)), unsigned(percentile(99)),
            1e6 * kBenchmarkRuns / elapsed, unsigned(model_data_len), unsigned(meta.image_len),
@@ -172,7 +195,50 @@ struct Reading {
 QueueHandle_t queue;
 esp32_imu::Mpu6050I2c imu;
 
+// Optional, host-driven validation before acquisition. Acknowledge small chunks
+// so the default nonblocking UART console never needs to buffer an entire window.
+int ReadChar() {
+  const auto deadline = esp_timer_get_time() + 2000000;
+  while (esp_timer_get_time() < deadline) {
+    const int c = std::getchar();
+    if (c != EOF) return c;
+    clearerr(stdin);
+    vTaskDelay(1);
+  }
+  return EOF;
+}
+
+bool ValidateSerial(tflite::MicroInterpreter& interpreter) {
+  auto* input = interpreter.input(0);
+  std::printf("EDGE_VALIDATE ready\n");
+  int cmd = ReadChar();
+  for (int i = 0; cmd == 'V'; ++i) {
+    for (size_t j = 0; j < input->bytes; ++j) {
+      if (j % 32 == 0) std::printf("EDGE_NEXT\n");
+      unsigned value = 0;
+      for (int digit = 0; digit < 2; ++digit) {
+        int c = ReadChar();
+        if (c >= '0' && c <= '9') c -= '0';
+        else if (c >= 'a' && c <= 'f') c -= 'a' - 10;
+        else return false;
+        value = value * 16 + c;
+      }
+      input->data.uint8[j] = static_cast<uint8_t>(value);
+    }
+    unsigned char hash[32];
+    if (mbedtls_sha256(input->data.uint8, input->bytes, hash, 0) != 0 ||
+        interpreter.Invoke() != kTfLiteOk) return false;
+    std::printf("EDGE_PRED %d %d ", i, ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses));
+    for (unsigned char byte : hash) std::printf("%02x", static_cast<unsigned>(byte));
+    std::printf("\n");
+    cmd = ReadChar();
+    if (cmd == EOF) return false;
+  }
+  return cmd == EOF || cmd == 'X';
+}
+
 void Acquire(void*) {
+  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   TickType_t wake = xTaskGetTickCount();
   uint32_t seq = 0, dropped = 0, errors = 0;
   for (;;) {
@@ -195,6 +261,10 @@ void Acquire(void*) {
 void Infer(void* context) {
   auto& interpreter = *static_cast<tflite::MicroInterpreter*>(context);
   auto* input = interpreter.input(0);
+  // Both stacks and the queue now exist. Keep acquisition paused during the timed run.
+  if (!Benchmark(interpreter, input)) abort();
+  LogMemory("benchmark");
+  xTaskNotifyGive(acquisition_task);
   static esp32_imu::WindowRing<kWindowLength, kInputChannels, CONFIG_EDGE_WINDOW_HOP> ring;
   esp32_imu::ImuPreprocessor filter;
   int64_t last = 0, max_jitter = 0, sum_jitter = 0;
@@ -235,9 +305,9 @@ void Infer(void* context) {
     }
     const auto prediction = ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses);
     const int64_t result_us = esp_timer_get_time();
-    ESP_LOGI(kTag, "class=%s seq=%u dropped=%u errors=%u gaps=%u "
+    std::printf("class=%s seq=%u dropped=%u errors=%u gaps=%u "
              "jitter_abs_mean_us=%lld jitter_max_us=%lld queue=%u "
-             "last_sample_to_result_us=%lld window_to_result_us=%lld",
+             "last_sample_to_result_us=%lld window_to_result_us=%lld\n",
              kClassNames[prediction], unsigned(prev), unsigned(item.dropped),
              unsigned(item.errors), unsigned(gaps),
              static_cast<long long>(intervals ? sum_jitter / intervals : 0),
@@ -253,7 +323,7 @@ void Infer(void* context) {
 }  // namespace
 
 extern "C" void app_main(void) {
-  ESP_LOGI(kTag, "Loaded INT8 TFLM flatbuffer (%u bytes, shape=[1,1,%d,%d], classes=%d)",
+  std::printf("Loaded INT8 TFLM flatbuffer (%u bytes, shape=[1,1,%d,%d], classes=%d)\n",
            model_data_len, kWindowLength, kInputChannels, kNumClasses);
 
   if (!VerifyModelHash()) {
@@ -288,7 +358,7 @@ extern "C" void app_main(void) {
     return;
   }
 
-  ESP_LOGI(kTag, "AllocateTensors OK | arena_used_bytes=%u / %u",
+  std::printf("AllocateTensors OK | arena_used_bytes=%u / %u\n",
            static_cast<unsigned int>(interpreter.arena_used_bytes()),
            static_cast<unsigned int>(kTensorArenaSize));
 
@@ -298,16 +368,19 @@ extern "C" void app_main(void) {
     return;
   }
 
-  if (!VerifyGolden(interpreter, input, output) || !Benchmark(interpreter, input)) {
+  if (!VerifyGolden(interpreter, input, output)) {
     ESP_LOGE(kTag, "Golden parity or benchmark FAILED");
     return;
   }
+#ifndef CONFIG_EDGE_LIVE_IMU
+  if (!Benchmark(interpreter, input)) abort();
   LogMemory("benchmark");
-#ifdef CONFIG_EDGE_LIVE_IMU
+#else
+  if (!ValidateSerial(interpreter)) abort();
   ESP_ERROR_CHECK(imu.Init());
   queue = xQueueCreate(CONFIG_EDGE_QUEUE_DEPTH, sizeof(Reading));
-  if (!queue || xTaskCreate(Infer, "edge_infer", 8192, &interpreter, 4, nullptr) != pdPASS ||
-      xTaskCreate(Acquire, "edge_sample", 4096, nullptr, 6, nullptr) != pdPASS) {
+  if (!queue || xTaskCreate(Acquire, "edge_sample", 4096, nullptr, 6, &acquisition_task) != pdPASS ||
+      xTaskCreate(Infer, "edge_infer", 8192, &interpreter, 4, nullptr) != pdPASS) {
     ESP_LOGE(kTag, "Stream task allocation failed");
     abort();
   }

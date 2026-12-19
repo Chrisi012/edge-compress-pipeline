@@ -32,3 +32,34 @@ if versions(sys.argv[1]) != versions("dependencies.lock"):
 PY
 idf.py size | tee build/size.txt
 sha256sum build/esp32_imu_classifier.bin > build/firmware.sha256
+python - "$chip" "$mode" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+chip, mode = sys.argv[1:]
+image = Path("build/esp32_imu_classifier.bin")
+link = image.with_suffix(".map")
+# ESP32-C3 .dram0.dummy aliases IRAM and must never be charged twice.
+sections = {name: int(size, 16) for name, size in re.findall(
+    r"^\.(iram0\.(?:vectors|text|data|bss)|dram0\.(?:data|bss)|noinit)\s+0x\w+\s+(0x\w+)",
+    link.read_text(), re.M)}
+if not {"dram0.data", "dram0.bss", "iram0.text"} <= sections.keys():
+    raise SystemExit("Missing linked RAM sections")
+cfg = dict(re.findall(r"^CONFIG_EDGE_(\w+)=(\d+)$", Path("sdkconfig").read_text(), re.M))
+size = image.stat().st_size
+report = dict(chip=chip, mode=mode, idf="5.3.2", application_sha256=sha(image),
+              flash_bytes=size, flash_limit_bytes=256*1024,
+              flash_pass=size <= 256*1024 if mode == "live" else None,
+              sdkconfig_sha256=sha("sdkconfig"), lock_sha256=sha("dependencies.lock"),
+              linker_map_sha256=sha(link), golden_sha256=sha("main/test_sample.h"),
+              sections=sections, static_ram_bytes=sum(sections.values()),
+              arena_capacity=int(cfg["ARENA_BYTES"]), logit_tolerance=int(cfg["LOGIT_TOLERANCE"]),
+              hop=int(cfg["WINDOW_HOP"]), queue_depth=int(cfg["QUEUE_DEPTH"]))
+Path("build/acceptance.json").write_text(json.dumps(report, indent=2))
+print(json.dumps(report))
+if report["flash_pass"] is False:
+    raise SystemExit("Live application exceeds 256 KiB Flash acceptance limit")
+PY

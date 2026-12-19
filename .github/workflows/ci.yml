@@ -117,6 +117,8 @@ jobs:
             firmware/build/partition_table/partition-table.bin
             firmware/build/flash_args
             firmware/build/size.txt
+            firmware/build/acceptance.json
+            firmware/build/esp32_imu_classifier.map
             firmware/build/firmware.sha256
             firmware/sdkconfig
             firmware/dependencies.lock
