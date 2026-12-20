@@ -1,5 +1,7 @@
 # Evidence for export and model selection
 
+The [optional NVIDIA ModelOpt Max PTQ profile](MODELOPT_PTQ.md) produces validation diagnostics from a pinned Stage 2 checkpoint. Its floating-output evidence stays outside the registered affine and LiteRT qualification paths.
+
 ## Scope of the historical results
 
 The published five-seed UCI-HAR and EuroSAT tables, robustness results, plots and selections retain their original RC1 protocol. The old export probes drew on held-out data, QAT observers could update on training batches, and the selector could favor checkpoint-only arms or return a budget violator. A validation ranking alone cannot establish independence of that entire workflow. Historical held-out scores remain descriptive. Neither study has been repeated under the revised controls.
