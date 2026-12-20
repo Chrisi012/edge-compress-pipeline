@@ -14,11 +14,11 @@ import torch
 
 from data import build_dataloaders
 from deployment.inference import ort_session
-from deployment.modelopt_graph import inspect_qdq
+from deployment.modelopt_graph import inspect_qdq, separate_conv_bias
 from models import profile_model
 from models.graph_geometry import verify_geometry
 from stages.export.integrity import probe_identity, resolve_parity_thresholds
-from stages.export.onnx_export import _build_probe_batch
+from stages.export.onnx_export import _accumulator_bias, _build_probe_batch
 from stages.export.quality import ExportQualityError, ParityAudit, paired_quality, validation_probes
 from utils.artifacts import (
     _digest,
@@ -115,19 +115,31 @@ def _export_cpu(model, sample, path, arch):
         do_constant_folding=True,
     )
     graph = onnx.load(path, load_external_data=False)
+    separate_conv_bias(graph)
     scales = inspect_qdq(graph, arch)
     params = dict(cpu.named_parameters())
+    # PR #19's grid is diagnostic here. ModelOpt adds the full bias in FP32.
+    bias_errors = {}
+    for i, block in enumerate(cpu.blocks):
+        key = f"blocks.{i}.conv"
+        bias = block.conv.bias.detach()
+        projected = _accumulator_bias(bias, scales[key + ".input"], scales[key + ".weight"])
+        bias_errors[key] = float((projected - bias).abs().max())
     for tensor in graph.graph.initializer:
-        if tensor.name not in params or not np.array_equal(
-            onnx.numpy_helper.to_array(tensor), params[tensor.name].detach().numpy()
-        ):
+        if tensor.name not in params:
             raise ValueError(f"Unexpected serialized parameter {tensor.name}")
+        expected = params[tensor.name].detach().numpy()
+        if tensor.name.endswith(".conv.bias"):
+            expected = expected.reshape(1, -1, 1, 1)
+        if not np.array_equal(onnx.numpy_helper.to_array(tensor), expected):
+            raise ValueError(f"Changed serialized parameter {tensor.name}")
     for key, scale in scales.items():
         quantizer = cpu.get_submodule(key + "_quantizer")
         expected = quantizer.amax.detach().reshape(-1).numpy() / 127
         if not np.array_equal(expected, np.asarray(scale).reshape(-1)):
             raise ValueError(f"Serialized scale differs from Max calibration at {key}")
-    return scales
+    onnx.save(graph, path)
+    return scales, bias_errors
 
 
 def _compare(reference, native, graph, labels, gates):
@@ -220,7 +232,7 @@ def run(cfg, checkpoint_path, checkpoint_sha256, output, *, device, bundle=None)
         stage = Path(tmp) / "candidate"
         stage.mkdir()
         path = stage / GRAPH
-        scales = _export_cpu(native, probes[:1], path, checkpoint["arch_config"])
+        scales, bias_errors = _export_cpu(native, probes[:1], path, checkpoint["arch_config"])
         shape = tuple(probes[:1].shape)
         profile = profile_model(fp, shape)
         verify_geometry(path, checkpoint["arch_config"], shape, profile)
@@ -268,6 +280,8 @@ def run(cfg, checkpoint_path, checkpoint_sha256, output, *, device, bundle=None)
             macs=profile.total_macs,
             signed_zero_point=0,
             scales=scales,
+            conv_bias="fp32_add_before_activation",
+            int32_bias_projection_max_abs_by_layer=bias_errors,
             probe_sha256=probe_identity(x, y, indices, seed),
             validation_indices=indices,
             gates=gates.to_dict(),

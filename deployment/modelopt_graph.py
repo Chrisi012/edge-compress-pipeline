@@ -5,6 +5,34 @@ import onnx
 from onnx import numpy_helper
 
 
+def separate_conv_bias(model):
+    """Keep the original ModelOpt FP32 bias outside ORT's QDQ Conv bias projection."""
+    graph = model.graph
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
+    original = list(graph.node)
+    del graph.node[:]
+    for node in original:
+        if node.op_type != "Conv":
+            graph.node.append(node)
+            continue
+        if len(node.input) != 3 or node.input[2] not in initializers:
+            raise ValueError(f"Missing constant convolution bias at {node.name}")
+        bias = initializers[node.input[2]]
+        if bias.data_type != onnx.TensorProto.FLOAT or len(bias.dims) != 1:
+            raise ValueError(f"Expected FP32 channel bias at {node.name}")
+        # NCHW broadcasting changes only the initializer shape, never its values.
+        bias.dims[:] = [1, bias.dims[0], 1, 1]
+        del node.input[2]
+        output = node.output[0]
+        node.output[0] = output + ".acc"
+        graph.node.append(node)
+        graph.node.append(
+            onnx.helper.make_node(
+                "Add", [node.output[0], bias.name], [output], name=node.name + "/BiasAdd"
+            )
+        )
+
+
 def inspect_qdq(model, arch):
     """Trace paired Q/DQ inputs at every compute node, including global pooling."""
     onnx.checker.check_model(model)
@@ -80,7 +108,18 @@ def inspect_qdq(model, arch):
     source = pair(pool.input[0], "global_pool.input")
     for i in reversed(range(len(widths) - 1)):
         activation = require(source, "Clip" if arch["use_relu6"] else "Relu")
-        conv = require(activation.input[0], "Conv")
+        add = require(activation.input[0], "Add")
+        conv = require(add.input[0], "Conv")
+        bias = constants.get(add.input[1])
+        if (
+            len(conv.input) != 2
+            or add.input[1] != f"blocks.{i}.conv.bias"
+            or bias is None
+            or bias.dtype != np.float32
+            or bias.shape != (1, widths[i + 1], 1, 1)
+            or not np.isfinite(bias).all()
+        ):
+            raise ValueError(f"Invalid explicit convolution bias at block {i}")
         k = arch["kernel_sizes"][i]
         source = weighted(conv, f"blocks.{i}.conv", (widths[i + 1], widths[i], k, k))
     if (
