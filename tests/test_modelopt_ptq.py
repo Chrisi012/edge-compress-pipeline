@@ -10,7 +10,7 @@ import torch
 
 from data import build_dataloaders
 from deployment import modelopt_ptq as ptq
-from deployment.modelopt_graph import inspect_qdq
+from deployment.modelopt_graph import inspect_qdq, separate_conv_bias
 from models import build_model
 from stages.export.integrity import expected_export_filenames, resolve_parity_thresholds
 from stages.export.quality import ExportQualityError
@@ -158,7 +158,37 @@ def test_modelopt_cpu_export_and_bias_rewrite(parent, tmp_path):
         with pytest.raises(ValueError):
             inspect_qdq(bad, evidence["arch_config"])
 
-    check_bias_rewrite(graph, bundle.datasets["val"].x.numpy(), tmp_path)
+    assert evidence["conv_bias"] == "fp32_add_before_activation"
+    assert evidence["floating_output_contract"] == "pending"
+    assert evidence["comparisons"]["native_to_graph"]["disagreements"] == 0
+    assert all(len(node.input) == 2 for node in graph.graph.node if node.op_type == "Conv")
+    checkpoint = ptq.safe_load_checkpoint_payload(path)
+    original = ptq.load_model_from_checkpoint(checkpoint).eval().fuse_model()
+    tensors = {t.name: onnx.numpy_helper.to_array(t) for t in graph.graph.initializer}
+    for i, block in enumerate(original.blocks):
+        key = f"blocks.{i}.conv"
+        raw = block.conv.bias.detach().numpy()
+        np.testing.assert_array_equal(tensors[key + ".bias"], raw.reshape(1, -1, 1, 1))
+        sx = evidence["scales"][key + ".input"]
+        grid = sx * np.array(evidence["scales"][key + ".weight"])
+        projected = (np.rint(raw / grid) * grid).astype(np.float32)
+        assert evidence["int32_bias_projection_max_abs_by_layer"][key] == float(
+            abs(raw - projected).max()
+        )
+    for bad in ("twice", "bypass", "nan"):
+        altered = copy.deepcopy(graph)
+        conv = next(node for node in altered.graph.node if node.op_type == "Conv")
+        add = next(node for node in altered.graph.node if node.op_type == "Add")
+        if bad == "twice":
+            conv.input.append(add.input[1])
+        elif bad == "bypass":
+            activation = next(node for node in altered.graph.node if add.output[0] in node.input)
+            activation.input[0] = conv.output[0]
+        else:
+            t = next(v for v in altered.graph.initializer if v.name == add.input[1])
+            t.CopyFrom(onnx.numpy_helper.from_array(np.full(t.dims, np.nan, np.float32), t.name))
+        with pytest.raises(ValueError):
+            inspect_qdq(altered, evidence["arch_config"])
     with pytest.raises(FileExistsError):
         ptq.run(cfg, path, digest, out, device="cpu", bundle=bundle)
     with pytest.raises(ValueError, match="digest"):
@@ -168,36 +198,55 @@ def test_modelopt_cpu_export_and_bias_rewrite(parent, tmp_path):
         ptq.verify_inventory(out, manifest)
 
 
-def check_bias_rewrite(graph, images, tmp_path):
-    # Diagnostic only. Independently reconstruct the bias change made by ORT BASIC.
-    def session(model, level):
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.graph_optimization_level = level
-        if level == ort.GraphOptimizationLevel.ORT_ENABLE_BASIC:
-            options.optimized_model_filepath = str(tmp_path / "basic.onnx")
-        return ort.InferenceSession(
-            model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+def test_basic_preserves_fractional_bias_and_winner():
+    # Channel grids are 1/8 and 1/16. Projecting 0.06 and 0.04 reverses the winner.
+    h = onnx.helper
+    bias = np.array([0.06, 0.04], np.float32)
+    values = {
+        "sx": np.array(0.5, np.float32),
+        "zx": np.array(0, np.int8),
+        "sw": np.array([0.25, 0.125], np.float32),
+        "zw": np.zeros(2, np.int8),
+        "w": np.array([0.25, 0.125], np.float32).reshape(2, 1, 1, 1),
+        "bias": bias,
+        "sy": np.array(1 / 128, np.float32),
+    }
+    nodes = []
+    for key, axis in [("x", {}), ("w", {"axis": 0})]:
+        grid = ["s" + key, "z" + key]
+        nodes.extend(
+            [
+                h.make_node("QuantizeLinear", [key, *grid], [key + "q"], **axis),
+                h.make_node("DequantizeLinear", [key + "q", *grid], [key + "dq"], **axis),
+            ]
         )
+    nodes.extend(
+        [
+            h.make_node("Conv", ["xdq", "wdq", "bias"], ["conv"], name="conv"),
+            h.make_node("Relu", ["conv"], ["act"]),
+            h.make_node("QuantizeLinear", ["act", "sy", "zx"], ["yq"]),
+            h.make_node("DequantizeLinear", ["yq", "sy", "zx"], ["result"]),
+        ]
+    )
+    graph = h.make_graph(
+        nodes,
+        "per_channel",
+        [h.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 1, 1, 1])],
+        [h.make_tensor_value_info("result", onnx.TensorProto.FLOAT, [1, 2, 1, 1])],
+        [onnx.numpy_helper.from_array(v, k) for k, v in values.items()],
+    )
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8)
 
-    basic = session(graph, ort.GraphOptimizationLevel.ORT_ENABLE_BASIC)
-    optimized = onnx.load(tmp_path / "basic.onnx").graph
-    params = {i.name: onnx.numpy_helper.to_array(i) for i in optimized.initializer}
-    producers = {n.output[0]: n for n in optimized.node}
-    convs = {n.name: n for n in optimized.node if n.op_type == "Conv"}
-    assert convs
-    for node in graph.graph.node:
-        if node.op_type != "Conv":
-            continue
-        dq = producers[convs[node.name].input[2]]
-        assert dq.op_type == "DequantizeLinear"
-        codes, step = (params[k] for k in dq.input[:2])
-        assert codes.dtype == np.int32
-        bias = next(i for i in graph.graph.initializer if i.name == node.input[2])
-        np.testing.assert_array_equal(codes, np.rint(onnx.numpy_helper.to_array(bias) / step))
-        bias.CopyFrom(onnx.numpy_helper.from_array(codes.astype(np.float32) * step, bias.name))
-    isolated = session(graph, ort.GraphOptimizationLevel.ORT_DISABLE_ALL)
-    for x in images:
-        np.testing.assert_array_equal(
-            basic.run(None, {"image": x[None]})[0], isolated.run(None, {"image": x[None]})[0]
+    def predict():
+        session = ptq.ort_session(model.SerializeToString())
+        assert (
+            session.get_session_options().graph_optimization_level
+            == ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         )
+        return session.run(None, {"x": np.zeros((1, 1, 1, 1), np.float32)})[0].ravel()
+
+    original = predict()
+    np.testing.assert_array_equal(original, [0.0, 0.0625])
+    separate_conv_bias(model)
+    onnx.checker.check_model(model)
+    np.testing.assert_array_equal(predict(), np.rint(bias * 128) / 128)

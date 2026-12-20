@@ -66,6 +66,26 @@ These are descriptive validation results from the earlier RTX 3050 probe, using 
 | 789 | 91.037 / 90.700 | 90.667 / 90.277 | 90.815 / 90.451 | 90.778 / 90.412 | 1 | 0.14990 | 0.01533 |
 | 999 | 90.481 / 90.065 | 88.815 / 88.443 | 90.333 / 89.937 | 90.296 / 89.896 | 3 | 0.12784 | 0.01463 |
 
-Only seed 42 was replayed for implementation verification. Its graph SHA-256 matched the earlier probe, `72fd5e73761e51e32c219f7ecc5cd112532461d27fa6b470eb2929b2fc2ecd97`. Under the current diagnostic agreement guard, three disagreements give 99.8889%, so the recorded observations for 123, 456 and 999 would fail. Pooling seeds would hide these failures.
+Before the bias fix, replaying all five seeds at `466e2c5` reproduced the original graph hashes and disagreement counts. Three disagreements give 99.8889%, so 123, 456 and 999 failed the 99.9% diagnostic agreement guard. Pooling seeds would hide these failures.
 
 ORT BASIC introduced INT32 convolution bias grids. Replaying only that bias change with optimizations disabled reproduced BASIC logits in the original investigation. CI checks the mechanism on synthetic data. Disabling optimization is a diagnostic control only. The graph retains FP32 initializers. The RTX TensorRT inspection found FP32 pooling and unresolved classifier precision. Compact storage, strict INT8 execution and Jetson acceptance remain unverified.
+
+## Corrected bias export and five-seed validation replay
+
+ModelOpt applies a floating bias after convolution on dequantized operands. ORT 1.32.0 BASIC can replace a constant Conv bias with the nearest INT32 code on the input-scale × per-channel weight-scale grid. Pre-rounding the export bias alone reproduced the same three disagreements on seed 123. A second diagnostic preserved the discarded fraction through an extra addition and restored all three decisions.
+
+The exporter now expresses the same operation as a two-input Conv followed by a single channel-wise FP32 Add before activation. It reshapes the original bias to `[1,C,1,1]` without changing any value. The native reference and all Q/DQ scales stay unchanged. The PR #19 accumulator projection records the maximum per-layer rounding error in the manifest for diagnosis only. A two-channel CPU regression reproduces the class reversal and its correction with BASIC enabled in both sessions.
+
+The replay at `dfa8b36` reused the original FP32 parents and verified calibration and validation fingerprints. Native CUDA ModelOpt 0.49.0 used the fallback implementation with TF32 off. The new graph ran independently through the single-threaded ORT CPU BASIC session and strongly typed TensorRT 10.13.3.9 on an RTX 3050 Laptop GPU. Each TensorRT build used the published graph digest, batch one, TF32 off and a 512 MiB workspace. The analysis compared all three pairs directly against the same ordered validation rows, including a check against saved pre-fix native logits.
+
+Each error cell gives maximum / mean absolute logit difference. Each runtime produced the same corrected accuracy / Macro-F1 in percent. All three pairwise comparisons had **zero top-1 disagreements for each seed**.
+
+| Seed | Native vs ORT | Native vs TensorRT | ORT vs TensorRT | Accuracy / Macro-F1 |
+|---:|---:|---:|---:|---:|
+| 42 | 0.038767 / 0.00004653 | 0.022730 / 0.00003519 | 0.038768 / 0.00003883 | 90.3704 / 89.9633 |
+| 123 | 0.033216 / 0.00004184 | 0.033216 / 0.00004840 | 0.030026 / 0.00002686 | 91.9630 / 91.5963 |
+| 456 | 0.046516 / 0.00017301 | 0.035249 / 0.00012125 | 0.046516 / 0.00016042 | 91.7407 / 91.4066 |
+| 789 | 0.029687 / 0.00006275 | 0.032587 / 0.00007332 | 0.032588 / 0.00008997 | 90.8148 / 90.4509 |
+| 999 | 0.049733 / 0.00016611 | 0.049734 / 0.00013510 | 0.036349 / 0.00009282 | 90.3333 / 89.9372 |
+
+Across 13,500 seed-image comparisons, native-to-ORT disagreements fell from 11 to 0 and mean absolute error from 0.01443412 to 0.00009805. The worst FP32-relative accuracy and Macro-F1 losses were 0.2963 and 0.2968 pp. These are repeated observations on the same 2,700 validation images. Nonzero logit errors remain. Numerical qualification is pending a prospective contract. All five engine inspections still showed FP32 global pooling and unresolved classifier coverage. Both OSF outcomes remain BLOCKED.
