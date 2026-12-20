@@ -17,6 +17,7 @@ import torch
 from data import build_dataloaders
 from eval import benchmark
 from run_pipeline import run_pipeline
+from stages.export.quality import ExportQualityError
 from utils import StageArtifactManager, load_config, validate_config
 from utils.artifacts import (
     atomic_output_path,
@@ -283,8 +284,13 @@ def test_stage4_transactional_rollback_on_strict_parity_failure(tmp_path: Path) 
     # Pre-existing files must survive, and zero partial .onnx or .tmp dirs may remain.
     pre_existing = sorted(p.name for p in mgr_gpu.experiment_dir.iterdir())
     cfg_gpu["stages"]["export_edge"]["parity"]["onnx_fp32_max_abs_diff"] = 1e-20
-    with pytest.raises(ValueError, match="parity failure"):
+    with pytest.raises(ExportQualityError, match="wrapper_to_graph.*parity failure") as failure:
         stage4.run(cfg_gpu, mgr_gpu, bundle_gpu)
+    report = json.loads(next(tmp_path.glob("rollback_gpu.rejected-*.json")).read_bytes())
+    assert report == failure.value.diagnostics
+    assert set(report["comparisons"]) == stage4.expected_export_filenames(cfg_gpu)
+    assert report["status"] == "rejected" and report["evaluation_split"] == "val"
+    assert report["probe_sha256"] and report["source_sha256"]
 
     post_files = sorted(p.name for p in mgr_gpu.experiment_dir.iterdir())
     assert post_files == pre_existing
@@ -302,8 +308,18 @@ def test_stage4_transactional_rollback_on_strict_parity_failure(tmp_path: Path) 
     pre_esp = sorted(p.name for p in mgr_esp.experiment_dir.iterdir())
     cfg_esp["stages"]["export_edge"]["parity"]["tflite_max_diff_steps"] = 1e-9
     cfg_esp["stages"]["export_edge"]["parity"]["onnx_qdq_max_diff_steps"] = 1e-9
-    with pytest.raises(ValueError, match="parity failure"):
+    with pytest.raises(ExportQualityError, match="parity failure") as failure:
         stage4.run(cfg_esp, mgr_esp, bundle_esp)
+    report = json.loads(next(tmp_path.glob("rollback_esp.rejected-*.json")).read_bytes())
+    assert report == failure.value.diagnostics
+    assert set(report["comparisons"]["model.onnx"]) == {
+        "wrapper_to_graph", "eager_to_wrapper", "eager_to_graph"
+    }
+    lite = report["comparisons"]["model_int8.tflite"]["eager_to_litert"]
+    if importlib.util.find_spec("ai_edge_litert"):
+        assert lite["samples"] == len(report["validation_indices"])
+    else:
+        assert lite == {"status": "unavailable"}
 
     assert sorted(p.name for p in mgr_esp.experiment_dir.iterdir()) == pre_esp
     assert not any(p.name.startswith(".tmp_export_") for p in mgr_esp.experiment_dir.iterdir())

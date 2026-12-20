@@ -8,7 +8,7 @@ import pytest
 from data import build_dataloaders
 from eval.pareto_sweep import run_pareto_sweep
 from stages.export.integrity import ParityThresholds
-from stages.export.quality import ExportQualityError, enforce_quality, paired_quality
+from stages.export.quality import ExportQualityError, ParityAudit, enforce_quality, paired_quality
 from tests.test_selection_integrity import small_config
 from utils.config import validate_config
 
@@ -56,3 +56,27 @@ def test_failed_export_is_not_ranked_or_published(tmp_path):
     assert report["selection"]["outcome"] == "no_feasible_solution"
     assert report["rejected_exports"][0]["status"] == "infeasible"
     assert not list(tmp_path.rglob("*.onnx"))
+
+
+@pytest.mark.parametrize(
+    "leg", ["wrapper_to_graph", "eager_to_graph", "eager_to_wrapper", "eager_to_litert"]
+)
+def test_failed_classification_reports_exact_leg(leg):
+    audit = ParityAudit()
+    q = paired_quality([[1, 0]], [[0, 1]], [0], step=1)
+    audit.compare(
+        "model",
+        leg,
+        q,
+        ParityThresholds(),
+        conversion=leg in ("eager_to_graph", "eager_to_wrapper"),
+    )
+    with pytest.raises(ExportQualityError, match=leg) as failed:
+        audit.finish_artifact()
+    assert failed.value.diagnostics["comparisons"]["model"][leg] == q
+
+
+def test_rejection_cannot_escape_private_staging(tmp_path):
+    audit = ParityAudit(tmp_path / ".tmp_export_unit")
+    with pytest.raises(ValueError, match="outside"):
+        audit.finish_artifact(tmp_path / "model.onnx")

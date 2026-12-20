@@ -1,4 +1,4 @@
-"""Stage 4: Target-aware edge export orchestrator with fail-fast parity checks.
+"""Stage 4: Target-aware edge export orchestrator with transactional parity checks.
 
 Export Targets:
     1. **MCU / ESP32 (`imu_1d_cnn`)**:
@@ -22,6 +22,7 @@ import logging
 import tempfile
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -62,8 +63,9 @@ from stages.export.integrity import (
     validate_evidence,
 )
 from stages.export.publication import INVENTORY, publish, recover
+from stages.export.quality import ExportQualityError, ParityAudit
 from stages.export.quality import validation_probes as _validation_probes
-from utils.artifacts import StageArtifactManager, atomic_write_bytes, file_sha256
+from utils.artifacts import StageArtifactManager, atomic_write_bytes, atomic_write_json, file_sha256
 from utils.hardware import deployment_name
 from utils.training import load_model_from_checkpoint
 
@@ -154,6 +156,29 @@ def _rewrite_promoted_paths(
             if key in item and isinstance(item[key], str):
                 fname = Path(item[key]).name
                 item[key] = str(artifact_mgr.artifact_path(fname))
+
+
+def _finish_parity(audit, exp_dir, metrics):
+    """Keep immutable rejection diagnostics outside the published artifact set."""
+    if not audit.failures:
+        return
+    report = {
+        "status": "rejected",
+        "target": metrics["target"],
+        "evaluation_split": metrics["evaluation_split"],
+        "validation_indices": metrics["validation_indices"],
+        "source_sha256": metrics["source_sha256"],
+        "probe_sha256": metrics["probe_sha256"],
+        "runtime": metrics["runtime"],
+        "parity_thresholds": metrics["parity_thresholds"],
+        "comparisons": audit.comparisons,
+        "failures": audit.failures,
+    }
+    path = exp_dir.parent / f"{exp_dir.name}.rejected-{uuid4().hex}.json"
+    atomic_write_json(path, report)
+    raise ExportQualityError(
+        f"{' | '.join(audit.failures)} (diagnostics: {path.name})", diagnostics=report
+    )
 
 
 def run(
@@ -248,6 +273,7 @@ def run(
     # FlatBuffer, or budget failure aborts cleanly without partial files on disk.
     with tempfile.TemporaryDirectory(dir=exp_dir, prefix=".tmp_export_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
+        audit = ParityAudit(tmp_dir)
         staged_files: list[tuple[Path, Path]] = []
 
         if arch == "edge_vision_2d_cnn" or target_name == "gpu_sbc":
@@ -268,7 +294,7 @@ def run(
                             eval_inputs=eval_inputs,
                             eval_labels=eval_labels,
                             seed=seed,
-                            thresholds=thresholds,
+                            thresholds=thresholds, _audit=audit,
                         )
                         staged_files.append((dest, final_targets[dest.name]))
 
@@ -288,13 +314,14 @@ def run(
                             quant_params=quant_params, onnx_path=dest, opset_version=opset,
                             tensorrt=signed, compact_source=original if compact else None,
                             eval_inputs=eval_inputs, eval_labels=eval_labels,
-                            eager_logits=eager_logits, seed=seed, thresholds=thresholds,
+                            eager_logits=eager_logits, seed=seed, thresholds=thresholds, _audit=audit,
                         )
                         export_metrics[f"onnx_compact_{mode}" if compact else key] = info
                         staged_files.append((dest, final_targets[dest.name]))
                 if not screen_only:
                     export_metrics["onnx"] = export_metrics["onnx_int8_qdq"]
 
+            _finish_parity(audit, exp_dir, export_metrics)
             logger.info(
                 "[Stage 4] GPU/SBC export complete | FP32 ONNX=%.2f KB | FP16 ONNX=%.2f KB | INT8 QDQ ONNX=%.2f KB (TFLite/C-array skipped)",
                 export_metrics.get("onnx_fp32", {}).get("onnx_size_kb", 0.0),
@@ -314,7 +341,7 @@ def run(
                     eval_inputs=eval_inputs,
                     eval_labels=eval_labels,
                     seed=seed,
-                    thresholds=thresholds,
+                    thresholds=thresholds, _audit=audit,
                 )
                 export_metrics["onnx"] = onnx_info
                 staged_files.append((tmp_onnx, final_targets["model.onnx"]))
@@ -347,8 +374,10 @@ def run(
                     int8_model,
                     eval_inputs=eval_inputs,
                     eval_labels=eval_labels,
-                    thresholds=thresholds,
+                    thresholds=thresholds, _audit=audit,
                 )
+            _finish_parity(audit, exp_dir, export_metrics)
+            if tflite_bytes is not None and tfl_parity is not None:
                 tflite_kb = len(tflite_bytes) / 1024.0
                 peak_sram_kb = float(tfl_parity["peak_adjacent_int8_bytes"]) / 1024.0
                 if not validation_only and tflite_kb > flash_budget_kb:

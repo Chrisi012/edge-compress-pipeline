@@ -15,8 +15,7 @@ import torch.nn as nn
 from models.imu_net import compute_conv1d_output_length
 from stages.export.integrity import ParityThresholds
 from stages.export.quality import (
-    ExportQualityError,
-    enforce_quality,
+    ParityAudit,
     paired_quality,
     validate_probes,
 )
@@ -611,12 +610,15 @@ def verify_tflite_int8_parity(
     eval_inputs: torch.Tensor | None = None,
     eval_labels: np.ndarray | None = None,
     thresholds: ParityThresholds | None = None,
+    _audit: ParityAudit | None = None,
 ) -> dict[str, Any]:
     """Check FlatBuffer structure and LiteRT numerical parity before persisting ``.tflite``."""
     fb_structure = verify_tflite_flatbuffer_structure(tflite_bytes)
     thr = thresholds or ParityThresholds()
     validate_probes(eval_inputs, eval_labels, int8_model.classifier.out_features, thr.eval_samples)
     if importlib.util.find_spec("ai_edge_litert") is None:
+        if _audit is not None:
+            _audit.comparisons["model_int8.tflite"] = {"eager_to_litert": {"status": "unavailable"}}
         return {
             **fb_structure,
             "litert_checked": False,
@@ -645,7 +647,7 @@ def verify_tflite_int8_parity(
     try:
         int8_model.eval()
         with torch.no_grad():
-            eager_logits = int8_model(sample_x).numpy()
+            eager_logits = torch.cat([int8_model(row) for row in sample_x.split(1)]).numpy()
     finally:
         int8_model.train(was_training)
 
@@ -664,7 +666,8 @@ def verify_tflite_int8_parity(
         raise ValueError("Non-finite output encountered during LiteRT export parity verification.")
 
     quality = paired_quality(eager_logits, litert_arr, eval_labels, step=float(out_s))
-    enforce_quality(quality, thr)
+    audit = _audit or ParityAudit()
+    audit.compare("model_int8.tflite", "eager_to_litert", quality, thr)
     diff = np.abs(eager_logits - litert_arr)
     max_abs_diff = float(diff.max())
     mean_abs_diff = float(diff.mean())
@@ -674,18 +677,11 @@ def verify_tflite_int8_parity(
         100.0 * np.mean(eager_logits.argmax(axis=1) == litert_arr.argmax(axis=1))
     )
 
-    if max_diff_steps > thr.tflite_max_diff_steps:
-        raise ExportQualityError(
-            f"TFLite INT8 parity failure: max_diff_steps={max_diff_steps:.3f} exceeds limit {thr.tflite_max_diff_steps:.3f}"
-        )
-    if mean_diff_steps > thr.tflite_max_mean_diff_steps:
-        raise ExportQualityError(
-            f"TFLite INT8 parity failure: mean_diff_steps={mean_diff_steps:.3f} exceeds limit {thr.tflite_max_mean_diff_steps:.3f}"
-        )
-    if thr.min_top1_agreement_pct is not None and agreement_pct < thr.min_top1_agreement_pct:
-        raise ExportQualityError(
-            f"TFLite INT8 parity failure: top-1 agreement {agreement_pct:.2f}% below {thr.min_top1_agreement_pct:.2f}%"
-        )
+    audit.limit("model_int8.tflite", "eager_to_litert", "max_diff_steps",
+                max_diff_steps, thr.tflite_max_diff_steps)
+    audit.limit("model_int8.tflite", "eager_to_litert", "mean_diff_steps",
+                mean_diff_steps, thr.tflite_max_mean_diff_steps)
+    audit.finish_artifact()
 
     return {
         **fb_structure,
