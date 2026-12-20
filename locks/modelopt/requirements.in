@@ -1,0 +1,4 @@
+-r ../../requirements.txt
+nvidia-modelopt[torch]==0.49.0
+onnxscript==0.7.2
+onnx-ir==1.2.0
