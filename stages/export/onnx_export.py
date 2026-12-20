@@ -11,7 +11,11 @@ import numpy as np
 import onnx
 import torch
 import torch.nn as nn
-from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
+from torch.ao.quantization import (
+    FakeQuantize,
+    MovingAverageMinMaxObserver,
+    PerChannelMinMaxObserver,
+)
 
 from deployment.inference import ort_session
 from models.compact_qdq import compact_qdq
@@ -58,6 +62,52 @@ def _make_frozen_fake_quant(
     return fq
 
 
+def _accumulator_bias(bias, input_scale, weight_scale):
+    """Project FP32 Conv bias onto the INT32 accumulator grid, once per output."""
+    x = torch.as_tensor(input_scale, device=bias.device, dtype=torch.float64)
+    w = torch.as_tensor(weight_scale, device=bias.device, dtype=torch.float64)
+    if bias.ndim != 1 or not bias.numel() or x.ndim or (w.ndim and w.shape != bias.shape):
+        raise ValueError("Expected scalar input and scalar or per-output-channel weight scales")
+    step = x * w
+    bounds = torch.finfo(torch.float32)
+    for scale in (x, w, step):
+        if not ((scale >= bounds.tiny) & (scale <= bounds.max)).all():
+            raise ValueError("Invalid convolution bias scale")
+    # Round ties to even in double precision before checking the signed limits.
+    codes = torch.round(bias.double() / step)
+    limits = torch.iinfo(torch.int32)
+    if not ((codes >= limits.min) & (codes <= limits.max)).all():
+        raise ValueError("INT32 convolution bias overflow")
+    result = (codes * step).float()
+    if not torch.isfinite(result).all():
+        raise ValueError("Nonfinite reconstructed convolution bias")
+    return result
+
+
+@torch.no_grad()
+def _align_conv_bias(model):
+    scale = model.in_fq.scale
+    for block in model.blocks:
+        # Signed conversion changes the input grid. Never round the affine result twice.
+        block.conv.bias.copy_(_accumulator_bias(block.original_bias, scale, block.weight_fq.scale))
+        scale = block.act_fq.scale
+
+
+def _conv_weight_fq(scale, zero_point, channels):
+    if not isinstance(scale, (list, tuple)):
+        return _make_frozen_fake_quant(scale, zero_point, -128, 127, torch.qint8, torch.per_tensor_symmetric)
+    if len(scale) != channels or zero_point != 0:
+        raise ValueError("Invalid per-channel convolution weight grid")
+    fq = FakeQuantize(
+        observer=PerChannelMinMaxObserver, ch_axis=0, dtype=torch.qint8,
+        qscheme=torch.per_channel_symmetric, quant_min=-128, quant_max=127,
+    )
+    fq.disable_observer()
+    fq.scale = torch.tensor(scale, dtype=torch.float32)
+    fq.zero_point = torch.zeros(channels, dtype=torch.int32)
+    return fq
+
+
 class _FoldedQDQBlock(nn.Module):
     """BN-folded Conv1d + activation block with frozen QDQ FakeQuantize nodes."""
 
@@ -70,20 +120,14 @@ class _FoldedQDQBlock(nn.Module):
         use_relu6: bool,
         weight: torch.Tensor,
         bias: torch.Tensor,
-        weight_scale: float,
+        weight_scale: float | list[float],
         weight_zero_point: int,
         output_scale: float,
         output_zero_point: int,
     ) -> None:
         super().__init__()
-        self.weight_fq = _make_frozen_fake_quant(
-            scale=weight_scale,
-            zero_point=weight_zero_point,
-            quant_min=-128,
-            quant_max=127,
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_symmetric,
-        )
+        self.weight_fq = _conv_weight_fq(weight_scale, weight_zero_point, out_channels)
+        self.register_buffer("original_bias", bias.detach().clone(), persistent=False)
         self.conv = nn.Conv1d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -128,7 +172,7 @@ class FoldedQDQIMUNet(nn.Module):
         quant_params: dict[str, Any],
     ) -> None:
         super().__init__()
-        _validate_quant_params_dict(quant_params, arch_config)
+        _validate_quant_params_dict(quant_params, arch_config, allow_channel_weights=True)
         self.in_fq = _make_frozen_fake_quant(
             scale=quant_params["input_scale"],
             zero_point=quant_params["input_zero_point"],
@@ -159,13 +203,14 @@ class FoldedQDQIMUNet(nn.Module):
                     use_relu6=use_relu6,
                     weight=folded_state[f"blocks.{idx}.conv.weight"],
                     bias=folded_state[f"blocks.{idx}.conv.bias"],
-                    weight_scale=float(b_meta["weight_scale"]),
+                    weight_scale=b_meta["weight_scale"],
                     weight_zero_point=int(b_meta["weight_zero_point"]),
                     output_scale=float(b_meta["output_scale"]),
                     output_zero_point=int(b_meta["output_zero_point"]),
                 )
             )
         self.blocks = nn.ModuleList(blocks)
+        _align_conv_bias(self)
         self.global_pool = nn.AvgPool1d(kernel_size=cur_len, stride=1)
         self.flatten = nn.Flatten(start_dim=1)
 
@@ -218,20 +263,14 @@ class _FoldedQDQBlock2d(nn.Module):
         use_relu6: bool,
         weight: torch.Tensor,
         bias: torch.Tensor,
-        weight_scale: float,
+        weight_scale: float | list[float],
         weight_zero_point: int,
         output_scale: float,
         output_zero_point: int,
     ) -> None:
         super().__init__()
-        self.weight_fq = _make_frozen_fake_quant(
-            scale=weight_scale,
-            zero_point=weight_zero_point,
-            quant_min=-128,
-            quant_max=127,
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_symmetric,
-        )
+        self.weight_fq = _conv_weight_fq(weight_scale, weight_zero_point, out_channels)
+        self.register_buffer("original_bias", bias.detach().clone(), persistent=False)
         self.conv = nn.Conv2d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -276,7 +315,7 @@ class FoldedQDQVisionNet(nn.Module):
         quant_params: dict[str, Any],
     ) -> None:
         super().__init__()
-        _validate_quant_params_dict(quant_params, arch_config)
+        _validate_quant_params_dict(quant_params, arch_config, allow_channel_weights=True)
         self.in_fq = _make_frozen_fake_quant(
             scale=quant_params["input_scale"],
             zero_point=quant_params["input_zero_point"],
@@ -298,13 +337,14 @@ class FoldedQDQVisionNet(nn.Module):
                     use_relu6=use_relu6,
                     weight=folded_state[f"blocks.{idx}.conv.weight"],
                     bias=folded_state[f"blocks.{idx}.conv.bias"],
-                    weight_scale=float(b_meta["weight_scale"]),
+                    weight_scale=b_meta["weight_scale"],
                     weight_zero_point=int(b_meta["weight_zero_point"]),
                     output_scale=float(b_meta["output_scale"]),
                     output_zero_point=int(b_meta["output_zero_point"]),
                 )
             )
         self.blocks = nn.ModuleList(blocks)
+        _align_conv_bias(self)
         self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
         self.flatten = nn.Flatten(start_dim=1)
 
@@ -412,6 +452,7 @@ def use_signed_activations(model):
     model.cls_out_fq = _signed_activation(model.cls_out_fq)
     for block in model.blocks:
         block.act_fq = _signed_activation(block.act_fq)
+    _align_conv_bias(model)
 
 
 def _check_signed_qdq(model: onnx.ModelProto) -> None:
