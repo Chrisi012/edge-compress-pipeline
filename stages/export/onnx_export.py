@@ -1,7 +1,8 @@
-"""ONNX FP32/FP16/QDQ wrappers and atomic fail-fast ORT parity exporters."""
+"""ONNX FP32/FP16/QDQ wrappers and transactional ORT parity exporters."""
 
 from __future__ import annotations
 
+import copy
 import math
 import warnings
 from pathlib import Path
@@ -11,16 +12,18 @@ import numpy as np
 import onnx
 import torch
 import torch.nn as nn
-from torch.ao.quantization import FakeQuantize, MovingAverageMinMaxObserver
+from torch.ao.quantization import (
+    FakeQuantize,
+    MovingAverageMinMaxObserver,
+    PerChannelMinMaxObserver,
+)
 
 from deployment.inference import ort_session
 from models.compact_qdq import compact_qdq
 from models.imu_net import compute_conv1d_output_length
 from stages.export.integrity import ParityThresholds
 from stages.export.quality import (
-    ExportQualityError,
-    enforce_conversion,
-    enforce_quality,
+    ParityAudit,
     paired_quality,
     validate_probes,
 )
@@ -58,6 +61,56 @@ def _make_frozen_fake_quant(
     return fq
 
 
+def _accumulator_bias(bias, input_scale, weight_scale):
+    """Project FP32 Conv bias onto the INT32 accumulator grid, once per output."""
+    x = torch.as_tensor(input_scale, device=bias.device, dtype=torch.float64)
+    w = torch.as_tensor(weight_scale, device=bias.device, dtype=torch.float64)
+    if bias.ndim != 1 or not bias.numel() or x.ndim or (w.ndim and w.shape != bias.shape):
+        raise ValueError("Expected scalar input and scalar or per-output-channel weight scales")
+    step = x * w
+    bounds = torch.finfo(torch.float32)
+    for scale in (x, w, step):
+        if not ((scale >= bounds.tiny) & (scale <= bounds.max)).all():
+            raise ValueError("Invalid convolution bias scale")
+    # Round ties to even in double precision before checking the signed limits.
+    codes = torch.round(bias.double() / step)
+    limits = torch.iinfo(torch.int32)
+    if not ((codes >= limits.min) & (codes <= limits.max)).all():
+        raise ValueError("INT32 convolution bias overflow")
+    result = (codes * step).float()
+    if not torch.isfinite(result).all() or not torch.equal(torch.round(result.double() / step), codes):
+        raise ValueError("INT32 convolution bias cannot round-trip through FP32")
+    return result
+
+
+@torch.no_grad()
+def _align_conv_bias(model):
+    scale = model.in_fq.scale
+    for block in model.blocks:
+        # Signed conversion changes the input grid. Never round the affine result twice.
+        if block.original_bias.shape != block.conv.bias.shape:
+            raise ValueError("Expected one convolution bias per output channel")
+        block.conv.bias.copy_(_accumulator_bias(block.original_bias, scale, block.weight_fq.scale))
+        scale = block.act_fq.scale
+
+
+def _conv_weight_fq(scale, zero_point, channels):
+    if not isinstance(scale, (list, tuple)):
+        return _make_frozen_fake_quant(
+            scale, zero_point, -128, 127, torch.qint8, torch.per_tensor_symmetric
+        )
+    if len(scale) != channels or zero_point != 0:
+        raise ValueError("Invalid per-channel convolution weight grid")
+    fq = FakeQuantize(
+        observer=PerChannelMinMaxObserver, ch_axis=0, dtype=torch.qint8,
+        qscheme=torch.per_channel_symmetric, quant_min=-128, quant_max=127,
+    )
+    fq.disable_observer()
+    fq.scale = torch.tensor(scale, dtype=torch.float32)
+    fq.zero_point = torch.zeros(channels, dtype=torch.int32)
+    return fq
+
+
 class _FoldedQDQBlock(nn.Module):
     """BN-folded Conv1d + activation block with frozen QDQ FakeQuantize nodes."""
 
@@ -70,20 +123,14 @@ class _FoldedQDQBlock(nn.Module):
         use_relu6: bool,
         weight: torch.Tensor,
         bias: torch.Tensor,
-        weight_scale: float,
+        weight_scale: float | list[float],
         weight_zero_point: int,
         output_scale: float,
         output_zero_point: int,
     ) -> None:
         super().__init__()
-        self.weight_fq = _make_frozen_fake_quant(
-            scale=weight_scale,
-            zero_point=weight_zero_point,
-            quant_min=-128,
-            quant_max=127,
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_symmetric,
-        )
+        self.weight_fq = _conv_weight_fq(weight_scale, weight_zero_point, out_channels)
+        self.register_buffer("original_bias", bias.detach().clone(), persistent=False)
         self.conv = nn.Conv1d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -128,7 +175,7 @@ class FoldedQDQIMUNet(nn.Module):
         quant_params: dict[str, Any],
     ) -> None:
         super().__init__()
-        _validate_quant_params_dict(quant_params, arch_config)
+        _validate_quant_params_dict(quant_params, arch_config, allow_channel_weights=True)
         self.in_fq = _make_frozen_fake_quant(
             scale=quant_params["input_scale"],
             zero_point=quant_params["input_zero_point"],
@@ -159,13 +206,14 @@ class FoldedQDQIMUNet(nn.Module):
                     use_relu6=use_relu6,
                     weight=folded_state[f"blocks.{idx}.conv.weight"],
                     bias=folded_state[f"blocks.{idx}.conv.bias"],
-                    weight_scale=float(b_meta["weight_scale"]),
+                    weight_scale=b_meta["weight_scale"],
                     weight_zero_point=int(b_meta["weight_zero_point"]),
                     output_scale=float(b_meta["output_scale"]),
                     output_zero_point=int(b_meta["output_zero_point"]),
                 )
             )
         self.blocks = nn.ModuleList(blocks)
+        _align_conv_bias(self)
         self.global_pool = nn.AvgPool1d(kernel_size=cur_len, stride=1)
         self.flatten = nn.Flatten(start_dim=1)
 
@@ -218,20 +266,14 @@ class _FoldedQDQBlock2d(nn.Module):
         use_relu6: bool,
         weight: torch.Tensor,
         bias: torch.Tensor,
-        weight_scale: float,
+        weight_scale: float | list[float],
         weight_zero_point: int,
         output_scale: float,
         output_zero_point: int,
     ) -> None:
         super().__init__()
-        self.weight_fq = _make_frozen_fake_quant(
-            scale=weight_scale,
-            zero_point=weight_zero_point,
-            quant_min=-128,
-            quant_max=127,
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_symmetric,
-        )
+        self.weight_fq = _conv_weight_fq(weight_scale, weight_zero_point, out_channels)
+        self.register_buffer("original_bias", bias.detach().clone(), persistent=False)
         self.conv = nn.Conv2d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -276,7 +318,7 @@ class FoldedQDQVisionNet(nn.Module):
         quant_params: dict[str, Any],
     ) -> None:
         super().__init__()
-        _validate_quant_params_dict(quant_params, arch_config)
+        _validate_quant_params_dict(quant_params, arch_config, allow_channel_weights=True)
         self.in_fq = _make_frozen_fake_quant(
             scale=quant_params["input_scale"],
             zero_point=quant_params["input_zero_point"],
@@ -298,13 +340,14 @@ class FoldedQDQVisionNet(nn.Module):
                     use_relu6=use_relu6,
                     weight=folded_state[f"blocks.{idx}.conv.weight"],
                     bias=folded_state[f"blocks.{idx}.conv.bias"],
-                    weight_scale=float(b_meta["weight_scale"]),
+                    weight_scale=b_meta["weight_scale"],
                     weight_zero_point=int(b_meta["weight_zero_point"]),
                     output_scale=float(b_meta["output_scale"]),
                     output_zero_point=int(b_meta["output_zero_point"]),
                 )
             )
         self.blocks = nn.ModuleList(blocks)
+        _align_conv_bias(self)
         self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
         self.flatten = nn.Flatten(start_dim=1)
 
@@ -412,6 +455,7 @@ def use_signed_activations(model):
     model.cls_out_fq = _signed_activation(model.cls_out_fq)
     for block in model.blocks:
         block.act_fq = _signed_activation(block.act_fq)
+    _align_conv_bias(model)
 
 
 def _check_signed_qdq(model: onnx.ModelProto) -> None:
@@ -476,6 +520,8 @@ def _evaluate_ort_parity(
     eval_labels: np.ndarray | None,
     thresholds: ParityThresholds,
     step: float | None = None,
+    audit: ParityAudit,
+    filename: str,
 ) -> tuple[float, tuple[int, ...], np.dtype[Any], dict]:
     """Run ORT sample-by-sample against ``ref_model`` and return max abs diff."""
     if eval_labels is None or probes is None or len(probes) != len(eval_labels) + 2:
@@ -518,7 +564,7 @@ def _evaluate_ort_parity(
     wrapper = np.concatenate(references[:n])
     graph = np.concatenate(outputs[:n])
     quality = paired_quality(wrapper, graph, eval_labels, step=step)
-    enforce_quality(quality, thresholds, floating=step is None)
+    audit.compare(filename, "wrapper_to_graph", quality, thresholds, floating=step is None)
     if step is not None:
         if eager_logits is None or eager_step is None:
             raise ValueError("Missing eager INT8 parity evidence")
@@ -526,7 +572,7 @@ def _evaluate_ort_parity(
         for leg, candidate in (("eager_to_wrapper", wrapper), ("eager_to_graph", graph)):
             result = paired_quality(eager_logits, candidate, eval_labels, step=eager_step)
             result["max_diff_graph_steps"] = result["max_abs_diff"] / step
-            enforce_conversion(result, thresholds, leg)
+            audit.compare(filename, leg, result, thresholds, conversion=True)
             quality[leg] = result
     return max_abs_diff, out_shape, out_dtype, quality
 
@@ -543,9 +589,11 @@ def export_onnx_qdq(
     eval_labels: np.ndarray | None = None,
     seed: int = 0,
     thresholds: ParityThresholds | None = None,
+    _audit: ParityAudit | None = None,
 ) -> dict[str, Any]:
     """Export static ``(1, C_in, T)`` QDQ ONNX atomically and enforce ORT parity."""
     thr = thresholds or ParityThresholds()
+    audit = _audit or ParityAudit()
     qdq_model = FoldedQDQIMUNet(arch_config, folded_state, quant_params).cpu().eval()
     in_channels = int(arch_config["in_channels"])
     window_len = int(arch_config["window_length"])
@@ -563,7 +611,7 @@ def export_onnx_qdq(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             torch.onnx.export(
-                qdq_model,
+                copy.deepcopy(qdq_model),
                 dummy_input,
                 str(tmp_onnx),
                 opset_version=int(opset_version),
@@ -587,7 +635,7 @@ def export_onnx_qdq(
             ref_model=qdq_model,
             probes=probes,
             eval_labels=eval_labels,
-            thresholds=thr,
+            thresholds=thr, audit=audit, filename=onnx_path.name,
             num_classes=num_classes,
             fp16_input=False,
             eager_logits=eager_logits,
@@ -596,11 +644,9 @@ def export_onnx_qdq(
         )
         output_step = float(qdq_model.cls_out_fq.scale.item())
         max_diff_steps = max_abs_diff / output_step
-        if max_diff_steps > thr.onnx_qdq_max_diff_steps:
-            raise ExportQualityError(
-                f"1D ONNX QDQ parity failure for {onnx_path.name}: "
-                f"max_diff_steps={max_diff_steps:.4f} exceeds limit {thr.onnx_qdq_max_diff_steps:.4f}"
-            )
+        audit.limit(onnx_path.name, "wrapper_to_graph", "max_probe_diff_steps",
+                    max_diff_steps, thr.onnx_qdq_max_diff_steps)
+        audit.finish_artifact(onnx_path)
 
     return {
         "output_step": output_step,
@@ -633,9 +679,11 @@ def export_vision_fp_onnx(
     eval_labels: np.ndarray | None = None,
     seed: int = 0,
     thresholds: ParityThresholds | None = None,
+    _audit: ParityAudit | None = None,
 ) -> dict[str, Any]:
     """Export static ``(1, C_in, H, W)`` BN-folded FP32 or FP16 ONNX atomically."""
     thr = thresholds or ParityThresholds()
+    audit = _audit or ParityAudit()
     ref_model = FoldedFP32VisionNet(arch_config, folded_state).cpu().eval()
     in_ch = int(arch_config["in_channels"])
     img_sz = int(arch_config["image_size"])
@@ -653,7 +701,7 @@ def export_vision_fp_onnx(
         export_model: nn.Module = FoldedFP32VisionNet(arch_config, folded_state).cpu().eval().half()
         dummy_export = dummy_fp32.half()
     else:
-        export_model = ref_model
+        export_model = copy.deepcopy(ref_model)
         dummy_export = dummy_fp32
 
     with atomic_output_path(onnx_path) as tmp_onnx:
@@ -682,17 +730,13 @@ def export_vision_fp_onnx(
             ref_model=ref_model,
             probes=probes,
             eval_labels=eval_labels,
-            thresholds=thr,
+            thresholds=thr, audit=audit, filename=onnx_path.name,
             num_classes=num_classes,
             fp16_input=fp16,
         )
         limit = thr.onnx_fp16_max_abs_diff if fp16 else thr.onnx_fp32_max_abs_diff
-        if max_abs_diff > limit:
-            precision_lbl = "FP16" if fp16 else "FP32"
-            raise ExportQualityError(
-                f"2D ONNX {precision_lbl} parity failure for {onnx_path.name}: "
-                f"max_abs_diff={max_abs_diff:.6g} exceeds limit {limit:.6g}"
-            )
+        audit.limit(onnx_path.name, "wrapper_to_graph", "max_probe_abs_diff", max_abs_diff, limit)
+        audit.finish_artifact(onnx_path)
 
     return {
         "onnx_path": str(onnx_path),
@@ -724,9 +768,11 @@ def export_vision_qdq_onnx(
     eval_labels: np.ndarray | None = None,
     seed: int = 0,
     thresholds: ParityThresholds | None = None,
+    _audit: ParityAudit | None = None,
 ) -> dict[str, Any]:
     """Export eager affine QDQ or symmetric TensorRT candidate ONNX atomically."""
     thr = thresholds or ParityThresholds()
+    audit = _audit or ParityAudit()
     qdq_model = FoldedQDQVisionNet(arch_config, folded_state, quant_params).cpu()
     if tensorrt:
         use_signed_activations(qdq_model)
@@ -752,7 +798,7 @@ def export_vision_qdq_onnx(
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 torch.onnx.export(
-                    qdq_model,
+                    copy.deepcopy(qdq_model),
                     dummy_input,
                     str(tmp_onnx),
                     opset_version=int(opset_version),
@@ -779,7 +825,7 @@ def export_vision_qdq_onnx(
             ref_model=qdq_model,
             probes=probes,
             eval_labels=eval_labels,
-            thresholds=thr,
+            thresholds=thr, audit=audit, filename=onnx_path.name,
             num_classes=num_classes,
             fp16_input=False,
             eager_logits=eager_logits,
@@ -788,11 +834,9 @@ def export_vision_qdq_onnx(
         )
         output_step = float(qdq_model.cls_out_fq.scale.item())
         max_diff_steps = max_abs_diff / output_step
-        if max_diff_steps > thr.onnx_qdq_max_diff_steps:
-            raise ExportQualityError(
-                f"2D ONNX QDQ parity failure for {onnx_path.name}: "
-                f"max_diff_steps={max_diff_steps:.4f} exceeds limit {thr.onnx_qdq_max_diff_steps:.4f}"
-            )
+        audit.limit(onnx_path.name, "wrapper_to_graph", "max_probe_diff_steps",
+                    max_diff_steps, thr.onnx_qdq_max_diff_steps)
+        audit.finish_artifact(onnx_path)
 
     return {
         "output_step": output_step,

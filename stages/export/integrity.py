@@ -313,7 +313,7 @@ def validate_evidence(metrics, checkpoint, gates, indices, probe_id):
         if not ok:
             raise ValueError("Export provenance mismatch: missing or invalid parity evidence")
 
-    def check(q, *, floating=False):
+    def check(q, *, floating=False, leg="wrapper_to_graph"):
         require(isinstance(q, dict) and q.get("samples") == len(indices))
         require(
             all(
@@ -332,7 +332,7 @@ def validate_evidence(metrics, checkpoint, gates, indices, probe_id):
             for stat in ("mean", "p95", "p99", "max"):
                 value = q.get(f"{stat}_{unit}")
                 require(type(value) in (float, int) and math.isfinite(value) and value >= 0)
-        enforce_quality(q, gates, floating=floating)
+        enforce_quality(q, gates, floating=floating, leg=leg)
 
     params = checkpoint["extra"]["quant_params"]
     require(metrics.get("arch_config") == checkpoint["arch_config"])
@@ -347,7 +347,7 @@ def validate_evidence(metrics, checkpoint, gates, indices, probe_id):
             checked = metrics["runtime"].get("litert") is not None
             require(entry.get("litert_checked") is checked)
             if checked:
-                check(entry.get("validation_quality"))
+                check(entry.get("validation_quality"), leg="eager_to_litert")
                 require(entry.get("litert_max_diff_steps", math.inf) <= gates.tflite_max_diff_steps)
                 require(
                     entry.get("litert_mean_diff_steps", math.inf)
@@ -381,6 +381,6 @@ def validate_evidence(metrics, checkpoint, gates, indices, probe_id):
         require(entry.get("output_step") == q.get("output_step") == scales[-1])
         for leg in ("eager_to_graph", "eager_to_wrapper"):
             result = comparisons.get(leg)
-            check(result)
+            check(result, leg=leg)
             require(result.get("output_step") == params["classifier"]["output_scale"])
             enforce_conversion(result, gates, leg)

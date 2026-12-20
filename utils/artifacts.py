@@ -208,7 +208,9 @@ def _assert_finite_tensor(tensor: torch.Tensor, label: str) -> None:
             raise ValueError(f"Checkpoint tensor '{label}' contains non-finite (NaN/Inf) values.")
 
 
-def _validate_quant_params_dict(q: Any, arch: dict | None = None) -> None:
+def _validate_quant_params_dict(
+    q: Any, arch: dict | None = None, *, allow_channel_weights: bool = False
+) -> None:
     """Validate the scalar activation and symmetric weight contract before casting."""
     def grid(row, prefix):
         scale = row.get(prefix + "_scale")
@@ -226,7 +228,14 @@ def _validate_quant_params_dict(q: Any, arch: dict | None = None) -> None:
     for row in [*q["blocks"], q["classifier"]]:
         if not isinstance(row, dict):
             raise ValueError("Invalid quant_params entry")
-        grid(row, "weight")
+        scales = row.get("weight_scale")
+        if allow_channel_weights and row is not q["classifier"] and isinstance(scales, (list, tuple)):
+            if not scales or len(scales) != row.get("out_channels"):
+                raise ValueError("Invalid per-channel weight scale count")
+            for scale in scales:
+                grid({**row, "weight_scale": scale}, "weight")
+        else:
+            grid(row, "weight")
         grid(row, "output")
     if arch is None:
         return

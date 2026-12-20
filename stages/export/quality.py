@@ -8,6 +8,51 @@ import numpy as np
 class ExportQualityError(ValueError):
     """An evaluated graph failed an acceptance threshold."""
 
+    def __init__(self, message, *, diagnostics=None):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+class ParityAudit:
+    """Collect numerical rejections across a private staging transaction."""
+
+    def __init__(self, staging_dir=None):
+        if staging_dir is not None and not staging_dir.name.startswith(".tmp_export_"):
+            raise ValueError("Only private Stage 4 staging directories may defer parity rejection")
+        self.staging_dir = staging_dir
+        self.comparisons = {}
+        self.failures = []
+
+    def compare(self, filename, leg, result, thresholds, *, floating=False, conversion=False):
+        self.comparisons.setdefault(filename, {})[leg] = dict(result)
+        try:
+            if conversion:
+                enforce_conversion(result, thresholds, leg)
+            else:
+                enforce_quality(result, thresholds, floating=floating, leg=leg)
+        except ExportQualityError as exc:
+            self.failures.append(f"{filename} {exc}")
+
+    def limit(self, filename, leg, field, value, limit):
+        if not math.isfinite(value):
+            raise ValueError(f"{filename} {leg} nonfinite {field}")
+        self.comparisons[filename][leg][field] = value
+        if value > limit:
+            self.failures.append(
+                f"{filename} {leg} parity failure: {field}={value:.6g} exceeds limit {limit:.6g}"
+            )
+
+    def finish_artifact(self, destination=None):
+        if self.staging_dir is not None:
+            if destination is not None and destination.parent != self.staging_dir:
+                raise ValueError("Cannot defer parity outside the staging transaction")
+            return
+        if self.failures:
+            raise ExportQualityError(
+                " | ".join(self.failures),
+                diagnostics={"comparisons": self.comparisons, "failures": self.failures},
+            )
+
 
 def validate_probes(inputs, labels, classes, limit):
     if (
@@ -26,7 +71,7 @@ def validate_probes(inputs, labels, classes, limit):
 
 
 def enforce_conversion(result, thresholds, leg):
-    enforce_quality(result, thresholds)
+    enforce_quality(result, thresholds, leg=leg)
     for field in ("max_diff_steps", "mean_diff_steps"):
         value = result.get(field)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
@@ -110,7 +155,7 @@ def paired_quality(reference, candidate, labels, *, step=None):
     return result
 
 
-def enforce_quality(result, thresholds, *, floating=False):
+def enforce_quality(result, thresholds, *, floating=False, leg="wrapper_to_graph"):
     for key in ("top1_agreement_pct", "accuracy_drop_pp", "macro_f1_drop_pp"):
         v = result.get(key)
         if type(v) not in (int, float) or not math.isfinite(v) or not -100 <= v <= 100:
@@ -121,7 +166,7 @@ def enforce_quality(result, thresholds, *, floating=False):
     loss = max(result["accuracy_drop_pp"], result["macro_f1_drop_pp"])
     if result["top1_agreement_pct"] < minimum or loss > thresholds.max_metric_drop_pp:
         raise ExportQualityError(
-            f"Classification parity failure: top-1 {result['top1_agreement_pct']:.4f}% "
+            f"{leg} Classification parity failure: top-1 {result['top1_agreement_pct']:.4f}% "
             f"(minimum {minimum}%), worst metric drop {loss:.4f} pp "
             f"(limit {thresholds.max_metric_drop_pp} pp)"
         )
