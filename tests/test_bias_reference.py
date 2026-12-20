@@ -1,8 +1,10 @@
 """Fixed arithmetic fixtures independent of the eager, ORT and LiteRT exporters."""
 
+import numpy as np
 import pytest
 import torch
 
+from deployment.inference import ort_session
 from stages.export.onnx_export import (
     FoldedQDQIMUNet,
     FoldedQDQVisionNet,
@@ -27,6 +29,12 @@ def test_invalid_bias_grid(scale):
 def test_accumulator_overflow_rejected(value):
     with pytest.raises(ValueError, match="overflow"):
         _accumulator_bias(torch.tensor([value], dtype=torch.float64), 1, 1)
+
+
+def test_bias_at_int32_boundary_must_survive_float_serialization():
+    with pytest.raises(ValueError, match="round-trip"):
+        _accumulator_bias(torch.tensor([2**31 - 1], dtype=torch.float64), 1, 1)
+    assert _accumulator_bias(torch.tensor([-2**31], dtype=torch.float64), 1, 1).item() == -(2**31)
 
 
 def tiny_wrapper(vision=False):
@@ -86,3 +94,14 @@ def test_signed_vision_reprojects_original_bias():
     use_signed_activations(model)
     # 0.188 rounds to one signed step, but two affine steps.
     assert model.blocks[0].conv.bias.tolist() == pytest.approx([32 / 127, 16 / 127])
+
+
+def test_channelwise_grid_survives_onnx_serialization(tmp_path):
+    model = tiny_wrapper()
+    dest = tmp_path / "channelwise.onnx"
+    sample = torch.tensor([[[0.0, 0.5]]])
+    torch.onnx.export(
+        model, sample, str(dest), input_names=["window"], opset_version=17, dynamo=False
+    )
+    result = ort_session(str(dest)).run(None, {"window": sample.numpy()})[0]
+    np.testing.assert_array_equal(result, [[0.5, 0.5]])

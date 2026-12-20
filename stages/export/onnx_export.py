@@ -79,8 +79,8 @@ def _accumulator_bias(bias, input_scale, weight_scale):
     if not ((codes >= limits.min) & (codes <= limits.max)).all():
         raise ValueError("INT32 convolution bias overflow")
     result = (codes * step).float()
-    if not torch.isfinite(result).all():
-        raise ValueError("Nonfinite reconstructed convolution bias")
+    if not torch.isfinite(result).all() or not torch.equal(torch.round(result.double() / step), codes):
+        raise ValueError("INT32 convolution bias cannot round-trip through FP32")
     return result
 
 
@@ -89,13 +89,17 @@ def _align_conv_bias(model):
     scale = model.in_fq.scale
     for block in model.blocks:
         # Signed conversion changes the input grid. Never round the affine result twice.
+        if block.original_bias.shape != block.conv.bias.shape:
+            raise ValueError("Expected one convolution bias per output channel")
         block.conv.bias.copy_(_accumulator_bias(block.original_bias, scale, block.weight_fq.scale))
         scale = block.act_fq.scale
 
 
 def _conv_weight_fq(scale, zero_point, channels):
     if not isinstance(scale, (list, tuple)):
-        return _make_frozen_fake_quant(scale, zero_point, -128, 127, torch.qint8, torch.per_tensor_symmetric)
+        return _make_frozen_fake_quant(
+            scale, zero_point, -128, 127, torch.qint8, torch.per_tensor_symmetric
+        )
     if len(scale) != channels or zero_point != 0:
         raise ValueError("Invalid per-channel convolution weight grid")
     fq = FakeQuantize(
