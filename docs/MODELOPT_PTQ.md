@@ -44,7 +44,7 @@ The checkpoint supplies the seed and physical widths. Its producer may predate t
 
 Following the [NVIDIA CNN example](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/cnn_qat), the profile applies `INT8_DEFAULT_CFG` to an evaluation copy with Conv+BN folded. It uses signed symmetric per-tensor activation scales and axis-0 weight scales for each output channel. The native reference runs with TF32 disabled. Export uses a separate CPU copy, static batch one, opset 17 and `dynamo=False` because direct CUDA tracing crashed in the feasibility environment.
 
-The CLI reports the SHA-256 of `manifest.json`. Keep that digest independently and use `deployment.modelopt_ptq.verify_inventory(directory, digest)` before reuse. The manifest binds the parent, probes, environment, graph, scales, gates and comparisons. A successful transaction publishes only `modelopt_max_qdq.onnx` and the manifest in one directory rename. Classification rejection reports diagnostics and exits 2 without publishing a graph. Existing directories are never reused.
+The CLI reports the SHA-256 of `manifest.json`. Keep that digest independently and use `deployment.modelopt_ptq.verify_inventory(directory, digest)` before reuse. The manifest binds the parent, probes, environment, graph, scales, gates and comparisons. By default a successful transaction publishes only `modelopt_max_qdq.onnx` and the manifest in one directory rename. Classification rejection reports diagnostics and exits 2 without publishing a graph. Existing directories are never reused.
 
 ## Three distinct questions
 
@@ -89,3 +89,44 @@ Each error cell gives maximum / mean absolute logit difference. Each runtime pro
 | 999 | 0.049733 / 0.00016611 | 0.049734 / 0.00013510 | 0.036349 / 0.00009282 | 90.3333 / 89.9372 |
 
 Across 13,500 seed-image comparisons, native-to-ORT disagreements fell from 11 to 0 and mean absolute error from 0.01443412 to 0.00009805. The worst FP32-relative accuracy and Macro-F1 losses were 0.2963 and 0.2968 pp. These are repeated observations on the same 2,700 validation images. Nonzero logit errors remain. Numerical qualification is pending a prospective contract. All five engine inspections still showed FP32 global pooling and unresolved classifier coverage. Both OSF outcomes remain BLOCKED.
+
+## TensorRT layout investigation from `04063e3`
+
+Add `--tensorrt-layout` to the single-seed command with a fresh output directory. This also stages `modelopt_trt_qdq.onnx`. Publication requires exact finite ORT agreement with the canonical graph on every validation logit and both edge probes. The original native-to-graph and FP32 checks run first. The model still has FP32 initializers.
+
+The global mean produces a single spatial cell. Scalar activation Q/DQ commutes with flattening this cell. A 1×1 projection there computes the same dot products as the output-major Gemm. Only the dimensions of the weights and bias change. All classifier scales remain on axis zero, the FP32 bias stays a separate Add and Flatten moves after the classifier. The PR #21 block bias path, parameters, pooling operation and MAC count are unchanged.
+
+On seed 42, replacing global pooling with a fixed 4×4 average alone retained FP32 pool I/O. Moving classifier Q/DQ before Flatten with that fixed pool and retaining Gemm also retained FP32 pool I/O. Both global and fixed averages showed INT8 pool I/O with the 1×1 projection. This implicates the downstream layout on this builder. It does not establish a universal TensorRT restriction. The companion keeps the original global average.
+
+### Reproduce the host diagnostic
+
+Use the TensorRT environment with CUDA Python bindings and the same ORT CPU version. Supply the ordered, standardized FP32 NCHW validation rows from `validation_probes` as a private NumPy array, excluding the two synthetic probes. The diagnostic checks the pinned manifest, both graph hashes, validation bytes and exact ORT output digest before building.
+
+```bash
+python -m deployment.modelopt_inspection "$export_dir" \
+  --manifest-sha256 "$manifest_sha256" --validation-npy "$validation_npy" > "$fresh_report"
+```
+
+The JSON records the device, plan digest, detailed inspector records, fusion ownership and operand types separately from strict format status. Missing or duplicate owners, unexpected fusions and unresolved operand types require review. The report cannot enter deployment selection.
+
+### Paired RTX 3050 Laptop GPU observations
+
+WSL2, CUDA ModelOpt 0.49.0 with the extension fallback, ORT CPU BASIC and strongly typed TensorRT 10.13.3.9, batch one, TF32 off, 512 MiB workspace. The replay used the five pinned KD checkpoints, 1,350 calibration rows and the same 2,700 validation rows per seed. The two ORT layouts matched exactly on 2,702 probes per seed. TensorRT comparisons below cover validation only. Each cell reports maximum absolute logit difference for this build.
+
+| Seed | ORT vs original TRT | ORT vs companion TRT | Original vs companion TRT | Native vs companion TRT |
+|---:|---:|---:|---:|---:|
+| 42 | 0.03876781 | 0.03876734 | 0.00000191 | 0.02273035 |
+| 123 | 0.03002644 | 0.03002739 | 0.00000191 | 0.03321552 |
+| 456 | 0.04651642 | 0.04651546 | 0.00000191 | 0.03524852 |
+| 789 | 0.03258801 | 0.03258801 | 0.00000191 | 0.03258705 |
+| 999 | 0.03634930 | 0.03634930 | 0.00000191 | 0.04973364 |
+
+Every listed pair had zero top-1 disagreements per seed. Originally the inspector showed FP32 pool I/O, an opaque Gemm weight and two owners of the Gemm tag. In all five companion builds the inspector reconciled 16/16 tags including Flatten. Pool I/O and classifier input and weights were INT8. All five biases and the final logits were FP32. These observations identify operand formats only. Accumulator precision, strict INT8, numerical acceptance and Jetson qualification remain unverified. RC1 and both registered BLOCKED outcomes stand.
+
+### Prospective floating-output proposal, pending approval
+
+Freeze the three pairwise comparisons between native, ORT and TensorRT before a new confirmation run. For each class j, define a reference sensitivity `B_j = s_x × sum_i abs(W_dq[j,i])`, where `s_x` is the classifier input scale and `W_dq` is its dequantized weight matrix. This bounds the effect of at most one input code per feature by the triangle inequality. It is a proposed ceiling, not a proof of upstream error or an output quantization step.
+
+1. On independent calibration controls, measure the per-row maximum across classes of `abs(delta_j) / B_j`. Require exact agreement for zero-sensitivity classes. Reject nonfinite values. Register per-pair mean and nearest-rank P99 ceilings from the worst corresponding control statistics across predeclared builds, with a hard maximum of one on every row including edge probes. If controls exceed the maximum, investigate before registration.
+2. Require those bounds per seed on untouched confirmation data. Reject any winner change when its reference margin over the new winner exceeds the sum of their two class bounds. Keep the 99.9% serialization agreement floor and the separate FP32 task checks above. Report disagreements by class, absolute errors and calibration ranges.
+3. Freeze data identities, builds, graph hashes and limits externally before confirmation. The table above is exploratory and cannot set or satisfy these future limits. No threshold or qualification flag changes here.

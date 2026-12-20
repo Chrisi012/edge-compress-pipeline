@@ -11,6 +11,8 @@ import torch
 from data import build_dataloaders
 from deployment import modelopt_ptq as ptq
 from deployment.modelopt_graph import inspect_qdq, separate_conv_bias
+from deployment.modelopt_inspection import diagnose
+from deployment.modelopt_layout import LAYOUT, export_layout, projection_layout
 from models import build_model
 from stages.export.integrity import expected_export_filenames, resolve_parity_thresholds
 from stages.export.quality import ExportQualityError
@@ -133,6 +135,7 @@ def test_modelopt_cpu_export_and_bias_rewrite(parent, tmp_path):
     cfg, path, digest, bundle = parent
     out = tmp_path / "out"
     manifest = ptq.run(cfg, path, digest, out, device="cpu", bundle=bundle)
+    assert not (out / LAYOUT).exists()
     evidence = ptq.verify_inventory(out, manifest)
     assert not evidence["deployment_qualified"] and evidence["checkpoint_sha256"] == digest
     assert evidence["seed"] == 42 and evidence["export_device"] == "cpu"
@@ -196,6 +199,43 @@ def test_modelopt_cpu_export_and_bias_rewrite(parent, tmp_path):
     (out / ptq.GRAPH).write_bytes(b"changed")
     with pytest.raises(ValueError, match="inventory"):
         ptq.verify_inventory(out, manifest)
+
+
+def test_optional_projection_preserves_parameters_and_rejects_drift(parent, tmp_path):
+    pytest.importorskip("modelopt")
+    cfg, path, digest, bundle = parent
+    out = tmp_path / "projection"
+    pin = ptq.run(cfg, path, digest, out, device="cpu", bundle=bundle, tensorrt_layout=True)
+    evidence = ptq.verify_inventory(out, pin)
+    layout = evidence["tensorrt_layout"]
+    assert not layout["deployment_qualified"]
+    assert layout["exact_ort_probes"] == len(evidence["validation_indices"]) + 2
+    assert layout["expected_ops"]["/classifier/Conv/BiasAdd"] == "Add"
+    original = onnx.load(out / ptq.GRAPH)
+    result = onnx.load(out / LAYOUT)
+    assert [n.op_type for n in result.graph.node[-3:]] == ["Conv", "Add", "Flatten"]
+    assert sum(n.op_type == "GlobalAveragePool" for n in result.graph.node) == 1
+    before = {t.name: onnx.numpy_helper.to_array(t) for t in original.graph.initializer}
+    for t in result.graph.initializer:
+        np.testing.assert_array_equal(onnx.numpy_helper.to_array(t).ravel(), before[t.name].ravel())
+    arch = evidence["arch_config"]
+    for field in ("alpha", "beta"):
+        bad = copy.deepcopy(original)
+        next(a for a in bad.graph.node[-1].attribute if a.name == field).f = 0.5
+        with pytest.raises(ValueError, match="arithmetic"):
+            projection_layout(bad, arch)
+    probes = bundle.datasets["val"].x[:3].numpy()
+    with pytest.raises(ValueError, match="pinned"):
+        diagnose(out, "0" * 64, probes)
+    with pytest.raises(ValueError, match="input mismatch"):
+        diagnose(out, pin, np.zeros_like(bundle.datasets["val"].x.numpy()))
+    scratch = tmp_path / ptq.GRAPH
+    onnx.save(original, scratch)
+    with pytest.raises(ValueError, match="changed ORT"):
+        export_layout(scratch, arch, probes, np.full((3, arch["num_classes"]), np.nan))
+    (out / LAYOUT).write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="inventory"):
+        ptq.verify_inventory(out, pin)
 
 
 def test_basic_preserves_fractional_bias_and_winner():

@@ -314,6 +314,32 @@ def execute(engine, trt, runtime, samples, runs, sensors):
         )
 
 
+def build_serialized(trt, logger, graph, mode, workspace_mib, *, strong=False):
+    builder = trt.Builder(logger)
+    flags = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED) if strong else 0
+    network = builder.create_network(flags)
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse(graph):
+        raise RuntimeError("\n".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
+    config = builder.create_builder_config()
+    config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mib * 1024**2)
+    config.clear_flag(trt.BuilderFlag.TF32)
+    if mode != "fp32" and not strong:
+        config.set_flag(trt.BuilderFlag.FP16)
+    if mode == "int8":
+        if not any(
+            network.get_layer(i).type == trt.LayerType.QUANTIZE for i in range(network.num_layers)
+        ):
+            raise ValueError("INT8 requires explicit QDQ")
+        if not strong:
+            config.set_flag(trt.BuilderFlag.INT8)
+    serialized = builder.build_serialized_network(network, config)
+    if serialized is None:
+        raise RuntimeError("Engine construction failed")
+    return serialized
+
+
 def build_and_run(root, meta, mode, output, runs, workspace_mib, sensors=(None, None)):
     import tensorrt as trt
 
@@ -330,26 +356,7 @@ def build_and_run(root, meta, mode, output, runs, workspace_mib, sensors=(None, 
     reference = np.stack(list(predict(root, meta, key, samples)))
     props = cuda(runtime.cudaGetDeviceProperties(cuda(runtime.cudaGetDevice())))
     logger = trt.Logger(trt.Logger.WARNING)
-    builder = trt.Builder(logger)
-    network = builder.create_network(0)
-    parser = trt.OnnxParser(network, logger)
-    if not parser.parse(model.read_bytes()):
-        raise RuntimeError("\n".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
-    config = builder.create_builder_config()
-    config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mib * 1024**2)
-    config.clear_flag(trt.BuilderFlag.TF32)
-    if mode != "fp32":
-        config.set_flag(trt.BuilderFlag.FP16)
-    if mode == "int8":
-        if not any(
-            network.get_layer(i).type == trt.LayerType.QUANTIZE for i in range(network.num_layers)
-        ):
-            raise ValueError("INT8 requires explicit QDQ")
-        config.set_flag(trt.BuilderFlag.INT8)
-    serialized = builder.build_serialized_network(network, config)
-    if serialized is None:
-        raise RuntimeError("Engine construction failed")
+    serialized = build_serialized(trt, logger, model.read_bytes(), mode, workspace_mib)
     plan = output / f"{mode}.plan"
     plan.write_bytes(bytes(serialized))
     trt_runtime = trt.Runtime(logger)

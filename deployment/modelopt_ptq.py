@@ -15,6 +15,7 @@ import torch
 from data import build_dataloaders
 from deployment.inference import ort_session
 from deployment.modelopt_graph import inspect_qdq, separate_conv_bias
+from deployment.modelopt_layout import LAYOUT, export_layout
 from models import profile_model
 from models.graph_geometry import verify_geometry
 from stages.export.integrity import probe_identity, resolve_parity_thresholds
@@ -176,6 +177,14 @@ def verify_inventory(directory, expected_sha256):
         or file_sha256(directory / GRAPH) != evidence["graph_sha256"]
     ):
         raise ValueError("Native graph inventory mismatch")
+    if "tensorrt_layout" in evidence:
+        layout = evidence["tensorrt_layout"]
+        if (
+            layout["canonical_sha256"] != evidence["graph_sha256"]
+            or layout["graph_sha256"] != file_sha256(directory / LAYOUT)
+            or layout["deployment_qualified"] is not False
+        ):
+            raise ValueError("TensorRT graph inventory mismatch")
     return evidence
 
 
@@ -186,7 +195,9 @@ def _cuda_extension_loaded():
 
 
 @torch.no_grad()
-def run(cfg, checkpoint_path, checkpoint_sha256, output, *, device, bundle=None):
+def run(
+    cfg, checkpoint_path, checkpoint_sha256, output, *, device, bundle=None, tensorrt_layout=False
+):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     cfg = copy.deepcopy(cfg)
@@ -259,7 +270,7 @@ def run(cfg, checkpoint_path, checkpoint_sha256, output, *, device, bundle=None)
             source_sha256=_digest(
                 {
                     name: file_sha256(ROOT / "deployment" / name)
-                    for name in ("modelopt_ptq.py", "modelopt_graph.py")
+                    for name in ("modelopt_ptq.py", "modelopt_graph.py", "modelopt_layout.py")
                 }
             ),
             calibration="max",
@@ -287,6 +298,10 @@ def run(cfg, checkpoint_path, checkpoint_sha256, output, *, device, bundle=None)
             gates=gates.to_dict(),
             comparisons=comparisons,
         )
+        if tensorrt_layout:
+            evidence["tensorrt_layout"] = export_layout(
+                path, checkpoint["arch_config"], probes.numpy(), graph
+            )
         manifest = atomic_write_json(stage / "manifest.json", evidence)
         digest = file_sha256(manifest)
         verify_inventory(stage, digest)
@@ -304,6 +319,11 @@ def main():
     parser.add_argument("--checkpoint-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", required=True, choices=["cpu", "cuda"])
+    parser.add_argument(
+        "--tensorrt-layout",
+        action="store_true",
+        help="Also export the ORT-checked 1x1 classifier layout for inspection",
+    )
     args = parser.parse_args()
     try:
         digest = run(
@@ -312,6 +332,7 @@ def main():
             args.checkpoint_sha256,
             args.output,
             device=args.device,
+            tensorrt_layout=args.tensorrt_layout,
         )
     except ExportQualityError as exc:
         print(
