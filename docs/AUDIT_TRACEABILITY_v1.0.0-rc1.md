@@ -64,10 +64,10 @@ The [eight-arm RTX 3050 study](../README.md#eurosat-rgb-five-seed-results) used 
 | **R7** | Lightweight CI experiments and separate full research configurations | **resolved** | Created `configs/ci/{imu_esp32_ci,gpu_sbc_ci}.yaml` (~10s CPU smoke pipelines, executed end-to-end and wired into `.github/workflows/ci.yml`) and `configs/research/{imu_esp32_uci_har_research,gpu_sbc_eurosat_research}.yaml` (5-seed protocols, dry-run validated). |
 | **R8** | Updated README, methodology, deployment guides, benchmark protocol, limitations, and changelog | **resolved** | Created `docs/METHODOLOGY.md`, `docs/BENCHMARK_PROTOCOL.md`, `docs/DEPLOYMENT_GUIDE.md`, `docs/AUDIT_TRACEABILITY_v1.0.0-rc1.md`, `CHANGELOG.md`, and updated `README.md`, `AGENTS.md`, and `pyproject.toml` (`1.0.0rc1`). |
 | **R9** | Tables and plots from verified outputs | **resolved** | The [UCI-HAR](assets/ablation_uci_har.png) and [EuroSAT](assets/ablation_eurosat.png) figures accompany the two studies’ `ablation_table.json` and `robustness_report.json` summaries. Host parity and on-device measurements are tracked separately. |
-| **R10** | Physical ESP32/ESP32-C3 TFLM and Jetson TensorRT validation | **blocked** | The RTX 3050 research run and host inference checks provide no on-board telemetry. The [deployment guide](DEPLOYMENT_GUIDE.md) lists the required physical checks. |
+| **R10** | Physical ESP32/ESP32-C3 TFLM and Jetson TensorRT validation | **partial** | [Synthetic ESP32-C3](C3_USB_QUALIFICATION.md#verified-campaign) qualified for one application and device. UCI-HAR firmware, Xtensa ESP32 and Jetson remain blocked. |
 
 ---
 
 ## 3. Known Remaining Gaps Before `v1.0.0` Final Tag
 1. **Optional EuroSAT GeoTIFF Spatial Metadata**: Supply `data.geo_metadata_path` from GeoTIFF Sentinel-2 footprints to enable `split_policy: geographic_strict`.
-2. **Physical Hardware Telemetry**: Capture actual ESP32/ESP32-C3 `arena_used_bytes()`, `esp_timer_get_time()` p50/p95 latency, Flash `.rodata`/`.text` size, and Jetson `trtexec` FP16/INT8-QDQ latency + accuracy parity.
+2. **Physical Hardware Telemetry**: For remaining applications capture actual ESP32/ESP32-C3 `arena_used_bytes()`, `esp_timer_get_time()` p50/p95 latency, Flash `.rodata`/`.text` size, and Jetson `trtexec` FP16/INT8-QDQ latency + accuracy parity.

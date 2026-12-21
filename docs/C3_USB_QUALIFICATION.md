@@ -1,8 +1,56 @@
 # ESP32-C3 SuperMini native USB qualification
 
-**RC1 • c3usb-v1 • physical acceptance BLOCKED.** The PR #23 capture reached the USB handshake and all four golden checks reported zero INT8 error. The 919-byte capture ends with `EDGE_VALIDATE ready\r\n\r\n` before the first credit. PR #24 captured 966 bytes with the same four passes, then a firmware abort before the first credit. Both attempts remain incomplete. Never append, trim or combine attempts. Use one fresh campaign per boot.
+**RC1 • c3usb-v1 • VERIFIED for one synthetic model on one physical ESP32-C3.** Strict offline review returned `status: measured_feasible` and `feasible: true`. The scope is the exact application, graph, device and execution context below. Both OSF paired-v2 studies remain **BLOCKED**.
 
-This procedure covers the five-class **synthetic** IMU model, 100 Hz, 128 samples, hop 64 and 40 ordered validation inputs. It cannot certify a UCI-HAR deployment, scientific performance, ESP32 hardware or either OSF paired-v2 study. Both registered outcomes remain BLOCKED.
+## Verified campaign
+
+On 21 December 2026 UTC, one ESP32-C3 SuperMini (revision 0.4) completed a single-boot `edge-p95-v2` campaign. The MPU-6050 was stationary on a desk with SDA on GPIO6 and SCL on GPIO7. Power came from laptop USB. The configured CPU was 160 MHz with power management disabled, 40 MHz crystal and 80 MHz Flash. Clocks and supply voltage were not independently measured.
+
+The five-class model used the synthetic CI profile, TFLite Micro 1.4.4, batch one and INT8 input `[1, 1, 128, 6]`. The validation panel checks class agreement. The live stream checks acquisition, timing and replay consistency.
+
+| Check | Observed result |
+|---|---|
+| Boot and ordering | One beacon, one tagged session from begin to end, 960 chunk credits, 40 predictions, one benchmark and 100 paired live windows and memory records |
+| Numerical parity | 4/4 golden winners matched at indices 0, 13, 26 and 39. Maximum logit error was 0 INT8 steps against a limit of 1 |
+| Synthetic validation | All 40 ordered input hashes matched. LiteRT and TFLM agreed on 40/40 top-1 predictions |
+| Live acquisition | 6,464 contiguous samples at 100 Hz over 64.630 s from first to last timestamp. Zero drops, I²C errors or sequence gaps |
+| Interval jitter | Of 6,463 intervals, 6,265 matched 10,000 µs exactly and 198 differed by 1 µs. Maximum absolute error was 1 µs |
+| Preprocessing | Python and host-compiled C++ using the firmware headers agreed on all 76,800 INT8 codes (100 × 128 × 6, hop 64). Firmware did not transmit an independent code dump |
+| Live replay | LiteRT replay of the recorded stream agreed with the 100 device outputs. The stationary recording produced just one predicted class and had no activity labels |
+
+### Timing and memory
+
+The firmware timed 100 invocations of the first golden input after 10 warmups, with both tasks allocated and acquisition paused. It reported 504,854 µs elapsed and **198.077 inferences/s**. The first row uses the firmware's reported order statistics. Individual invoke durations were not logged. The other rows use the 100 recorded live windows and nearest-rank percentiles.
+
+| Latency in ms | P50 | P95 | P99 |
+|---|---:|---:|---:|
+| TFLM invoke | 5.047 | **5.048** | 5.054 |
+| Last sample to result | 6.798 | 6.865 | 6.886 |
+| First sample to result, including window fill | 1,276.797 | 1,276.864 | 1,276.885 |
+
+| Resource | Bytes | Interpretation |
+|---|---:|---|
+| INT8 FlatBuffer | 6,960 | Included in the application |
+| Linked application | 236,864 | 25,280 below the 262,144-byte application cap. Excludes bootloader and partition table |
+| Tensor arena | 3,436 used / 16,384 reserved | Reservation included in static RAM. Budget 65,536 |
+| SRAM under the campaign contract | 100,314 | 66,614 linked + 33,700 peak internal heap use, below 262,144 |
+| Minimum free internal heap | 296,452 | From 330,152 total internal heap bytes |
+| Minimum stack headroom | 3,360 acquisition / 5,816 inference | Already covered by heap accounting |
+
+The 1,572-byte analytical live-tensor estimate excludes unknown scratch and system costs. It cannot stand in for total SRAM. Sampling jitter refers to firmware timestamps at acquisition, without an external timing reference. The profile sets no latency or energy limit. P95 is the measured latency field, and energy remains unmeasured.
+
+### Evidence and scope
+
+- The [original CI artifact](https://github.com/Chrisi012/edge-compress-pipeline/actions/runs/50647727879) at `04063e3` supplied the graph, model array, sensor parameters and golden header. Its 16 preview rows matched their declared indices. All 40 measurement rows and the split fingerprint were reproduced from `configs/ci/imu_esp32_ci.yaml` without retraining.
+- Firmware and collector source came from `c22da13` on [PR #25](https://github.com/Chrisi012/edge-compress-pipeline/pull/25). The application and graph hashes appear in the reference build section below. The operator's application write and verification at `0x10000`, device records, running application hash, ELF, linker map, SDK configuration and lock agreed.
+- All six entries in `RESULTS.sha256` verified. Replaying a private copy regenerated `report.json`, `campaign.json` and `decision.txt` byte for byte. The original acquisition hashes, 64 kit checksums and report seal also verified. Keep raw logs, device identifiers, operator records, report and campaign private. Hashes detect changes relative to the retained evidence and do not authenticate the device.
+- This is one device and one boot. It establishes feasibility under the stated budgets. No activity-recognition accuracy, independent repeatability, UCI-HAR deployment, Xtensa ESP32 or Jetson qualification follows. Retain RC1.
+
+## Failed attempts and future runs
+
+The PR #23 capture reached the USB handshake and all four golden checks reported zero INT8 error. The 919-byte capture ends with `EDGE_VALIDATE ready\r\n\r\n` before the first credit. PR #24 captured 966 bytes with the same four passes, then a firmware abort before the first credit. Both attempts remain incomplete. Never append, trim or combine attempts. Use one fresh campaign per boot.
+
+The successful kit and campaign ID are spent. Preserve the completed directory and its original instructions as historical evidence. For an independent repeat, prepare a new private kit with a fresh context and regenerate the outer checksums before starting. Never use the collection or report-writing commands below inside an existing attempt.
 
 ## 1. Prepare once, offline
 
@@ -26,7 +74,7 @@ The C3 option selects primary USB Serial/JTAG, no secondary mirror, MPU-6050 **S
 
 Both contain the 6,960-byte model `5a210629598f5eef88a2a564b4b645338505dcc7ebf69c4d2bd96ae9682dd7bc`. The golden header SHA-256 is `3f9b332fc39a2a257a123597783942722e83ae11ea94e706d029ba7344313c8e`. Rebuilding may change the app digest. Always pair the actual image with its own acceptance.json, map, lock, sdkconfig and new context.
 
-The retry kit uses firmware and host source at `c22da13`. For the review shell, use a clean checkout containing that host fix, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
+The verified kit used firmware and host source at `c22da13`. For the review shell, use a clean checkout containing that host fix, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
 
 ```bash
 set -euo pipefail
@@ -100,7 +148,7 @@ Both paths tolerate up to two consecutive empty LF or CRLF lines between tagged 
 
 ## 4. Replay and decide
 
-From the repository checkout in Linux or WSL, set KIT and RUN to the extracted kit and completed attempt absolute paths. Use the same source revision as the collector. Keep the Windows log byte-for-byte, check its hash against the operator's record and compare the predeclared context. For a fresh retry, use the separately pinned new context. Run with the locked CPU environment.
+From the repository checkout in Linux or WSL, set KIT and RUN to the extracted kit and completed attempt absolute paths. Use the same source revision as the collector. Keep the Windows log byte-for-byte, check its hash against the operator's record and compare the predeclared context. To review a completed campaign, verify its original checksums, then copy only context.json, raw.log and discovery.log into a fresh private directory and point `RUN` there. Compare the regenerated files with the original manifest. For a fresh retry, use the separately pinned new context. Run with the locked CPU environment.
 
 ```bash
 set -euo pipefail
