@@ -8,7 +8,7 @@ The model compression workflow combines structured pruning, knowledge distillati
 
 Supported deployment paths include TFLite Micro on the ESP32 and RISC-V–based ESP32-C3, and ONNX export for TensorRT on NVIDIA Jetson.
 
-**Release candidate (v1.0.0-rc1).** Physical acceptance remains pending on all three devices. The historical five-seed results still require revalidation under the current protocol.
+**Release candidate (v1.0.0-rc1).** One [synthetic IMU application on an ESP32-C3 SuperMini](docs/C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification. Real-data deployment and other devices remain unverified. The historical five-seed results still require revalidation under the current protocol.
 
 ## Workflow Overview
 
@@ -24,7 +24,7 @@ Set `enabled: false` to reuse a stage checkpoint. Keep the original data availab
 
 **Retain RC1.** A [300-image EuroSAT validation diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md) reproduced the noise sensitivity across FP32, QAT INT8 and ORT. The historical 52.56% retention averages 18 stresses. At σ = 0.10 the historical 6.17% is absolute Macro-F1. See the [validation curves](docs/assets/radiometric_validation.svg) and [adaptive screen](docs/METHODOLOGY.md#adaptive-screen) before interpreting either number.
 
-Both size-optimized synthetic live builds now fit the unchanged 256 KiB application Flash cap. See the [linker and runtime evidence](docs/ROBUSTNESS_ACCEPTANCE.md#hardware-evidence). The RTX 3050 host showed floating-point pooling in an INT8 request. Physical ESP32, ESP32-C3 and Jetson acceptance remains blocked. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
+Both size-optimized synthetic live builds now fit the unchanged 256 KiB application Flash cap. See the [linker and runtime evidence](docs/ROBUSTNESS_ACCEPTANCE.md#hardware-evidence). The RTX 3050 host showed floating-point pooling in an INT8 request. Only the specific ESP32-C3 application below has physical evidence of feasibility. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
 
 ## Statistical reporting for new studies
 
@@ -150,7 +150,7 @@ The [benchmark protocol](docs/BENCHMARK_PROTOCOL.md#eurosat-validation-results) 
 
 ### Physical hardware validation
 
-On-board ESP32 and ESP32-C3 memory and latency measurements and Jetson TensorRT FP16/INT8 validation remain pending. See the [deployment checklists](docs/DEPLOYMENT_GUIDE.md).
+The [ESP32-C3 SuperMini campaign](docs/C3_USB_QUALIFICATION.md#verified-campaign) passed strict replay for one synthetic INT8 model. All 40 validation predictions matched host LiteRT. The application used 236,864 bytes of Flash and 100,314 bytes of SRAM under the campaign contract. P95 inference was **5.048 ms** over 100 timed invocations. The stationary recording verifies streaming and replay agreement. It cannot establish recognition accuracy. See the [deployment checklists](docs/DEPLOYMENT_GUIDE.md) for outstanding targets.
 
 ## v0.8.0 Host Verification Reference (Seed 42)
 
@@ -436,7 +436,7 @@ See the [deployment guide](deployment/README.md) for input formats, on-device Te
 ## Limitations
 
 - **EuroSAT spatial coverage**. Duplicate grouping keeps visually similar pairs in one split. Nearby patches may still share landscape features. Evaluating transfer to unseen regions requires spatial metadata and a geographic holdout.
-- **Host-Only Latency & No On-Device Power/Cycle Telemetry**: Physical ESP32 / ESP32-C3 TFLM runtime latency, peak C++ `arena_used_bytes()`, power draw, and Jetson TensorRT `trtexec` FP16/INT8-QDQ timings have **not** yet been measured on physical silicon; see pending checklists in [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md).
+- **Hardware scope.** The synthetic ESP32-C3 measurement does not qualify UCI-HAR firmware, Xtensa ESP32 or Jetson. Energy was not measured. Both registered OSF paired-v2 studies remain **BLOCKED**.
 - **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
 ## Milestone Roadmap

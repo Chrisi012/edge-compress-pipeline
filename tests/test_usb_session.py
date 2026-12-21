@@ -3,6 +3,9 @@
 import hashlib
 import io
 import json
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -133,6 +136,45 @@ def test_reenumerate_only_before_challenge(monkeypatch, transcript):
 
 
 READY = "EDGE_VALIDATE ready\r\n"
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("\r\nabort() was called at PC 0x42006707 on core 0", "Firmware abort.*42006707"),
+        (TAG + "EDGE_FAIL stage=start_timeout row=0 digit=-1 rx=-1 wait_us=2000000", "start_timeout"),
+        (TAG + "EDGE_FAIL stage=expected_V row=0 digit=-1 rx=10 wait_us=2", "expected_V"),
+        (TAG.replace(BOOT, "00000000") + "EDGE_FAIL stage=start_timeout", "Unexpected USB"),
+    ],
+)
+def test_firmware_failure_is_terminal_and_preserved(transcript, failure, reason):
+    partial = transcript.partition(READY)[0] + READY + failure + "\r\n"
+    port = Port(ARM + (partial + TAG + "EDGE_NEXT\r\n").encode())
+    raw = io.BytesIO()
+    with pytest.raises(ValueError, match=reason):
+        usb.collect(lambda: port, raw, io.BytesIO(), TOKEN, CONTRACT, DATA)
+    assert raw.getvalue() == partial.encode()
+    assert port.closed and port.writes == [b"Q" + (BOOT + TOKEN).encode(), b"V"]
+    with pytest.raises(ValueError, match=reason):
+        usb.replay_session(partial, CTX, CONTRACT)
+
+
+def test_firmware_packet_boundary_and_deadlines(tmp_path):
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("C++17 compiler unavailable")
+    tests = Path(__file__).resolve().parent
+    src = (tests.parent / "examples/esp32_imu/main/main.cpp").read_text()
+    # Compile the actual firmware functions against an in-memory USB endpoint.
+    functions = src[src.index("char session[") : src.index("#else\ninline void Tag")]
+    functions += src[src.index("int ReadChar(") : src.index("void Acquire(")]
+    (tmp_path / "transport.inc").write_text(functions)
+    exe = tmp_path / "transport.exe"
+    subprocess.run(
+        [compiler, "-std=c++17", "-I", tmp_path, tests / "usb_transport.cpp", "-o", exe],
+        check=True,
+    )
+    subprocess.run([exe], check=True, timeout=10)
 
 
 @pytest.mark.parametrize("separator", ["\r\n", "\n", "\n\r\n"])

@@ -1,6 +1,6 @@
 # RC1 robustness and hardware acceptance
 
-**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. Both optimized synthetic live builds fit the independent 256 KiB application limit. Physical acceptance remains blocked.
+**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. Both optimized synthetic live builds fit the independent 256 KiB application limit. The [synthetic ESP32-C3 application](C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification on one board. Other deployments remain unverified.
 
 ## EuroSAT diagnosis
 
@@ -72,7 +72,9 @@ IMU selected QAT provisionally with estimated feasibility. The 0.017 pp KD advan
 
 ## Hardware evidence
 
-### F4–F6 qualification checks on synthetic CI profiles
+The [verified USB campaign](C3_USB_QUALIFICATION.md#verified-campaign) used a different binary and model digest from the historical cross-build comparisons below. Its measurements apply only to that campaign.
+
+### Historical F4–F6 qualification checks on synthetic CI profiles
 
 **VERIFIED cross-compilation.** ESP-IDF v5.3.2, `configs/ci/imu_esp32_ci.yaml`, 6,960-byte FlatBuffer `56ccf17f1e95aaf1cb05f330561f953e7325f5127036b34160c7a37631d9b357`. The table gives linked application sizes in bytes. The cap excludes bootloader and partition table. Static RAM includes the reserved arena. Dynamic heap and stack usage still require hardware.
 
@@ -91,7 +93,7 @@ The original builds below reproduced the overrun. An intermediate size build wit
 | FP16 | `69e28e4f8119dc` | 205,444 | 0.00048828125 |
 | INT8 | `6e5c748448ea2c` | 827,820 | 0.00654531 |
 
-TensorRT reconciled the named compute nodes, but the inspector did not establish the classifier weight format in any mode. For the signed graph `f1e2db41e54c950c8f555a8686eeb3b366ab0d7a885c22de13cb447bcaa393b7`, convolution bias descriptors were floating point and global pooling consumed Half. The INT8 error was within the existing 0.01280303 bound. `python -m deployment.pooling_probe BUNDLE NEW_DIR` substituted full-field 4×4 AveragePool in a disposable copy. ORT logits were identical across all 40 examples, yet TensorRT still used Half for pooling with the same maximum error. No alternative graph was promoted. Strict inspection rejected the plans. Jetson and board acceptance remain **BLOCKED**.
+TensorRT reconciled the named compute nodes, but the inspector did not establish the classifier weight format in any mode. For the signed graph `f1e2db41e54c950c8f555a8686eeb3b366ab0d7a885c22de13cb447bcaa393b7`, convolution bias descriptors were floating point and global pooling consumed Half. The INT8 error was within the existing 0.01280303 bound. `python -m deployment.pooling_probe BUNDLE NEW_DIR` substituted full-field 4×4 AveragePool in a disposable copy. ORT logits were identical across all 40 examples, yet TensorRT still used Half for pooling with the same maximum error. No alternative graph was promoted. Strict inspection rejected the plans. Jetson acceptance remains **BLOCKED**.
 
 ### Historical builds and EuroSAT host diagnostics
 
@@ -124,6 +126,7 @@ FP32 and FP16 matched visible compute formats. The INT8 error fell within two ou
 | UNVERIFIED | Geographic transfer, corrected multi-seed estimates and benefits of augmentation, KD or quantization on real data. Original JPEGs lack coordinates and CRS. |
 | VERIFIED | Both synthetic live images fit the cap. Campaign replay, target validation binding, memory accounting and strict rejection paths have synthetic regression coverage in `tests/test_hardware_acceptance.py`. |
 | UNRESOLVED | Vision screen rejection, incomplete precision evidence and host INT8 pooling fallback. |
-| BLOCKED | ESP32 and ESP32-C3 boards and sensors unavailable. Require on-device operator allocation, all golden vectors, recorded preprocessing replay, arena, stack, heap, total SRAM, actual Flash, latency percentiles, jitter, gaps, drops, end-to-end delay and energy where measurable. |
+| VERIFIED | [One ESP32-C3 SuperMini](C3_USB_QUALIFICATION.md#verified-campaign) passed strict replay for the synthetic CI graph, including resource checks, validation predictions and stream continuity. |
+| BLOCKED | Xtensa ESP32 and real-data MCU applications require their own physical campaigns. Energy requires synchronized measurements. |
 | BLOCKED | Jetson unavailable. Require native FP32/FP16/INT8 builds, parity, precision/fallback review, workspace, peak memory, sustained throughput, latency, throttling, temperature and power. |
 | BLOCKED | Compare like-for-like physical costs with analytical predictions and rescore on matching target validation predictions before promotion. See [deployment](DEPLOYMENT_GUIDE.md) and [campaign contract](hardware_optimization.md). |

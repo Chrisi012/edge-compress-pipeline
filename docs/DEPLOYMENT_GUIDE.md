@@ -8,7 +8,7 @@ This guide documents end-to-end artifact generation, host-side runtime parity ch
 2. **Edge GPU / SBC Target (`gpu_sbc`)**: NVIDIA Jetson / x86-64 / ARM64 SBC running ONNX Runtime (ORT) or TensorRT.
 
 > [!IMPORTANT]
-> **Physical Hardware Validation Status**: Host-side verification (LiteRT INT8 execution, C++17 `g++ -Wall -Wextra -Werror` compilation, ONNX checker, and ONNX Runtime FP32/FP16/INT8-QDQ inference parity) is automated and verified in CI/local tests. **On-device measurements on physical ESP32/ESP32-C3 silicon and physical NVIDIA Jetson/TensorRT hardware are NOT yet completed in this release candidate.** Follow the checklists below when physical boards are attached.
+> **Physical hardware status.** One [ESP32-C3 SuperMini synthetic IMU campaign](C3_USB_QUALIFICATION.md#verified-campaign) reached `measured_feasible` under the v2 protocol. This decision applies only to the verified application and context. UCI-HAR deployment, Xtensa ESP32 and Jetson still require physical validation.
 
 ---
 
@@ -50,7 +50,9 @@ bash artifacts/har-bundle/firmware/build.sh esp32c3 live build-esp32c3
 
 The [firmware guide](../examples/esp32_imu/README.md) covers component locks, board settings, flashing, power capture and host replay. CI builds the live acquisition and inference tasks on both architectures using synthetic inputs.
 
-### 1.4 Pending physical validation
+### 1.4 Physical validation for each application
+
+Use the [native USB runbook](C3_USB_QUALIFICATION.md) for a fresh SuperMini campaign. The previous synthetic result cannot be transferred to a different graph or build. Apply these checks independently to each target.
 
 - [ ] Record the board, firmware hash, Flash image length, allocation success and arena usage. Compare each to the matching limit.
 - [ ] Check every LiteRT golden vector for identical top-1 and at most one INT8 step of error per logit at the default tolerance.

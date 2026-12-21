@@ -65,6 +65,6 @@ Conversion now initializes disposable observers before strict checkpoint restora
 
 ### Remaining release checks
 
-- Collect physical ESP32 and ESP32-C3 parity, arena, memory, latency, jitter and power evidence. Resolve the whole-application Flash limit before claiming compliance.
+- [One synthetic ESP32-C3 build](C3_USB_QUALIFICATION.md#verified-campaign) passed physical review within the application Flash cap. Collect independent evidence for real-data MCU builds, Xtensa ESP32 and energy use.
 - Validate on Jetson, including actual precision, repeated engine parity, end-to-end memory and energy. Laptop GPU results cannot qualify a Jetson.
 - At review time GitHub reported unprotected `main` and no matching branch rules. Require a reviewed PR, stale approval dismissal after new pushes, resolved conversations, an up-to-date branch and the four checks `Python 3.12 (ubuntu-24.04)`, `Python 3.12 (windows-2025)`, `Firmware (esp32)` and `Firmware (esp32c3)`. Block force pushes and deletion. Keep merge commits enabled for this integration. No repository policies were changed.

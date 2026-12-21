@@ -26,6 +26,7 @@
 
 #ifdef CONFIG_EDGE_LIVE_IMU
 #ifdef CONFIG_EDGE_USB_QUALIFICATION
+#include <unistd.h>
 #include "esp_random.h"
 #define MPU6050_I2C_SDA_PIN 6
 #define MPU6050_I2C_SCL_PIN 7
@@ -256,41 +257,77 @@ bool ArmUsb() {
 }
 #endif
 
+bool FlushPrompt() {
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+  // With the session tag and CRLF, ready is exactly one 64-byte USB packet.
+  // IDF 5.3.2 console fsync waits for FIFO space and issues the terminating
+  // zero-length packet. fflush alone only reaches the VFS.
+  if (session[0]) return std::fflush(stdout) == 0 && fsync(fileno(stdout)) == 0;
+#endif
+  return true;
+}
+
+bool ValidationFailure(const char* stage, int row, int digit = -1, int rx = -1,
+                       int64_t wait_us = 0) {
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+  if (session[0]) {
+    Tag();
+    std::printf("EDGE_FAIL stage=%s row=%d digit=%d rx=%d wait_us=%lld\n",
+                stage, row, digit, rx, static_cast<long long>(wait_us));
+    FlushPrompt();  // Best effort only. Never continue a failed exchange.
+  }
+#endif
+  return false;
+}
+
 bool ValidateSerial(tflite::MicroInterpreter& interpreter) {
   auto* input = interpreter.input(0);
   Tag();
   std::printf("EDGE_VALIDATE ready\n");
+  if (!FlushPrompt()) return ValidationFailure("ready_flush", 0);
+  auto start = esp_timer_get_time();
   int cmd = ReadChar();
 #ifdef CONFIG_EDGE_USB_QUALIFICATION
-  if (session[0] && cmd != 'V') return false;
+  if (session[0] && cmd != 'V')
+    return ValidationFailure(cmd == EOF ? "start_timeout" : "expected_V", 0, -1,
+                             cmd, esp_timer_get_time() - start);
 #endif
   for (int i = 0; cmd == 'V'; ++i) {
     for (size_t j = 0; j < input->bytes; ++j) {
       if (j % 32 == 0) {
         Tag();
         std::printf("EDGE_NEXT\n");
+        if (!FlushPrompt()) return ValidationFailure("credit_flush", i, 2 * j);
       }
       unsigned value = 0;
       for (int digit = 0; digit < 2; ++digit) {
+        start = esp_timer_get_time();
         int c = ReadChar();
         if (c >= '0' && c <= '9') c -= '0';
         else if (c >= 'a' && c <= 'f') c -= 'a' - 10;
-        else return false;
+        else return ValidationFailure(c == EOF ? "hex_timeout" : "invalid_hex",
+                                      i, 2 * j + digit, c, esp_timer_get_time() - start);
         value = value * 16 + c;
       }
       input->data.uint8[j] = static_cast<uint8_t>(value);
     }
     unsigned char hash[32];
-    if (mbedtls_sha256(input->data.uint8, input->bytes, hash, 0) != 0 ||
-        interpreter.Invoke() != kTfLiteOk) return false;
+    if (mbedtls_sha256(input->data.uint8, input->bytes, hash, 0) != 0)
+      return ValidationFailure("hash", i);
+    if (interpreter.Invoke() != kTfLiteOk) return ValidationFailure("invoke", i);
     Tag();
     std::printf("EDGE_PRED %d %d ", i, ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses));
     for (unsigned char byte : hash) std::printf("%02x", static_cast<unsigned>(byte));
     std::printf("\n");
+    if (!FlushPrompt()) return ValidationFailure("prediction_flush", i);
+    start = esp_timer_get_time();
     cmd = ReadChar();
-    if (cmd == EOF) return false;
+    if (cmd == EOF)
+      return ValidationFailure("command_timeout", i, -1, cmd, esp_timer_get_time() - start);
 #ifdef CONFIG_EDGE_USB_QUALIFICATION
-    if (session[0] && cmd != (i == 39 ? 'X' : 'V')) return false;
+    if (session[0] && cmd != (i == 39 ? 'X' : 'V'))
+      return ValidationFailure(i == 39 ? "expected_X" : "expected_V", i, -1,
+                               cmd, esp_timer_get_time() - start);
 #endif
   }
   return cmd == EOF || cmd == 'X';
@@ -450,7 +487,12 @@ extern "C" void app_main(void) {
   if (!Benchmark(interpreter, input)) abort();
   LogMemory("benchmark");
 #else
-  if (!ValidateSerial(interpreter)) abort();
+  if (!ValidateSerial(interpreter)) {
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+    if (session[0]) return;  // Require manual reset. No benchmark or live data.
+#endif
+    abort();
+  }
   ESP_ERROR_CHECK(imu.Init());
   queue = xQueueCreate(CONFIG_EDGE_QUEUE_DEPTH, sizeof(Reading));
   if (!queue || xTaskCreate(Acquire, "edge_sample", 4096, nullptr, 6, &acquisition_task) != pdPASS ||
