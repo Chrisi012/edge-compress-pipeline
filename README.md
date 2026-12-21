@@ -370,6 +370,8 @@ Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 sate
 
 ## Quickstart
 
+Python 3.12 is the minimum for the pinned NumPy and SciPy versions. The CPU locks and hosted tests cover Python 3.12 on Linux and Windows x86-64.
+
 ```bash
 # 1. Create a Python 3.12 virtual environment and install CPU PyTorch + dependencies
 uv venv .venv --python 3.12
