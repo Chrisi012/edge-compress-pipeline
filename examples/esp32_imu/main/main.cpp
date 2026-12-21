@@ -25,6 +25,11 @@
 #include "window_ring.h"
 
 #ifdef CONFIG_EDGE_LIVE_IMU
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+#include "esp_random.h"
+#define MPU6050_I2C_SDA_PIN 6
+#define MPU6050_I2C_SCL_PIN 7
+#endif
 #include "imu_preprocessing.h"
 #include "mpu6050_i2c.h"
 #endif
@@ -37,6 +42,16 @@ constexpr int kWarmupRuns = 10;
 constexpr int kBenchmarkRuns = CONFIG_EDGE_BENCH_RUNS;
 
 alignas(16) uint8_t tensor_arena[kTensorArenaSize];
+
+// Only an armed session tags evidence. UART and unattended output stay unchanged.
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+char session[42]{};  // 8 hex boot ID, dot, 32 hex campaign ID, NUL
+void Tag() {
+  if (session[0]) std::printf("@%s ", session);
+}
+#else
+inline void Tag() {}
+#endif
 
 int ArgmaxInt8(const int8_t* logits, int count) {
   int best_idx = 0;
@@ -96,6 +111,7 @@ bool VerifyGolden(tflite::MicroInterpreter& interpreter, TfLiteTensor* input,
       max_diff = std::max(max_diff, std::abs(output->data.int8[c] - vector.logits[c]));
     }
     const int predicted = ArgmaxInt8(output->data.int8, kNumClasses);
+    Tag();
     std::printf("Golden index=%d expected=%d predicted=%d max_int8_diff=%d\n",
              vector.index, vector.predicted, predicted, max_diff);
     if (predicted != vector.predicted ||
@@ -118,6 +134,7 @@ TaskHandle_t acquisition_task;
 
 void LogMemory(const char* phase) {
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  Tag();
   std::printf("EDGE_MEMORY phase=%s free_internal=%u min_free_internal=%u "
            "largest_block=%u stack_watermark=%u heap_total=%u acquisition_stack=%u\n", phase,
            unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_minimum_free_size(caps)),
@@ -163,6 +180,7 @@ bool Benchmark(tflite::MicroInterpreter& interpreter, TfLiteTensor* input) {
   char hex[65]{};
   for (int i = 0; i < 32; ++i) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  Tag();
   std::printf(
            "EDGE_BENCH {\"chip\":\"%s\",\"artifact_sha256\":\"%s\","
            "\"application_sha256\":\"%s\",\"golden_sha256\":\"%s\","
@@ -197,8 +215,8 @@ esp32_imu::Mpu6050I2c imu;
 
 // Optional, host-driven validation before acquisition. Acknowledge small chunks
 // so the default nonblocking UART console never needs to buffer an entire window.
-int ReadChar() {
-  const auto deadline = esp_timer_get_time() + 2000000;
+int ReadChar(int64_t timeout_us = 2000000) {
+  const auto deadline = esp_timer_get_time() + timeout_us;
   while (esp_timer_get_time() < deadline) {
     const int c = std::getchar();
     if (c != EOF) return c;
@@ -208,13 +226,50 @@ int ReadChar() {
   return EOF;
 }
 
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+// The host must echo this boot's beacon before the first golden invocation.
+bool ArmUsb() {
+  char boot[9];
+  std::snprintf(boot, sizeof(boot), "%08x", unsigned(esp_random()));
+  const auto deadline = esp_timer_get_time() + 60000000;
+  while (esp_timer_get_time() < deadline) {
+    std::printf("EDGE_ARM %s\n", boot);
+    std::fflush(stdout);
+    const int cmd = ReadChar(500000);
+    if (cmd == EOF) continue;
+    if (cmd != 'Q') return false;
+    for (int i = 0; i < 8; ++i) {
+      if (ReadChar() != boot[i]) return false;
+    }
+    for (int i = 9; i < 41; ++i) {
+      const int c = ReadChar();
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+      session[i] = static_cast<char>(c);
+    }
+    std::memcpy(session, boot, 8);
+    session[8] = '.';
+    Tag();
+    std::printf("EDGE_BEGIN\n");
+    return true;
+  }
+  return true;  // No host. Continue standalone live inference.
+}
+#endif
+
 bool ValidateSerial(tflite::MicroInterpreter& interpreter) {
   auto* input = interpreter.input(0);
+  Tag();
   std::printf("EDGE_VALIDATE ready\n");
   int cmd = ReadChar();
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+  if (session[0] && cmd != 'V') return false;
+#endif
   for (int i = 0; cmd == 'V'; ++i) {
     for (size_t j = 0; j < input->bytes; ++j) {
-      if (j % 32 == 0) std::printf("EDGE_NEXT\n");
+      if (j % 32 == 0) {
+        Tag();
+        std::printf("EDGE_NEXT\n");
+      }
       unsigned value = 0;
       for (int digit = 0; digit < 2; ++digit) {
         int c = ReadChar();
@@ -228,11 +283,15 @@ bool ValidateSerial(tflite::MicroInterpreter& interpreter) {
     unsigned char hash[32];
     if (mbedtls_sha256(input->data.uint8, input->bytes, hash, 0) != 0 ||
         interpreter.Invoke() != kTfLiteOk) return false;
+    Tag();
     std::printf("EDGE_PRED %d %d ", i, ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses));
     for (unsigned char byte : hash) std::printf("%02x", static_cast<unsigned>(byte));
     std::printf("\n");
     cmd = ReadChar();
     if (cmd == EOF) return false;
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+    if (session[0] && cmd != (i == 39 ? 'X' : 'V')) return false;
+#endif
   }
   return cmd == EOF || cmd == 'X';
 }
@@ -287,6 +346,7 @@ void Infer(void* context) {
     last = item.time_us;
     prev = item.sequence;
 #ifdef CONFIG_EDGE_RECORD_IMU
+    Tag();
     std::printf("EDGE_IMU,%lld,%lu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
                 static_cast<long long>(last), static_cast<unsigned long>(prev),
                 item.raw[0], item.raw[1], item.raw[2], item.raw[3], item.raw[4], item.raw[5]);
@@ -305,6 +365,7 @@ void Infer(void* context) {
     }
     const auto prediction = ArgmaxInt8(interpreter.output(0)->data.int8, kNumClasses);
     const int64_t result_us = esp_timer_get_time();
+    Tag();
     std::printf("class=%s seq=%u dropped=%u errors=%u gaps=%u "
              "jitter_abs_mean_us=%lld jitter_max_us=%lld queue=%u "
              "last_sample_to_result_us=%lld window_to_result_us=%lld\n",
@@ -315,6 +376,14 @@ void Infer(void* context) {
              static_cast<long long>(result_us - item.time_us),
              static_cast<long long>(result_us - first_sample_us));
     LogMemory("stream");
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+    static int windows = 0;
+    if (session[0] && ++windows == 100) {
+      Tag();
+      std::printf("EDGE_END\n");
+      session[0] = '\0';
+    }
+#endif
     max_jitter = sum_jitter = intervals = 0;
   }
 }
@@ -323,6 +392,10 @@ void Infer(void* context) {
 }  // namespace
 
 extern "C" void app_main(void) {
+#ifdef CONFIG_EDGE_USB_QUALIFICATION
+  if (!ArmUsb()) return;
+#endif
+  Tag();
   std::printf("Loaded INT8 TFLM flatbuffer (%u bytes, shape=[1,1,%d,%d], classes=%d)\n",
            model_data_len, kWindowLength, kInputChannels, kNumClasses);
 
@@ -358,6 +431,7 @@ extern "C" void app_main(void) {
     return;
   }
 
+  Tag();
   std::printf("AllocateTensors OK | arena_used_bytes=%u / %u\n",
            static_cast<unsigned int>(interpreter.arena_used_bytes()),
            static_cast<unsigned int>(kTensorArenaSize));

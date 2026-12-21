@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Usage: bash firmware/build.sh esp32c3 [live|selftest] [NEW_OUTPUT_DIRECTORY]
+# Usage: bash firmware/build.sh esp32c3 [live|selftest|usb-qualification] [NEW_OUTPUT_DIRECTORY]
 set -eo pipefail
 chip=${1:?expected esp32 or esp32c3}
 mode=${2:-selftest}
 case "$chip" in esp32|esp32c3) ;; *) exit 2 ;; esac
-case "$mode" in selftest|live) ;; *) exit 2 ;; esac
+case "$mode" in
+    selftest|live) ;;
+    usb-qualification) [[ $chip == esp32c3 ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 src=$(cd "$(dirname "$0")" && pwd)
 if [[ $(idf.py --version) != "ESP-IDF v5.3.2" ]]; then
     echo "Activate ESP-IDF v5.3.2 first" >&2
@@ -14,7 +18,10 @@ root=${3:-"build-$chip-$mode"}
 mkdir "$root"
 cp -R "$src/main" "$src/CMakeLists.txt" "$src/sdkconfig.defaults" "$root/"
 cp "$src/locks/$chip.lock" "$root/dependencies.lock"
-if [[ $mode == live ]]; then
+if [[ $mode == usb-qualification ]]; then
+    printf '\nCONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\nCONFIG_ESP_CONSOLE_SECONDARY_NONE=y\nCONFIG_EDGE_USB_QUALIFICATION=y\n' >> "$root/sdkconfig.defaults"
+fi
+if [[ $mode != selftest ]]; then
     printf '\nCONFIG_EDGE_LIVE_IMU=y\nCONFIG_EDGE_RECORD_IMU=y\n' >> "$root/sdkconfig.defaults"
 fi
 cd "$root"
@@ -50,14 +57,22 @@ if not {"dram0.data", "dram0.bss", "iram0.text"} <= sections.keys():
     raise SystemExit("Missing linked RAM sections")
 cfg = dict(re.findall(r"^CONFIG_EDGE_(\w+)=(\d+)$", Path("sdkconfig").read_text(), re.M))
 size = image.stat().st_size
-report = dict(chip=chip, mode=mode, idf="5.3.2", application_sha256=sha(image),
+report = dict(chip=chip, mode="selftest" if mode == "selftest" else "live",
+              idf="5.3.2", application_sha256=sha(image),
               flash_bytes=size, flash_limit_bytes=256*1024,
-              flash_pass=size <= 256*1024 if mode == "live" else None,
+              flash_pass=size <= 256*1024 if mode != "selftest" else None,
               sdkconfig_sha256=sha("sdkconfig"), lock_sha256=sha("dependencies.lock"),
               linker_map_sha256=sha(link), golden_sha256=sha("main/test_sample.h"),
               sections=sections, static_ram_bytes=sum(sections.values()),
               arena_capacity=int(cfg["ARENA_BYTES"]), logit_tolerance=int(cfg["LOGIT_TOLERANCE"]),
               hop=int(cfg["WINDOW_HOP"]), queue_depth=int(cfg["QUEUE_DEPTH"]))
+if mode == "usb-qualification":
+    config = Path("sdkconfig").read_text().splitlines()
+    for key in ("ESP_CONSOLE_USB_SERIAL_JTAG", "ESP_CONSOLE_SECONDARY_NONE",
+                "EDGE_LIVE_IMU", "EDGE_RECORD_IMU", "EDGE_USB_QUALIFICATION"):
+        if f"CONFIG_{key}=y" not in config:
+            raise SystemExit(f"Missing USB qualification option: {key}")
+    report.update(usb_protocol="c3usb-v1", sda=6, scl=7)
 Path("build/acceptance.json").write_text(json.dumps(report, indent=2))
 print(json.dumps(report))
 if report["flash_pass"] is False:
