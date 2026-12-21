@@ -2,8 +2,29 @@
 
 import hashlib
 import json
+import math
 
 import numpy as np
+
+EVIDENCE_KINDS = ("physical", "simulated", "estimated", "unverified")
+
+
+def strict_json(data):
+    """JSON evidence must have a single interpretation, including nested fields."""
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate evidence key")
+        return obj
+
+    def finite(token):
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError("Nonfinite evidence value")
+        return number
+
+    return json.loads(data, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
 
 
 def digest(value):

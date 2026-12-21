@@ -11,10 +11,10 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from .evidence import sample_hash, seal
+    from .evidence import EVIDENCE_KINDS, sample_hash, seal, strict_json
     from .inference import predict, sha, verify
 else:
-    from evidence import sample_hash, seal
+    from evidence import EVIDENCE_KINDS, sample_hash, seal, strict_json
     from inference import predict, sha, verify
 
 
@@ -440,6 +440,7 @@ def main():
     parser.add_argument("--strict-precision", action="store_true")
     parser.add_argument("--temperature", type=Path, help="Temperature sensor in millidegrees C")
     parser.add_argument("--power", type=Path, help="Power sensor in microwatts")
+    parser.add_argument("--evidence-kind", choices=EVIDENCE_KINDS, default="unverified")
     args = parser.parse_args()
     if args.runs < 1 or args.workspace_mib < 1:
         parser.error("Positive run count and workspace required")
@@ -458,9 +459,14 @@ def main():
             args.workspace_mib,
             (args.temperature, args.power),
         )
-        report.update(device_id=args.device_id, runtime="tensorrt", target="gpu_sbc")
+        report.update(
+            evidence_kind=args.evidence_kind,
+            device_id=args.device_id,
+            runtime="tensorrt",
+            target="gpu_sbc",
+        )
         if args.context:
-            report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
+            report["context"] = strict_json(args.context.read_text(encoding="utf-8"))
         payload = json.dumps(seal(report), indent=2, allow_nan=False)
         (args.output / f"{mode}.json").write_text(payload, encoding="utf-8")
         print(payload)

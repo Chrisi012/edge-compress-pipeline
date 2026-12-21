@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from .evidence import digest, seal
+    from .evidence import EVIDENCE_KINDS, digest, seal, strict_json
     from .inference import sha, verify
     from .usb_session import PROTOCOL, panel, replay_session, verify_build
 else:
-    from evidence import digest, seal
+    from evidence import EVIDENCE_KINDS, digest, seal, strict_json
     from inference import sha, verify
     from usb_session import PROTOCOL, panel, replay_session, verify_build
 
@@ -54,7 +54,7 @@ def integrate(samples, start, elapsed, runs):
 
 def _benchmark_row(text):
     rows = [
-        json.JSONDecoder().raw_decode(line.split("EDGE_BENCH ", 1)[1])[0]
+        strict_json(line.split("EDGE_BENCH ", 1)[1].removesuffix("\x1b[0m"))
         for line in text.splitlines()
         if "EDGE_BENCH " in line
     ]
@@ -303,6 +303,7 @@ def main():
     parser.add_argument("--device-id", required=True)
     parser.add_argument("--context", type=Path, help="Predeclared physical campaign context JSON")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--evidence-kind", choices=EVIDENCE_KINDS, default="unverified")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     meta = verify(root)
@@ -316,14 +317,19 @@ def main():
     if row["model_bytes"] != model.stat().st_size:
         raise ValueError("Model payload size mismatch")
     report = dict(
-        device_id=args.device_id, runtime="tflm", target="esp32", batch_size=1, benchmark=row
+        evidence_kind=args.evidence_kind,
+        device_id=args.device_id,
+        runtime="tflm",
+        target="esp32",
+        batch_size=1,
+        benchmark=row,
     )
     report["stream"] = stream_summary(text)
     report["input_shape"] = [1, 1, meta["input_shape"][2], meta["input_shape"][1]]
     if args.context:
-        report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
+        report["context"] = strict_json(args.context.read_text(encoding="utf-8"))
     if args.build:
-        build = json.loads(args.build.read_text(encoding="utf-8"))
+        build = strict_json(args.build.read_text(encoding="utf-8"))
         image = args.build.parent / "esp32_imu_classifier.bin"
         if (
             sha(image) != build["application_sha256"]
@@ -357,7 +363,7 @@ def main():
     if bool(args.power) != bool(args.power_sync):
         parser.error("Provide both a power trace and its synchronization record")
     if args.power:
-        report["power_sync"] = json.loads(args.power_sync.read_text(encoding="utf-8"))
+        report["power_sync"] = strict_json(args.power_sync.read_text(encoding="utf-8"))
         if report["power_sync"]["trace_sha256"] != sha(args.power):
             raise ValueError("Wrong synchronized trace")
         row["energy_mj"] = energy_per_inference(

@@ -74,7 +74,7 @@ The C3 option selects primary USB Serial/JTAG, no secondary mirror, MPU-6050 **S
 
 Both contain the 6,960-byte model `5a210629598f5eef88a2a564b4b645338505dcc7ebf69c4d2bd96ae9682dd7bc`. The golden header SHA-256 is `3f9b332fc39a2a257a123597783942722e83ae11ea94e706d029ba7344313c8e`. Rebuilding may change the app digest. Always pair the actual image with its own acceptance.json, map, lock, sdkconfig and new context.
 
-The verified kit used firmware and host source at `c22da13`. For the review shell, use a clean checkout containing that host fix, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
+The verified kit used firmware and host source at `c22da13`. For the review shell, use a clean checkout containing the hardened reviewer, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
 
 ```bash
 set -euo pipefail
@@ -84,11 +84,10 @@ uv venv --python 3.12 "$VENV"
 uv pip install --python "$VENV/bin/python" --torch-backend cpu --require-hashes -r locks/x86_64-unknown-linux-gnu.txt
 source "$VENV/bin/activate"
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
-(cd "$KIT" && sha256sum -c SHA256SUMS)
-python "$KIT/review.py"
+python -B scripts/review_c3_usb.py --kit "$KIT" --kit-sha256 "${KIT_SHA256:?independent kit pin required}"
 ```
 
-The kit's review.py is a copy of `scripts/review_c3_usb.py`. For another kit run `python scripts/review_c3_usb.py --kit "$KIT"`. The firmware directory in the measurement bundle must match the source used to build the application. Do not mix the legacy preview's collector or build with this kit.
+Set `KIT_SHA256` from the external release record for the exact `SHA256SUMS` file before preflight. Use the repository reviewer. The archived kit’s review.py predates the inventory checks. Preflight alone never qualifies hardware. The firmware directory in the measurement bundle must match the source used to build the application. Do not mix the legacy preview's collector or build with this kit.
 
 ## 2. Establish the attempt
 
@@ -108,7 +107,7 @@ Copy-Item -LiteralPath .\context.json -Destination $run
 Get-FileHash "$run\context.json" | Format-List
 ```
 
-Verify the physical device is lab-c3-01 and confirm the declared power and clock policy before collection. Record board revision, placement, device USB serial number, clock evidence, operator and UTC start and end in lab notes. The context uses `edge-p95-v2`, hardware `esp32c3`, runtime version `1.4.4`, precision `int8`, input shape `[1,1,128,6]` and the sdkconfig SHA-256 for `build_sha256`. Record the digest outside the attempt. For a retry, copy the template into a new directory with a new `campaign_id` of `c3usb-` followed by a fresh UUID's 32 lowercase hex digits. Never reuse the previous ID, even after a timeout.
+Verify the physical device is lab-c3-01 and confirm the declared power and clock policy before collection. Record board revision, placement, device USB serial number, clock evidence, operator and UTC start and end in lab notes. The context uses `edge-p95-v2`, hardware `esp32c3`, runtime version `1.4.4`, precision `int8`, input shape `[1,1,128,6]` and the sdkconfig SHA-256 for `build_sha256`. Record the digest outside the attempt. For a retry, prepare a new kit, regenerate and externally pin its inventory before preflight with a new `campaign_id` of `c3usb-` followed by a fresh UUID's 32 lowercase hex digits. Never reuse the previous ID, even after a timeout.
 
 ## 3. Operator only, after the new image is manually installed
 
@@ -148,18 +147,35 @@ Both paths tolerate up to two consecutive empty LF or CRLF lines between tagged 
 
 ## 4. Replay and decide
 
-From the repository checkout in Linux or WSL, set KIT and RUN to the extracted kit and completed attempt absolute paths. Use the same source revision as the collector. Keep the Windows log byte-for-byte, check its hash against the operator's record and compare the predeclared context. To review a completed campaign, verify its original checksums, then copy only context.json, raw.log and discovery.log into a fresh private directory and point `RUN` there. Compare the regenerated files with the original manifest. For a fresh retry, use the separately pinned new context. Run with the locked CPU environment.
+Use the repository reviewer in the locked Linux environment. Keep the kit and attempt immutable during review. A trusted operator retains a separate private receipt outside both directories. Never take trust anchors from the submitted evidence alone. A checksum cannot authenticate a board, an operator or a replacement of both evidence and receipt.
+
+| When | Record in the independent JSON receipt |
+|---|---|
+| Before capture | `campaign_id`, `device_id`, `context_sha256` of the predeclared kit context. Retain the kit inventory pin separately. |
+| At acquisition | `raw_sha256` and `discovery_sha256` from the original bytes. Set `evidence_kind` to `physical` only after checking device custody, programming record, clock and power notes. |
+| After packaging | `results_sha256` of the completed `RESULTS.sha256` inventory. |
+
+Use lowercase SHA-256 hex strings. Keep notes and decisions outside new attempts. For a **new** physical run only, use a preflighted kit with the updated telemetry collector. Set `RUN` to the attempt directory containing the copied context and both original logs. Verify the acquisition hashes against the independent record before producing reports. Preserve all failed attempts.
 
 ```bash
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
-(cd "$KIT" && sha256sum -c SHA256SUMS)
 python "$KIT/measurement/telemetry.py" "$RUN/raw.log" \
-  --device-id lab-c3-01 --build "$KIT/esp32c3/build/acceptance.json" \
+  --device-id lab-c3-01 --evidence-kind physical \
+  --build "$KIT/esp32c3/build/acceptance.json" \
   --context "$RUN/context.json" --output "$RUN/report.json"
 python -m deployment.measurements "$RUN/report.json" --output "$RUN/campaign.json"
-python "$KIT/review.py" "$RUN" | tee "$RUN/decision.txt"
-(cd "$RUN" && sha256sum context.json raw.log discovery.log report.json campaign.json decision.txt > RESULTS.sha256)
+(cd "$RUN" && set -C && sha256sum context.json raw.log discovery.log report.json campaign.json > RESULTS.sha256)
+sha256sum "$RUN/RESULTS.sha256"
 ```
 
-Run `python "$KIT/review.py"` without a run directory for offline kit verification only. The final review checks the source panel, build and raw transcript, C++ versus Python preprocessing, host disagreements and the repository's strict resource assessment. Review all disagreements separately. Preserve the 256 KiB whole-app cap, reserved vs used arena, linked RAM plus heap high-water accounting, stack minima, latency tails, both end-to-end delay series and continuity counters. The prior P95 and jitter observations are descriptive. No energy claim without synchronized measurements. A clean host replay alone is insufficient for release.
+For **archived PR #25** skip all generation. Use the original six-entry results inventory including `decision.txt`. The operator receipt additionally contains `legacy_evidence_sha256` from the retained report seal and a `notes` object mapping each original sidecar name (`flash-verify.txt`, `flash-write.txt`, `programming-notes.txt`, `lab-notes.txt`) to its independently retained checksum. This path requires the untagged legacy report and byte-exact reproduction of the old decision. It cannot override a simulated origin.
+
+For either review use the completed external receipt and the previously recorded kit pin.
+
+```bash
+python -B scripts/review_c3_usb.py --kit "$KIT" --kit-sha256 "$KIT_SHA256" \
+  --receipt "$RECEIPT" "$RUN"
+```
+
+Require exit zero, `validation_disposition=matched` and `measured_feasible`. Any disagreement across the 40 ordered validation rows rejects the attempt and reports the indices. Investigate separately without editing evidence. Review rechecks application and build inputs, boot identity, the complete transcript, golden parity, live classes, C++ preprocessing, continuity, memory, timing and the 256 KiB whole-image cap. The decision applies only to this synthetic workload and physical context. No energy claim without synchronized measurements.
