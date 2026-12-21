@@ -1,7 +1,7 @@
 # Full 5-Seed Research Protocol: UCI-HAR 6-Axis Smartphone IMU on ESP32 (TFLM / ESP-DL)
 # Official 9-subject test holdout + subject-disjoint train/val/calibration + 5 seeds + Compact Scratch.
 # Download dataset first: python scripts/download_uci_har.py
-# Run full ablation: python -m eval.run_ablation --config configs/research/imu_esp32_uci_har_research.yaml
+# Plan first, then use the registered digest per docs/BENCHMARK_PROTOCOL.md#register-before-execution.
 
 experiment:
   name: imu_esp32_uci_har_research_v1

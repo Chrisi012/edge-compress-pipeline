@@ -68,10 +68,10 @@ ruff check .
 .venv/bin/python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml
 .venv/bin/python run_pipeline.py --config configs/ci/gpu_sbc_ci.yaml
 
-# 4. Resumable 5-seed research ablations & robustness suites
-.venv/bin/python -m eval.run_ablation --config configs/research/imu_esp32_uci_har_research.yaml --resume --plot-out docs/assets/ablation_uci_har.png
-.venv/bin/python -m eval.run_ablation --config configs/research/gpu_sbc_eurosat_research.yaml --resume --plot-out docs/assets/ablation_eurosat.png
-.venv/bin/python -m eval.robustness --config configs/research/imu_esp32_uci_har_research.yaml --experiment-dirs artifacts/imu_esp32_uci_har_research_v1/ablation_runs/seed_{42,123,456,789,999} --output-dir artifacts/imu_esp32_uci_har_research_v1 --plot-out docs/assets/robustness_uci_har.png
+# 4. Research studies require external plan registration before execution.
+# Follow docs/BENCHMARK_PROTOCOL.md#register-before-execution for both profiles.
+# Use --plan-only in fresh directories, then --resume --expected-plan-sha256
+# with the corresponding registered digest on every execution. Preserve old outputs.
 
 # 5. Pruning & quantization Pareto stress-test sweep (esp32 or gpu_sbc)
 .venv/bin/python -m eval.pareto_sweep --config configs/imu_esp32.yaml
