@@ -11,7 +11,7 @@ import pytest
 
 from deployment import usb_session as usb
 from deployment.evidence import digest, seal
-from deployment.measurements import campaign
+from deployment.measurements import campaign, replay
 from deployment.telemetry import capture_evidence, parse_log
 
 TOKEN = "1" * 32
@@ -340,6 +340,7 @@ def test_full_session_and_import_replay(transcript, separator):
     raw = capture_evidence(transcript, build, CTX)
     assert raw["capture"] == transcript
     report = dict(
+        evidence_kind="physical",
         context=CTX,
         device_id="fixture",
         runtime="tflm",
@@ -353,7 +354,17 @@ def test_full_session_and_import_replay(transcript, separator):
         stream=raw["stream"],
     )
     sealed = seal(report)
-    assert campaign([sealed])["context"] == CTX
+    identity = campaign([sealed])
+    assert identity.pop("records") == [{"report": sealed}]
+    assert identity["context"] == CTX
+    legacy = seal({k: v for k, v in report.items() if k != "evidence_kind"})
+    with pytest.raises(ValueError, match="physical evidence required"):
+        campaign([legacy])
+    with pytest.raises(ValueError, match="legacy receipt"):
+        replay(legacy, identity, legacy_evidence_sha256="0" * 64)
+    with pytest.raises(ValueError, match="unexpected evidence fields"):
+        simulation = seal(dict(report, evidence_kind="simulated"))
+        replay(simulation, identity, legacy_evidence_sha256=simulation["evidence_sha256"])
     if separator:
         with pytest.raises(ValueError):
             campaign([dict(sealed, capture=transcript.replace(READY + separator, READY))])

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from pathlib import Path
+
+from deployment.evidence import digest, strict_json
 
 BUDGETS = {
     "flash_bytes": ("flash_budget_kb", 1024),
@@ -154,12 +155,19 @@ def read_measurements(cfg: dict) -> dict:
     opt = cfg.get("optimization", {})
     if "measurements" not in opt:
         return {}
-    doc = json.loads(Path(opt["measurements"]).read_text(encoding="utf-8"))
+    doc = strict_json(Path(opt["measurements"]).read_bytes())
     return validate_campaign(doc, cfg["target"], opt["device_id"], measurement_context(cfg))
 
 
-def validate_campaign(doc: dict, target: dict, device_id: str, context: dict) -> dict:
+def validate_campaign(
+    doc: dict, target: dict, device_id: str, context: dict, *, legacy_evidence_sha256=None
+) -> dict:
     """Validate both imported files and campaigns produced by deployment tools."""
+    if not isinstance(context, dict) or not isinstance(device_id, str) or not device_id.strip():
+        raise ValueError("Invalid hardware measurement identity")
+    fields = dict(context)
+    shape = fields.pop("input_shape", None)
+    validate_context(fields, shape, target["name"] == "esp32")
     identity = dict(
         target=target["name"],
         runtime=target["runtime"],
@@ -170,8 +178,7 @@ def validate_campaign(doc: dict, target: dict, device_id: str, context: dict) ->
     if (
         not isinstance(doc, dict)
         or set(doc) != {*identity, "records"}
-        or any(doc[k] != v for k, v in identity.items())
-        or type(doc["batch_size"]) is not int
+        or digest({k: doc[k] for k in identity}) != digest(identity)
         or not isinstance(doc["records"], list)
         or not doc["records"]
     ):
@@ -183,7 +190,9 @@ def validate_campaign(doc: dict, target: dict, device_id: str, context: dict) ->
 
             if not isinstance(row, dict) or set(row) != {"report"}:
                 raise ValueError("Expected complete physical report")
-            key, metrics = replay(row["report"], identity)
+            key, metrics = replay(
+                row["report"], identity, legacy_evidence_sha256=legacy_evidence_sha256
+            )
             if key in result:
                 raise ValueError("Invalid or duplicate artifact_sha256")
             result[key] = metrics
@@ -206,7 +215,7 @@ def validate_campaign(doc: dict, target: dict, device_id: str, context: dict) ->
     return result
 
 
-def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
+def assess(cfg: dict, resource: dict, measurements: dict, *, reviewed_usb_sha256=None) -> dict:
     """Apply inclusive limits, with missing evidence blocking selection."""
     opt, target = cfg.get("optimization", {}), cfg["target"]
     measured = dict(measurements.get(resource["sha256"], {}))
@@ -214,9 +223,18 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
     esp = target["name"] == "esp32"
     strict = opt.get("require_measured", False)
     contract = resource.get("acceptance")
-    if proof:
+    if proof is not None:
+        proof = dict(proof)
+        pin = proof.pop("record_sha256", None)
         if (
-            not contract
+            proof.get("evidence_kind") != "physical"
+            or pin != digest(dict(measured, proof=proof))
+            or proof["identity"]["target"] != target["name"]
+            or proof["identity"]["runtime"] != target["runtime"]
+            or proof["identity"]["device_id"] != opt.get("device_id")
+            or proof["identity"]["context"] != measurement_context(cfg)
+            or (proof["usb"] and proof["evidence_sha256"] != reviewed_usb_sha256)
+            or not contract
             or proof["graph_sha256"] != resource["sha256"]
             or proof["model_bytes"] != resource["artifact_bytes"]
             or proof["contract"] != {k: v for k, v in contract.items() if k != "classes"}
@@ -224,6 +242,8 @@ def assess(cfg: dict, resource: dict, measurements: dict) -> dict:
             or any(p >= contract["classes"] for p in proof["predictions"])
         ):
             raise ValueError("Stale deployment or validation evidence")
+    elif not measured.keys() <= RUNTIME:
+        raise ValueError("Unknown or unverified hardware evidence")
     if esp and "flash_bytes" in measured:
         # Legacy TFLM telemetry names the entire application image flash_bytes.
         measured["firmware_flash_bytes"] = measured["flash_bytes"]

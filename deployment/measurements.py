@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from deployment.evidence import digest
+from deployment.evidence import digest, strict_json
 from deployment.telemetry import capture_evidence, integrate, parse_log
 from deployment.tensorrt_runner import parity, precision_report
 from utils.hardware import validate_campaign, validate_context
@@ -43,9 +43,9 @@ def _mcu(report, context):
         )
     indices, expected, predicted, errors = zip(*raw["golden"], strict=True)
     require(
-        parse_log(report["capture"], row["artifact_sha256"], len(indices))
-        == {k: v for k, v in row.items() if k != "energy_mj"}
-        and report["stream"] == raw["stream"]
+        digest(parse_log(report["capture"], row["artifact_sha256"], len(indices)))
+        == digest({k: v for k, v in row.items() if k != "energy_mj"})
+        and digest(report["stream"]) == digest(raw["stream"])
         and raw["predictions"] == report["validation"]["predictions"],
         "serial replay",
     )
@@ -237,7 +237,21 @@ def _jetson(report, context):
     )
 
 
-def replay(report, identity):
+def _check_origin(value):
+    """Do not promote a nested diagnostic or simulator payload via an outer label."""
+    if isinstance(value, dict):
+        require(
+            not {"simulated", "emulated", "estimated", "evidence_kind"}.intersection(value),
+            "contradictory evidence origin",
+        )
+        for item in value.values():
+            _check_origin(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_origin(item)
+
+
+def replay(report, identity, *, legacy_evidence_sha256=None):
     try:
         require(
             digest({k: v for k, v in report.items() if k != "evidence_sha256"})
@@ -245,11 +259,57 @@ def replay(report, identity):
             "changed evidence",
         )
         require(
-            all(report[k] == v for k, v in identity.items())
-            and type(report["batch_size"]) is int
-            and report["input_shape"] == identity["context"]["input_shape"],
+            digest({k: report[k] for k in identity}) == digest(identity)
+            and digest(report["input_shape"]) == digest(identity["context"]["input_shape"]),
             "campaign identity",
         )
+        usb = "usb_protocol" in report.get("build", {})
+        fields = {*identity, "input_shape", "validation", "evidence_sha256"}
+        if legacy_evidence_sha256 is not None:
+            # Only the independently inventoried, pre-kind USB archive can use this path.
+            require(
+                usb and report["evidence_sha256"] == sha(legacy_evidence_sha256),
+                "wrong legacy receipt",
+            )
+        else:
+            require(report.get("evidence_kind") == "physical", "physical evidence required")
+            fields.add("evidence_kind")
+        if report["runtime"] == "tflm":
+            fields.update(("benchmark", "stream", "build", "capture"))
+            if "energy_mj" in report["benchmark"]:
+                fields.update(("power_sync", "power_trace"))
+        else:
+            fields.update(
+                (
+                    "machine",
+                    "board",
+                    "device",
+                    "tensorrt",
+                    "mode",
+                    "model_sha256",
+                    "model_bytes",
+                    "plan_sha256",
+                    "plan_bytes",
+                    "workspace_limit_mib",
+                    "builder",
+                    "context_bytes",
+                    "output_step",
+                    "golden_sha256",
+                    "expected_ops",
+                    "inspector",
+                    "precision",
+                    "logits",
+                    "parity",
+                    "latency",
+                )
+            )
+        require(
+            set(report) == fields
+            and set(report["validation"]) == {"split", "split_sha256", "predictions"},
+            "unexpected evidence fields",
+        )
+        for value in report.values():
+            _check_origin(value)
         fn = {("esp32", "tflm"): _mcu, ("gpu_sbc", "tensorrt"): _jetson}[
             report["target"], report["runtime"]
         ]
@@ -266,9 +326,12 @@ def replay(report, identity):
             "validation panel",
         )
         contract.update(samples=len(preds), split_sha256=sha(val["split_sha256"]))
-        return sha(graph), dict(
+        record = dict(
             **metrics,
             proof=dict(
+                evidence_kind="physical",
+                usb=usb,
+                identity=identity,
                 binary_sha256=binary,
                 graph_sha256=graph,
                 model_bytes=size,
@@ -282,6 +345,8 @@ def replay(report, identity):
                 evidence_sha256=report["evidence_sha256"],
             ),
         )
+        record["proof"]["record_sha256"] = digest(record)
+        return sha(graph), record
     except (KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError("Malformed physical evidence") from exc
 
@@ -313,7 +378,7 @@ def main():
     parser.add_argument("reports", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    result = campaign([json.loads(path.read_text(encoding="utf-8")) for path in args.reports])
+    result = campaign([strict_json(path.read_bytes()) for path in args.reports])
     with args.output.open("x", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2, allow_nan=False)
 

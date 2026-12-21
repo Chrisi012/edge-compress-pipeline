@@ -175,6 +175,7 @@ def evidence(esp, tmp_path):
     )
     bound = measurement_context(cfg)
     report.update(
+        evidence_kind="physical",
         context=bound,
         device_id="fixture",
         runtime=cfg["target"]["runtime"],
@@ -530,3 +531,51 @@ def test_runtime_context_and_thermal_coverage_are_bound(tmp_path):
     r["latency"]["snapshots"][1].pop("power_microwatts")
     with pytest.raises(ValueError):
         campaign([seal(r)])
+
+
+@pytest.mark.parametrize("esp", [True, False])
+@pytest.mark.parametrize("kind", [None, "simulated", "estimated", "unverified"])
+def test_nonphysical_reports_never_enter_selection(tmp_path, esp, kind):
+    cfg, bundle, res, report = evidence(esp, tmp_path)
+    if kind is None:
+        del report["evidence_kind"]
+    else:
+        report["evidence_kind"] = kind
+    assert_campaign_rejected(tmp_path, cfg, bundle, res, report, "physical evidence required")
+
+
+def test_conflicting_physical_origin_and_duplicate_keys(tmp_path):
+    cfg, bundle, res, report = evidence(True, tmp_path)
+    report["build"]["simulated"] = True
+    assert_campaign_rejected(tmp_path, cfg, bundle, res, report, "contradictory evidence")
+    cfg["optimization"]["measurements"] = str(tmp_path / "records.json")
+    (tmp_path / "records.json").write_text('{"context":{"hardware":"sim","hardware":"esp32"}}')
+    with pytest.raises(ValueError, match="Duplicate"):
+        read_measurements(cfg)
+
+
+@pytest.mark.parametrize(
+    "change", ["device", "campaign", "predictions", "firmware", "metrics", "usb"]
+)
+def test_replayed_proof_is_bound_at_assessment(tmp_path, change):
+    cfg, _, res, report = evidence(True, tmp_path)
+    (tmp_path / "records.json").write_text(json.dumps(campaign([seal(report)])))
+    values = read_measurements(cfg)
+    proof = values[GRAPH]["proof"]
+    if change == "device":
+        cfg["optimization"]["device_id"] = "other"
+    elif change == "campaign":
+        cfg["optimization"]["measurement_context"]["campaign_id"] = "other"
+    elif change == "predictions":
+        proof["predictions"].reverse()
+    elif change == "firmware":
+        proof["binary_sha256"] = "0" * 64
+    elif change == "metrics":
+        values[GRAPH]["latency_ms"] /= 2
+    else:
+        # Even a complete USB import needs an independent offline review.
+        proof["usb"] = True
+        del proof["record_sha256"]
+        proof["record_sha256"] = digest(values[GRAPH])
+    with pytest.raises(ValueError, match="Stale"):
+        assess(cfg, res, values)

@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import io
-import json
 import math
 import re
 import time
@@ -13,10 +12,10 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from .evidence import codes, digest
+    from .evidence import codes, digest, strict_json
     from .inference import sha, verify
 else:
-    from evidence import codes, digest
+    from evidence import codes, digest, strict_json
     from inference import sha, verify
 
 PROTOCOL = "c3usb-v1"
@@ -118,7 +117,7 @@ def exchange(read, session, contract, *, write=None, data=None):
         raise ValueError("Wrong ordered validation hashes")
     if write:
         write(b"X")
-    bench = json.loads(expect(r"EDGE_BENCH (\{.+\})")[1])
+    bench = strict_json(expect(r"EDGE_BENCH (\{.+\})")[1])
     if (
         bench["golden_sha256"] != contract["golden_sha256"]
         or int(size[1]) != bench["model_bytes"]
@@ -254,7 +253,7 @@ def usb_device(ports, serial_number):
 
 
 def verify_build(path, context, meta):
-    build = json.loads(path.read_bytes())
+    build = strict_json(path.read_bytes())
     image = path.parent / "esp32_imu_classifier.bin"
     if (
         build.get("usb_protocol") != PROTOCOL
@@ -286,7 +285,7 @@ def main():
     root = Path(__file__).resolve().parent
     meta = verify(root)
     data = panel(root, meta)
-    context = json.loads(args.context.read_bytes())
+    context = strict_json(args.context.read_bytes())
     token = campaign_token(context)
     verify_build(args.build, context, meta)
 
