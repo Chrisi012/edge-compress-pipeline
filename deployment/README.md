@@ -24,7 +24,7 @@ The default model matches the hardware report. The compact graphs have modes `co
 2. Run the CPU smoke test. Build all three plans **on this GPU** from the packaged ONNX files. Never transfer an engine from a different host as validation evidence.
 
    ```bash
-   python tensorrt_runner.py --output ../jetson-run-01 --mode all --runs 1000 --device-id orin-01-build-A --strict-precision
+   python tensorrt_runner.py --output ../jetson-run-01 --mode all --runs 1000 --device-id orin-01-build-A --strict-precision --evidence-kind physical
    ```
 
 3. Keep the serialized plans, detailed inspector JSON, per-mode reports and device logs together. Compare model and plan hashes. Check all validation vectors against the matching ORT graph. Require identical top-1 and every logit within `atol=0.0001, rtol=0.00001` for FP32, `atol=0.025, rtol=0.02` for FP16 or two output quantization steps plus `1e-5` for INT8. Nonfinite values, a missing QDQ graph, build errors and parity failures fail the run.

@@ -28,7 +28,7 @@ bash artifacts/esp/firmware/build.sh esp32c3 live live-c3
 # Flash from live-c3 using idf.py and the board's actual port.
 python artifacts/esp/serial_validation.py /dev/ttyUSB0 live.log --windows 100
 python artifacts/esp/telemetry.py live.log --build live-c3/build/acceptance.json \
-  --device-id lab-c3-01 --context context.json --output report.json
+  --device-id lab-c3-01 --evidence-kind physical --context context.json --output report.json
 ```
 
 Reset when prompted. The two-second UART handshake follows golden checks. The host streams quantized validation windows in acknowledged chunks, then signals completion. The firmware hashes each received window before inference. Without the handshake normal live acquisition continues after the timeout. The benchmark runs on the inference task after allocating both stacks and the queue, while acquisition waits. The parser needs at least ten consecutive live windows with a complete memory record per window. It rejects missing sequences, queue losses, gaps, sensor errors, impossible timing or exhausted stack/heap. Retain the time series and report both first- and last-sample delay. Repeat independently on ESP32.
