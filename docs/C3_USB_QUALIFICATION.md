@@ -1,10 +1,12 @@
 # ESP32-C3 SuperMini native USB qualification
 
-**RC1 • c3usb-v1 • physical acceptance BLOCKED.** The previous attempt lost the Windows serial handle on reset. Its 68,274 bytes contain only earlier live traffic. Never append, trim or combine attempts. Use one fresh campaign per boot.
+**RC1 • c3usb-v1 • physical acceptance BLOCKED.** The PR #23 capture reached the USB handshake and all four golden checks reported zero INT8 error. The 919-byte capture ends with `EDGE_VALIDATE ready\r\n\r\n` before the first credit. It remains incomplete. Never append, trim or combine attempts. Use one fresh campaign per boot.
 
 This procedure covers the five-class **synthetic** IMU model, 100 Hz, 128 samples, hop 64 and 40 ordered validation inputs. It cannot certify a UCI-HAR deployment, scientific performance, ESP32 hardware or either OSF paired-v2 study. Both registered outcomes remain BLOCKED.
 
 ## 1. Prepare once, offline
+
+**Host-only retry for the PR #23 board.** Keep the existing C3 application if it matches the reference digest below. No rebuild or flash is needed. Extract the updated kit into a fresh directory, leave the prior kit and logs intact, and use the updated code for both collection and replay. The older parser will still reject the extra line.
 
 Use the supplied private kit or a trusted full measurement bundle from the same existing Stage 4 export. Ordinary CI bundles carry only a preview. With the verified producer artifacts available, the packaging command is `python -m deployment.package --config configs/ci/imu_esp32_ci.yaml --for-measurement --output NEW_BUNDLE`. Do not regenerate a missing model. The kit preserves the original graph, golden buffers, standardizer, acceptance contract and ordered validation bytes. Only host and firmware tooling changed.
 
@@ -24,7 +26,7 @@ The C3 option selects primary USB Serial/JTAG, no secondary mirror, MPU-6050 **S
 
 Both contain the 6,960-byte model `5a210629598f5eef88a2a564b4b645338505dcc7ebf69c4d2bd96ae9682dd7bc`. The golden header SHA-256 is `3f9b332fc39a2a257a123597783942722e83ae11ea94e706d029ba7344313c8e`. Rebuilding may change the app digest. Always pair the actual image with its own acceptance.json, map, lock, sdkconfig and new context.
 
-The supplied kit was built with firmware commit `4cac923` and host code `cc5c5fc`. For the review shell, use a clean checkout of this PR, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
+The retry kit retains firmware commit `4cac923` and uses host code `9bc5d1c`. For the review shell, use a clean checkout containing that host fix, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
 
 ```bash
 set -euo pipefail
@@ -62,7 +64,7 @@ Verify the physical device is lab-c3-01 and confirm the declared power and clock
 
 ## 3. Operator only, after the new image is manually installed
 
-Only the operator provisions hardware. Close all other monitors and stop any parallel tests first. The historical image cannot arm. For the supplied **C3 only**, check the kit's `esp32c3/build/flash_args` against the operator's manual programming tool. The reference build uses DIO, 80 MHz, 4 MB, bootloader at 0x0, partition table at 0x8000 and application at 0x10000. Use the three files from that same directory tree. Verify programming before measuring. Never deploy the ESP32 files to the C3.
+Close other monitors and stop any parallel tests first. Confirm the installed PR #23 C3 image using the recorded programming evidence. The earlier pre-PR #23 image cannot arm. Stop on any mismatch.
 
 Use the native CDC device (VID 303A, PID 1001). Obtain its unique USB serial number from the OS. Stop if missing or ambiguous. Do not enter a COM number. Leave the USB cable attached and run the following in the same PowerShell session.
 
@@ -81,6 +83,10 @@ At the prompt press RST **once**, then immediately press Enter. The host opens o
 - All evidence carries the same `@boot.campaign` prefix through `EDGE_END`. Reconnect is forbidden after the first challenge write. The firmware retains its two-second per-character deadline. Host reads allow five seconds per record within a separate 180-second session limit.
 - Require four actual golden lines (indices 0, 13, 26, 39, expected classes 2, 4, 1, 4), correct winners and errors at most one INT8 step. For each of 40 rows require one V command, 24 credits of 32 bytes encoded as lowercase hex, and one indexed prediction with SHA-256 over the 768 actual input bytes. Follow with X, one benchmark (10 warmups and 100 invokes), task memory, 6,464 contiguous samples and exactly 100 paired window and memory records.
 - Tags and hashes detect stale or interleaved records. They do not authenticate a malicious endpoint. Maintain physical custody and keep the unmodified files private. Reports carry the complete raw sensor transcript.
+
+### Empty transport lines
+
+Both paths tolerate up to two consecutive empty LF or CRLF lines between tagged records, with a total limit of 64 per session. Empty lines stay in the raw log and sealed transcript. They never authorize a chunk or restart the five-second record timeout. Extra lines outside the session, spaces, tabs, bare CR, tagged empty messages, wrong tags and out-of-order records fail validation. If collection stops after ready, preserve the unmodified files and start a fresh attempt. Never insert an `EDGE_NEXT` by hand.
 
 ## 4. Replay and decide
 
