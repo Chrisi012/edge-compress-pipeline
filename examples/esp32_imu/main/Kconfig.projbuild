@@ -26,4 +26,8 @@ config EDGE_RECORD_IMU
     bool "Emit timestamped raw IMU samples on the consumer task"
     depends on EDGE_LIVE_IMU
     default n
+config EDGE_USB_QUALIFICATION
+    bool "SuperMini native USB qualification (SDA 6, SCL 7)"
+    depends on IDF_TARGET_ESP32C3 && ESP_CONSOLE_USB_SERIAL_JTAG && EDGE_RECORD_IMU
+    default n
 endmenu

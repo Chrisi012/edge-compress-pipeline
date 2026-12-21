@@ -31,7 +31,16 @@ def positive(*values):
 def _mcu(report, context):
     row = report["benchmark"]
     build = report["build"]
-    raw = capture_evidence(report["capture"], build)
+    raw = capture_evidence(report["capture"], build, context)
+    if "usb_protocol" in build:
+        panel = build["usb_contract"]
+        require(
+            report["validation"]["split_sha256"] == panel["split_sha256"]
+            and row["golden_sha256"] == panel["golden_sha256"]
+            and build["flash_pass"] is True
+            and build["flash_bytes"] <= 256 * 1024,
+            "USB panel or live image",
+        )
     indices, expected, predicted, errors = zip(*raw["golden"], strict=True)
     require(
         parse_log(report["capture"], row["artifact_sha256"], len(indices))

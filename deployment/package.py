@@ -100,7 +100,7 @@ def package(cfg, output: Path, samples=16, *, for_measurement=False):
         }
         for name in ("model_data.h", "model_data.cc", "sensor_params.h", "test_sample.h"):
             files[name] = "firmware/main/" + name
-        scripts.extend(["recording.py", "telemetry.py", "serial_validation.py"])
+        scripts.extend(["recording.py", "telemetry.py", "serial_validation.py", "usb_session.py"])
     else:
         if "int8" in models:
             meta["output_step"] = export["onnx_tensorrt_qdq"]["output_step"]

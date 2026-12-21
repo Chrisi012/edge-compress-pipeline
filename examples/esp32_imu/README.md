@@ -19,6 +19,8 @@ The bundle includes the C++17 project, model array, sensor constants, golden vec
 
 ## Physical validation campaign
 
+For the **ESP32-C3 SuperMini on native USB**, follow the [opt-in USB qualification runbook](../../docs/C3_USB_QUALIFICATION.md). It uses the 40-row synthetic measurement bundle, GPIO6 SDA and GPIO7 SCL. The reset-after-open UART procedure below is for the original live mode.
+
 Prepare a separate `--for-measurement` bundle and install its requirements on the host. Build in live mode, flash the resulting application, then close the serial monitor. Follow the [campaign contract](../../docs/hardware_optimization.md#re-score-hardware-results) to prepare the matched context. Keep the build directory intact.
 
 ```bash
