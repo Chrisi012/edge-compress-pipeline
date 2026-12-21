@@ -76,6 +76,11 @@ def exchange(read, session, contract, *, write=None, data=None):
         if not line.endswith("\n"):
             raise ValueError(f"Incomplete USB session, expected {pattern}")
         line = line.removesuffix("\n").removesuffix("\r")
+        # Diagnostics are terminal, never a substitute for a tagged record or credit.
+        if line.startswith(prefix + "EDGE_FAIL "):
+            raise ValueError(f"Firmware failure while expecting {pattern}: {line[len(prefix) :]!r}")
+        if re.fullmatch(r"abort\(\) was called at PC 0x[0-9a-fA-F]+ on core \d+", line):
+            raise ValueError(f"Firmware abort while expecting {pattern}: {line}")
         match = re.fullmatch(pattern, line[len(prefix) :]) if line.startswith(prefix) else None
         if not match:
             raise ValueError(f"Unexpected USB session or record, expected {pattern}")
