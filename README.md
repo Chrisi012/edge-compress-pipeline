@@ -30,7 +30,7 @@ Both size-optimized synthetic live builds now fit the unchanged 256 KiB applicat
 
 The [prospective protocol](docs/BENCHMARK_PROTOCOL.md#prospective-analysis-and-evidence) defines two primary accuracy comparisons before evaluation. The report separates these from exploratory endpoints, reports raw and Holm-adjusted probabilities, and gives paired effects with confidence intervals. UCI-HAR also reports uncertainty across held-out subjects separately from training-seed variability. Equivalence and non-inferiority require prespecified margins.
 
-Freeze the `paired-v2` plan with `--plan-only` in a fresh directory and archive its digest before training. Review `analysis_plan.json` and `research_summary.json` alongside the full ablation report. Claims prompted by earlier test results require untouched confirmation data. Fresh simulation draws on the same samples only check sensitivity to perturbations. **Corrected five-seed results and historical subject intervals are pending.** Existing tables use the original unadjusted protocol.
+Follow the [registered benchmark procedure](docs/BENCHMARK_PROTOCOL.md#register-before-execution). Run `--plan-only` in a fresh directory, register the plan externally, then supply `--resume --expected-plan-sha256` with that registered digest on every execution. Review `analysis_plan.json` and `research_summary.json` alongside the full ablation report. Claims prompted by earlier test results require untouched confirmation data. Fresh simulation draws on the same samples only check sensitivity to perturbations. **Corrected five-seed results and historical subject intervals are pending.** Existing tables use the original unadjusted protocol.
 
 ## v1.0.0-rc1 Scientific Validation & Release Candidate
 
@@ -285,9 +285,7 @@ Measured end-to-end compression on the public **UCI HAR Dataset** (`10,299` wind
 
 Controlled 3-seed (`42, 123, 999`) ablation sharing identical Stage 0 baseline and Stage 1 50%-pruned checkpoints (`[16, 32, 48]`, `mean ± std` across seeds):
 
-```bash
-.venv/bin/python -m eval.run_ablation --config configs/imu_esp32_uci_har.yaml --pruning-ratio 0.50 --seeds 42 123 999
-```
+The original three-seed command predates registration. For new runs use the [prospective protocol](docs/BENCHMARK_PROTOCOL.md#register-before-execution).
 
 | Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -369,6 +367,8 @@ Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 sate
 </details>
 
 ## Quickstart
+
+Python 3.12 is the minimum for the pinned NumPy and SciPy versions. The CPU locks and hosted tests cover Python 3.12 on Linux and Windows x86-64.
 
 ```bash
 # 1. Create a Python 3.12 virtual environment and install CPU PyTorch + dependencies

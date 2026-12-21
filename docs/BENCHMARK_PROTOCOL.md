@@ -174,37 +174,74 @@ The local evidence directory `artifacts/gpu_sbc_eurosat_research_v1/` contains `
 
 Predeclare the sample cap, split, draws, runtime panel and clean loss limits. Diagnose with `--split val`. Freeze all choices before the final test commands below. A missing artifact, mismatched provenance or incomplete runtime panel invalidates a comparison. Use `--eager-only` solely for a separately identified eager study. New capped runs are stratified and cannot reproduce the legacy first-N subset by cap alone. See [simulation methods](METHODOLOGY.md#prospective-simulations) and [RC1 acceptance](ROBUSTNESS_ACCEPTANCE.md).
 
-Use separate directories for the corrected studies to preserve the original reports and plots. Run robustness only after successful ablation and export checks.
+### Register before execution
+
+Both original OSF paired-v2 studies remain **BLOCKED**. These Bash examples are for new, authorized studies with the verified datasets available. Keep the original plans, reports and plots intact. Use the same checkout, locked environment, backend and configuration for planning and execution.
+
+If needed, download the verified datasets with `.venv/bin/python scripts/download_uci_har.py` and `.venv/bin/python scripts/download_eurosat.py`. Keep datasets outside Git.
+
+**Plan only.** Run each planning command once. Save the printed directory paths and plan digests. If you change shells, restore the same paths for execution or resume.
 
 ```bash
-# 1. Download verified real datasets (never committed to git)
-.venv/bin/python scripts/download_uci_har.py
-.venv/bin/python scripts/download_eurosat.py
+set -euo pipefail
+mkdir -p artifacts
+UCI_DIR=$(mktemp -d artifacts/uci_har.XXXXXXXX)
+EUROSAT_DIR=$(mktemp -d artifacts/eurosat.XXXXXXXX)
+printf 'UCI_DIR=%s\nEUROSAT_DIR=%s\n' "$UCI_DIR" "$EUROSAT_DIR"
 
-# 2. UCI-HAR 5-seed ablation + robustness (resumable per-seed)
 .venv/bin/python -m eval.run_ablation \
   --config configs/research/imu_esp32_uci_har_research.yaml \
-  --output-dir artifacts/uci_har_paired_v2 --resume \
-  --plot-out artifacts/uci_har_paired_v2/ablation.png
+  --output-dir "$UCI_DIR" --plan-only
 
+.venv/bin/python -m eval.run_ablation \
+  --config configs/research/gpu_sbc_eurosat_research.yaml \
+  --output-dir "$EUROSAT_DIR" --plan-only
+```
+
+**Stop for external registration.** Register each `analysis_plan.json`, its printed canonical SHA-256, `study_identity.json`, configuration, statistical rationale and robustness schedule. Retrieve the corresponding digest from the external registration for each execution. A hash of the formatted JSON file or a value recomputed from a mutable local plan cannot serve as the registered reference.
+
+**Execute or resume one study at a time.** Set `UCI_PLAN_SHA256` or `EUROSAT_PLAN_SHA256` from that study's registration. The examples require the digest on the first execution and every interrupted resume. The runner compares the regenerated plan with the expected digest before training. Stop on mismatch or a blocked outcome (exit 2). Never overwrite or resume the historical runs with a new plan.
+
+#### UCI-HAR
+
+```bash
+set -euo pipefail
+.venv/bin/python -m eval.run_ablation \
+  --config configs/research/imu_esp32_uci_har_research.yaml \
+  --output-dir "${UCI_DIR:?Restore the planned UCI-HAR directory}" --resume \
+  --expected-plan-sha256 "${UCI_PLAN_SHA256:?Supply the registered UCI-HAR digest}" \
+  --plot-out "$UCI_DIR/ablation.png"
+```
+
+#### EuroSAT RGB
+
+```bash
+set -euo pipefail
+.venv/bin/python -m eval.run_ablation \
+  --config configs/research/gpu_sbc_eurosat_research.yaml \
+  --output-dir "${EUROSAT_DIR:?Restore the planned EuroSAT directory}" --resume \
+  --expected-plan-sha256 "${EUROSAT_PLAN_SHA256:?Supply the registered EuroSAT digest}" \
+  --plot-out "$EUROSAT_DIR/ablation.png"
+```
+
+### Registered robustness evaluation
+
+Only run the corresponding final command after successful digest-checked ablation, export acceptance and the complete validation freeze. The robustness CLI verifies the frozen panel. Its perturbation schedule must match the registration. Use validation for diagnostics.
+
+```bash
+set -euo pipefail
 .venv/bin/python -m eval.robustness \
   --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 --confirmation-seeds 6101 6102 \
   --config configs/research/imu_esp32_uci_har_research.yaml \
-  --experiment-dirs artifacts/uci_har_paired_v2/ablation_runs/seed_{42,123,456,789,999} \
-  --output-dir artifacts/uci_har_paired_v2 \
-  --plot-out artifacts/uci_har_paired_v2/robustness.png
+  --experiment-dirs "${UCI_DIR:?}/ablation_runs"/seed_{42,123,456,789,999} \
+  --output-dir "$UCI_DIR" --plot-out "$UCI_DIR/robustness.png"
+```
 
-# 3. EuroSAT RGB 5-seed ablation + robustness (resumable per-seed; uses CUDA automatically when available)
-.venv/bin/python -m eval.run_ablation \
-  --config configs/research/gpu_sbc_eurosat_research.yaml \
-  --output-dir artifacts/eurosat_paired_v2 --resume \
-  --plot-out artifacts/eurosat_paired_v2/ablation.png
-
+```bash
+set -euo pipefail
 .venv/bin/python -m eval.robustness \
   --split test --sampling-seed 1729 --perturbation-seeds 42 123 456 --confirmation-seeds 6101 6102 \
   --config configs/research/gpu_sbc_eurosat_research.yaml \
-  --experiment-dirs artifacts/eurosat_paired_v2/ablation_runs/seed_{42,123,456,789,999} \
-  --output-dir artifacts/eurosat_paired_v2 \
-  --max-samples 1000 \
-  --plot-out artifacts/eurosat_paired_v2/robustness.png
+  --experiment-dirs "${EUROSAT_DIR:?}/ablation_runs"/seed_{42,123,456,789,999} \
+  --output-dir "$EUROSAT_DIR" --max-samples 1000 --plot-out "$EUROSAT_DIR/robustness.png"
 ```

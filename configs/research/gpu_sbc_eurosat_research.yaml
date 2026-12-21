@@ -2,7 +2,7 @@
 # Enforces exact + 64-bit dHash duplicate grouping and uses geographic group splitting
 # automatically when spatial metadata is provided (or records honest fallback otherwise).
 # Download dataset first: python scripts/download_eurosat.py
-# Run full ablation: python -m eval.run_ablation --config configs/research/gpu_sbc_eurosat_research.yaml
+# Plan first, then use the registered digest per docs/BENCHMARK_PROTOCOL.md#register-before-execution.
 
 experiment:
   name: gpu_sbc_eurosat_research_v1

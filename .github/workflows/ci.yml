@@ -103,19 +103,24 @@ jobs:
     name: Firmware (${{ matrix.chip }})
     needs: python
     runs-on: ubuntu-24.04
+    env:
+      IDF_IMAGE: espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
     strategy:
       fail-fast: false
       matrix:
         chip: [esp32, esp32c3]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: matrix.chip == 'esp32c3'
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: imu-deployment
           path: bundle
       - name: Build firmware including both FreeRTOS tasks
         run: |
-          docker run --rm -v "$PWD:/workspace" -w /workspace \
-            espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a \
+          docker run --rm -v "$PWD:/workspace" -w /workspace "$IDF_IMAGE" \
             bash bundle/firmware/build.sh ${{ matrix.chip }} live firmware
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -131,5 +136,27 @@ jobs:
             firmware/build/firmware.sha256
             firmware/sdkconfig
             firmware/dependencies.lock
+          if-no-files-found: error
+          retention-days: 7
+      - name: Cross-build and verify C3 USB image (no device measurements)
+        if: matrix.chip == 'esp32c3'
+        run: |
+          docker run --rm -v "$PWD:/workspace" -w /workspace "$IDF_IMAGE" bash -ec '
+            bash bundle/firmware/build.sh esp32c3 usb-qualification usb
+            python scripts/check_c3_usb_build.py bundle usb
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: matrix.chip == 'esp32c3'
+        with:
+          name: firmware-esp32c3-usb-qualification
+          path: |
+            usb/build/esp32_imu_classifier.bin
+            usb/build/esp32_imu_classifier.elf
+            usb/build/esp32_imu_classifier.map
+            usb/build/acceptance.json
+            usb/build/firmware.sha256
+            usb/build/size.txt
+            usb/sdkconfig
+            usb/dependencies.lock
           if-no-files-found: error
           retention-days: 7
