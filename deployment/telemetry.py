@@ -12,9 +12,11 @@ import numpy as np
 if __package__:
     from .evidence import digest, seal
     from .inference import sha, verify
+    from .usb_session import PROTOCOL, panel, replay_session, verify_build
 else:
     from evidence import digest, seal
     from inference import sha, verify
+    from usb_session import PROTOCOL, panel, replay_session, verify_build
 
 
 def energy_per_inference(path, start, elapsed, runs):
@@ -233,8 +235,27 @@ def stream_summary(text, build=None):
     )
 
 
-def capture_evidence(text, build):
-    """Retain the measurements needed to replay qualification without raw sensor samples."""
+def capture_evidence(text, build, context=None):
+    """Retain the full tagged USB transcript. Legacy UART reports omit sensor readings."""
+    context = context or {}
+    usb = (
+        "usb_protocol" in build
+        or "usb_contract" in build
+        or str(context.get("campaign_id", "")).startswith("c3usb-")
+        or "EDGE_BEGIN" in text
+        or "EDGE_END" in text
+        or text.startswith("@")
+    )
+    if usb:
+        if (
+            build.get("usb_protocol") != PROTOCOL
+            or build.get("chip") != "esp32c3"
+            or (build.get("sda"), build.get("scl")) != (6, 7)
+            or build.get("sdkconfig_sha256") != context.get("build_sha256")
+            or "usb_contract" not in build
+        ):
+            raise ValueError("Missing or stale USB build evidence")
+        replay_session(text, context, build["usb_contract"])
     lines = [
         line
         for line in text.splitlines()
@@ -263,7 +284,7 @@ def capture_evidence(text, build):
     if not stream:
         raise ValueError("Missing live stream")
     return dict(
-        capture="\n".join(lines),
+        capture=text if usb else "\n".join(lines),
         stream=stream,
         golden=golden,
         input_sha256=digest([v[2] for v in predictions]),
@@ -286,8 +307,9 @@ def main():
     root = Path(__file__).resolve().parent
     meta = verify(root)
     model = root / meta["models"]["tflite"]
+    text = args.log.read_bytes().decode("utf-8")
     row = parse_log(
-        args.log.read_text(encoding="utf-8"),
+        text,
         sha(model),
         len(meta["quantization"]["golden_indices"]),
     )
@@ -296,8 +318,10 @@ def main():
     report = dict(
         device_id=args.device_id, runtime="tflm", target="esp32", batch_size=1, benchmark=row
     )
-    report["stream"] = stream_summary(args.log.read_text(encoding="utf-8"))
+    report["stream"] = stream_summary(text)
     report["input_shape"] = [1, 1, meta["input_shape"][2], meta["input_shape"][1]]
+    if args.context:
+        report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
     if args.build:
         build = json.loads(args.build.read_text(encoding="utf-8"))
         image = args.build.parent / "esp32_imu_classifier.bin"
@@ -317,7 +341,11 @@ def main():
         build.update(
             window=meta["input_shape"][2], period_us=int(1e6 / meta["sensor"]["sample_rate_hz"])
         )
-        raw = capture_evidence(args.log.read_text(encoding="utf-8"), build)
+        if "usb_protocol" in build:
+            verify_build(args.build, report.get("context", {}), meta)
+            panel(root, meta)
+            build["usb_contract"] = meta["hardware"]["resources"]["acceptance"]
+        raw = capture_evidence(text, build, report.get("context"))
         report.update(
             build=build,
             capture=raw["capture"],
@@ -339,8 +367,6 @@ def main():
             report["power_trace"] = [
                 [float(r["timestamp_us"]), float(r["power_mw"])] for r in csv.DictReader(f)
             ]
-    if args.context:
-        report["context"] = json.loads(args.context.read_text(encoding="utf-8"))
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(seal(report), f, indent=2, allow_nan=False)
 
