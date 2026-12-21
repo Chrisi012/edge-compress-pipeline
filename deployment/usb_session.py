@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import re
@@ -19,6 +20,9 @@ else:
     from inference import sha, verify
 
 PROTOCOL = "c3usb-v1"
+MAX_EMPTY_PER_GAP = 2
+MAX_EMPTY_PER_SESSION = 64
+RECORD_TIMEOUT = 5
 
 
 def campaign_token(context):
@@ -55,9 +59,23 @@ def panel(root, meta):
 def exchange(read, session, contract, *, write=None, data=None):
     """Use the same strict record order on the wire and during offline campaign replay."""
     prefix = "@" + session + " "
+    empty_left = MAX_EMPTY_PER_SESSION
 
     def expect(pattern):
-        line = read()
+        nonlocal empty_left
+        # A transport separator never supplies credit or restarts the record deadline.
+        deadline = time.monotonic() + RECORD_TIMEOUT if write else None
+        gap = 0
+        line = read(deadline)
+        while pattern != "EDGE_BEGIN" and line in ("\n", "\r\n"):
+            if gap >= MAX_EMPTY_PER_GAP or not empty_left:
+                raise ValueError(f"Too many empty USB lines before {pattern}")
+            gap += 1
+            empty_left -= 1
+            line = read(deadline)
+        if not line.endswith("\n"):
+            raise ValueError(f"Incomplete USB session, expected {pattern}")
+        line = line.removesuffix("\n").removesuffix("\r")
         match = re.fullmatch(pattern, line[len(prefix) :]) if line.startswith(prefix) else None
         if not match:
             raise ValueError(f"Unexpected USB session or record, expected {pattern}")
@@ -138,9 +156,10 @@ def replay_session(text, context, contract):
     head = re.match(r"@([a-f0-9]{8})\.", text)
     if not head or not text.endswith("\n"):
         raise ValueError("Missing or incomplete USB session")
-    lines = iter(text.splitlines())
-    exchange(lambda: next(lines, ""), head[1] + "." + campaign_token(context), contract)
-    if next(lines, None) is not None:
+    # Split only on LF and preserve CR so replay sees the same framing as the wire.
+    lines = io.StringIO(text, newline="\n")
+    exchange(lambda _: lines.readline(), head[1] + "." + campaign_token(context), contract)
+    if lines.readline():
         raise ValueError("Trailing records after USB session")
 
 
@@ -149,7 +168,7 @@ def _lines(port):
     pending = bytearray()
 
     def read(deadline):
-        expiry = min(deadline, time.monotonic() + 5)
+        expiry = min(deadline, time.monotonic() + RECORD_TIMEOUT)
         while time.monotonic() < expiry:
             end = pending.find(b"\n")
             if end >= 0:
@@ -200,16 +219,16 @@ def collect(connect, raw, discovery, token, contract, data, timeout=60):
         send(b"Q" + (boot + token).encode())
         started = False
 
-        def receive():
+        def receive(record_deadline):
             nonlocal started
             while True:
-                line = read(deadline)
+                line = read(min(deadline, record_deadline))
                 if not started and line.rstrip(b"\r\n") == beacon[0].rstrip(b"\r\n"):
                     discovery.write(line)
                     continue
                 started = True
                 raw.write(line)
-                return line.removesuffix(b"\n").removesuffix(b"\r").decode("ascii")
+                return line.decode("ascii")
 
         exchange(receive, boot + "." + token, contract, write=send, data=data)
     finally:
