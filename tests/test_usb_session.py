@@ -132,6 +132,92 @@ def test_reenumerate_only_before_challenge(monkeypatch, transcript):
     assert b"".join(w for w in fresh.writes if len(w) == 64) == b"".join(DATA).hex().encode()
 
 
+READY = "EDGE_VALIDATE ready\r\n"
+
+
+@pytest.mark.parametrize("separator", ["\r\n", "\n", "\n\r\n"])
+def test_empty_transport_lines_preserved_without_extra_credit(transcript, separator):
+    # Physical failure ended with EDGE_VALIDATE ready\r\n\r\n after four golden rows.
+    framed = transcript.replace(READY, READY + separator)
+    framed = framed.replace(TAG + "EDGE_END", separator + TAG + "EDGE_END")
+    port = Port(ARM + framed.encode())
+    raw = io.BytesIO()
+    usb.collect(lambda: port, raw, io.BytesIO(), TOKEN, CONTRACT, DATA)
+    assert raw.getvalue() == framed.encode()
+    assert port.writes.count(b"V") == 40
+    assert [w for w in port.writes if len(w) == 64] == [
+        row[i : i + 32].hex().encode() for row in DATA for i in range(0, 768, 32)
+    ]
+    usb.replay_session(raw.getvalue().decode(), CTX, CONTRACT)
+
+
+def test_observed_truncation_still_needs_first_credit(transcript):
+    partial = transcript.partition(READY)[0] + READY + "\r\n"
+    port = Port(ARM + partial.encode())
+    raw = io.BytesIO()
+    with pytest.raises(PermissionError):
+        usb.collect(lambda: port, raw, io.BytesIO(), TOKEN, CONTRACT, DATA)
+    assert raw.getvalue() == partial.encode()
+    assert port.writes == [b"Q" + (BOOT + TOKEN).encode(), b"V"]
+    with pytest.raises(ValueError, match="Incomplete USB session, expected EDGE_NEXT"):
+        usb.replay_session(partial, CTX, CONTRACT)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "\r\n" * 3,
+        " \r\n",
+        "\t\n",
+        "\r\r\n",
+        "\v\n",
+        TAG + "\r\n",
+        "\r\nEDGE_ARM 00000000\n",
+        "\r\n" + TAG.replace(BOOT, "00000000") + "EDGE_NEXT\n",
+    ],
+)
+def test_empty_line_rule_never_skips_other_records(transcript, extra):
+    framed = transcript.replace(READY, READY + extra)
+    port = Port(ARM + framed.encode())
+    with pytest.raises(ValueError):
+        usb.collect(lambda: port, io.BytesIO(), io.BytesIO(), TOKEN, CONTRACT, DATA)
+    assert port.writes[-1] == b"V"
+    with pytest.raises(ValueError):
+        usb.replay_session(framed, CTX, CONTRACT)
+
+
+def test_session_empty_line_budget_is_cumulative(transcript):
+    credit = TAG + "EDGE_NEXT"
+    limit = usb.MAX_EMPTY_PER_SESSION
+    usb.replay_session(transcript.replace(credit, "\n" + credit, limit), CTX, CONTRACT)
+    framed = transcript.replace(credit, "\n" + credit, limit + 1)
+    with pytest.raises(ValueError, match="Too many empty"):
+        usb.replay_session(framed, CTX, CONTRACT)
+    port = Port(ARM + framed.encode())
+    with pytest.raises(ValueError, match="Too many empty"):
+        usb.collect(lambda: port, io.BytesIO(), io.BytesIO(), TOKEN, CONTRACT, DATA)
+
+
+def test_blank_does_not_restart_record_timeout(monkeypatch, transcript):
+    now = 0.0
+    monkeypatch.setattr(usb.time, "monotonic", lambda: now)
+    framed = transcript.replace(READY, READY + "\r\n")
+    chunks = iter((ARM + framed.encode()).splitlines(keepends=True))
+    port = Port(b"")
+
+    def delayed_read(_):
+        nonlocal now
+        line = next(chunks)
+        if line == b"\r\n" or line.endswith(b"EDGE_NEXT\r\n"):
+            now += 3
+        return line
+
+    port.read = delayed_read
+    with pytest.raises(TimeoutError):
+        usb.collect(lambda: port, io.BytesIO(), io.BytesIO(), TOKEN, CONTRACT, DATA)
+    assert port.writes[-1] == b"V" and now == 6
+
+
 def test_never_resume_after_challenge(transcript):
     port = Port(ARM + transcript[:1000].encode())
     ports = iter([port])
@@ -176,7 +262,9 @@ def test_mixed_stale_or_truncated_rejected(transcript, bad):
         usb.replay_session(bad(transcript), CTX, CONTRACT)
 
 
-def test_full_session_and_import_replay(transcript):
+@pytest.mark.parametrize("separator", ["", "\r\n"])
+def test_full_session_and_import_replay(transcript, separator):
+    transcript = transcript.replace(READY, READY + separator)
     row = parse_log(transcript, "a" * 64, 4)
     build = {
         k: row[k]
@@ -222,7 +310,11 @@ def test_full_session_and_import_replay(transcript):
         benchmark=row,
         stream=raw["stream"],
     )
-    assert campaign([seal(report)])["context"] == CTX
+    sealed = seal(report)
+    assert campaign([sealed])["context"] == CTX
+    if separator:
+        with pytest.raises(ValueError):
+            campaign([dict(sealed, capture=transcript.replace(READY + separator, READY))])
     for changes in (
         dict(context=dict(CTX, campaign_id="c3usb-" + "2" * 32)),
         dict(capture=transcript.replace(HASHES[0], HASHES[1])),
