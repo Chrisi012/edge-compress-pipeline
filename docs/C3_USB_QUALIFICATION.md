@@ -1,32 +1,32 @@
 # ESP32-C3 SuperMini native USB qualification
 
-**RC1 • c3usb-v1 • physical acceptance BLOCKED.** The PR #23 capture reached the USB handshake and all four golden checks reported zero INT8 error. The 919-byte capture ends with `EDGE_VALIDATE ready\r\n\r\n` before the first credit. It remains incomplete. Never append, trim or combine attempts. Use one fresh campaign per boot.
+**RC1 • c3usb-v1 • physical acceptance BLOCKED.** The PR #23 capture reached the USB handshake and all four golden checks reported zero INT8 error. The 919-byte capture ends with `EDGE_VALIDATE ready\r\n\r\n` before the first credit. PR #24 captured 966 bytes with the same four passes, then a firmware abort before the first credit. Both attempts remain incomplete. Never append, trim or combine attempts. Use one fresh campaign per boot.
 
 This procedure covers the five-class **synthetic** IMU model, 100 Hz, 128 samples, hop 64 and 40 ordered validation inputs. It cannot certify a UCI-HAR deployment, scientific performance, ESP32 hardware or either OSF paired-v2 study. Both registered outcomes remain BLOCKED.
 
 ## 1. Prepare once, offline
 
-**Host-only retry for the PR #23 board.** Keep the existing C3 application if it matches the reference digest below. No rebuild or flash is needed. Extract the updated kit into a fresh directory, leave the prior kit and logs intact, and use the updated code for both collection and replay. The older parser will still reject the extra line.
+**New C3 application required.** The PR #23 image used in both failed attempts cannot test this fix. Complete offline verification before the operator manually installs the new application. Keep the original bootloader and partition table on the previously verified PR #23 board. Extract the updated kit into a fresh directory, leave the prior kit and logs intact, and use the updated code for both collection and replay. The older parser will still reject the extra line.
 
 Use the supplied private kit or a trusted full measurement bundle from the same existing Stage 4 export. Ordinary CI bundles carry only a preview. With the verified producer artifacts available, the packaging command is `python -m deployment.package --config configs/ci/imu_esp32_ci.yaml --for-measurement --output NEW_BUNDLE`. Do not regenerate a missing model. The kit preserves the original graph, golden buffers, standardizer, acceptance contract and ordered validation bytes. Only host and firmware tooling changed.
 
-Build from the bundle in ESP-IDF v5.3.2 with ESP-TFLite-Micro 1.4.4 and ESP-NN 1.6.0. Use a new directory. No build command flashes a board.
+For an independent rebuild only, build from the bundle in ESP-IDF v5.3.2 with ESP-TFLite-Micro 1.4.4 and ESP-NN 1.6.0. Use a new directory. No build command flashes a board.
 
 ```bash
 bash measurement/firmware/build.sh esp32c3 usb-qualification new-c3
 bash measurement/firmware/build.sh esp32 live new-esp32
 ```
 
-The C3 option selects primary USB Serial/JTAG, no secondary mirror, MPU-6050 **SDA GPIO6 and SCL GPIO7**, address 0x68, recording on. Keep the USB pins free. Default UART live and self-test builds are unchanged. Without a challenge the USB image waits up to 60 seconds before continuing ordinary startup. After a successful exchange it continues standalone inference.
+The C3 option selects primary USB Serial/JTAG, no secondary mirror, MPU-6050 **SDA GPIO6 and SCL GPIO7**, address 0x68, recording on. Keep the USB pins free. The UART profiles retain their existing protocol. Without a challenge the USB image waits up to 60 seconds before continuing ordinary startup. After a successful exchange it continues standalone inference.
 
 | Reference build | Live bytes | Spare below 256 KiB | Application SHA-256 |
 |---|---:|---:|---|
-| C3 USB | 236,032 | 26,112 | `3651911749c7f749b8337e6eebf97bafeff5f6d2ac64c512e5a6f351420491b5` |
-| ESP32 UART | 256,608 | 5,536 | `2995d771971f910cc02564fcdea60ac8ee80575944dea83151489d001507ca0a` |
+| C3 USB | 236,864 | 25,280 | `60d1b47711dc21795184d9d34f5ac1b199a7c088582c882a562d89f48d864e9b` |
+| ESP32 UART | 256,624 | 5,520 | `e0b43d605a284138deaf7c8c0c8ec1be900829b070514194c680fd9db90e15d8` |
 
 Both contain the 6,960-byte model `5a210629598f5eef88a2a564b4b645338505dcc7ebf69c4d2bd96ae9682dd7bc`. The golden header SHA-256 is `3f9b332fc39a2a257a123597783942722e83ae11ea94e706d029ba7344313c8e`. Rebuilding may change the app digest. Always pair the actual image with its own acceptance.json, map, lock, sdkconfig and new context.
 
-The retry kit retains firmware commit `4cac923` and uses host code `9bc5d1c`. For the review shell, use a clean checkout containing that host fix, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
+The retry kit uses firmware and host source at `c22da13`. For the review shell, use a clean checkout containing that host fix, Python 3.12 and g++ with C++17. From the repository root, set KIT to the extracted kit's absolute Linux path and use a separate virtual environment outside it.
 
 ```bash
 set -euo pipefail
@@ -64,7 +64,7 @@ Verify the physical device is lab-c3-01 and confirm the declared power and clock
 
 ## 3. Operator only, after the new image is manually installed
 
-Close other monitors and stop any parallel tests first. Confirm the installed PR #23 C3 image using the recorded programming evidence. The earlier pre-PR #23 image cannot arm. Stop on any mismatch.
+Close other monitors and stop any parallel tests first. Check the programming record for the new C3 application digest above. On the verified SuperMini, only the application at `0x10000` changes. Use the C3 app-only arguments and record the manual write verification. Do not mix the ESP32 and ESP32-C3 builds. Stop on any mismatch.
 
 Use the native CDC device (VID 303A, PID 1001). Obtain its unique USB serial number from the OS. Stop if missing or ambiguous. Do not enter a COM number. Leave the USB cable attached and run the following in the same PowerShell session.
 
@@ -83,6 +83,16 @@ At the prompt press RST **once**, then immediately press Enter. The host opens o
 - All evidence carries the same `@boot.campaign` prefix through `EDGE_END`. Reconnect is forbidden after the first challenge write. The firmware retains its two-second per-character deadline. Host reads allow five seconds per record within a separate 180-second session limit.
 - Require four actual golden lines (indices 0, 13, 26, 39, expected classes 2, 4, 1, 4), correct winners and errors at most one INT8 step. For each of 40 rows require one V command, 24 credits of 32 bytes encoded as lowercase hex, and one indexed prediction with SHA-256 over the 768 actual input bytes. Follow with X, one benchmark (10 warmups and 100 invokes), task memory, 6,464 contiguous samples and exactly 100 paired window and memory records.
 - Tags and hashes detect stale or interleaved records. They do not authenticate a malicious endpoint. Maintain physical custody and keep the unmodified files private. Reports carry the complete raw sensor transcript.
+
+### Why the first credit stalled
+
+The original application SHA-256 was `3651911749c7f749b8337e6eebf97bafeff5f6d2ac64c512e5a6f351420491b5`. Its map places `app_main` at `0x42006018`. The original ELF was unavailable. Disassembly of the matching image shows the two-second read at `0x42006672`, the armed comparison with ASCII 86 at `0x420066fe` and a shared abort call at `0x42006706`. IDF reports the return address minus three, hence `0x42006707`. The PC alone cannot distinguish timeout from an invalid byte or another branch to the same call.
+
+The first stop-and-wait prompt is exactly 64 bytes (43 tag, 19 text, 2 CRLF). The C3 FIFO auto-sends a full packet. Immediate newline flush can be a no-op until the FIFO is writable again. A host waiting for a short packet can therefore withhold ready until panic output arrives. The collector sends V only after ready. There is no credit or hex payload yet. The extra CRLF is consistent with the panic preamble. There is no USB bus trace proving physical timing or the received byte.
+
+An offline simulation using IDF 5.3.2 transmit and fsync functions, a busy FIFO and a host completing on short packets stalled at 64 and 128 bytes. Controls at 63 and 65 bytes completed. All four completed with console fsync. See IDF `components/hal/esp32c3/include/hal/usb_serial_jtag_ll.h` lines 164–175, `components/esp_driver_usb_serial_jtag/src/usb_serial_jtag_vfs.c` (tx_char and fsync) and `components/newlib/abort.c`. The C++ regression fixture uses a simulated endpoint with the firmware command loop.
+
+The armed firmware now flushes stdio and calls console fsync before waiting for a command or chunk. The original two-second per-character deadline still applies. A tagged `EDGE_FAIL` reports stage, zero-based row, hex digit offset, received code and read wait in microseconds. A negative digit or RX code means no digit or no byte. Flush diagnostics are best effort. Any failure ends the attempt without benchmark or live data. Preserve the logs, including unexpected bytes. A new attempt needs a new context and a manual reset.
 
 ### Empty transport lines
 
