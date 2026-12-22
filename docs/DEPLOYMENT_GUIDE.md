@@ -1,6 +1,6 @@
 # Edge Deployment Guide
 
-See [RC1 build sizes, host precision and blockers](ROBUSTNESS_ACCEPTANCE.md#hardware-evidence) before deployment. Both optimized CI examples fit the 256 KiB application cap. Repeat the check for every live image. Capture [campaign context](hardware_optimization.md#re-score-hardware-results) before collecting target evidence.
+See [v1.0.0 build sizes, support matrix, host precision and blockers](ROBUSTNESS_ACCEPTANCE.md#hardware-evidence) before deployment. Both optimized CI examples fit the 256 KiB application cap. Repeat the check for every live image. Capture [campaign context](hardware_optimization.md#re-score-hardware-results) before collecting target evidence.
 
 This guide documents end-to-end artifact generation, host-side runtime parity checks, and target deployment procedures for both supported hardware classes in `edge-compress-pipeline`:
 
@@ -8,7 +8,7 @@ This guide documents end-to-end artifact generation, host-side runtime parity ch
 2. **Edge GPU / SBC Target (`gpu_sbc`)**: NVIDIA Jetson / x86-64 / ARM64 SBC running ONNX Runtime (ORT) or TensorRT.
 
 > [!IMPORTANT]
-> **Physical hardware status.** One [ESP32-C3 SuperMini synthetic IMU campaign](C3_USB_QUALIFICATION.md#verified-campaign) reached `measured_feasible` under the v2 protocol. This decision applies only to the verified application and context. UCI-HAR deployment, Xtensa ESP32 and Jetson still require physical validation.
+> **Physical hardware status.** One [ESP32-C3 SuperMini synthetic IMU campaign](C3_USB_QUALIFICATION.md#verified-campaign) reached `measured_feasible` under the v2 protocol. This decision applies only to the verified application and context. UCI-HAR deployment, Xtensa ESP32 and Jetson still require physical validation and are deferred to `v1.1.0+` under the scoped `v1.0.0` release.
 
 ---
 
