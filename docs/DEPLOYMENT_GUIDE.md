@@ -59,6 +59,8 @@ Use the [native USB runbook](C3_USB_QUALIFICATION.md) for a fresh SuperMini camp
 - [ ] Capture one complete `EDGE_BENCH` log. The default 100 timed invocations report p50, p95 and p99 latency and throughput. Keep heap telemetry separate from whole-device SRAM.
 - [ ] Enable `CONFIG_EDGE_LIVE_IMU` and check sensor axes, causal gravity filtering, gaps, jitter and overlapping windows against labeled recordings.
 
+A simulated ESP32 QEMU `selftest` A/B diagnostic at `21a6848` found `CONFIG_NN_ESP32_MAC16=y` failed with `max_int8_diff=38` while disabling it passed 4/4 golden vectors with zero error, each reproduced twice. See [simulated and host reproduction campaigns](ROBUSTNESS_ACCEPTANCE.md#simulated-and-host-reproduction-campaigns-from-21a6848). This evidence is simulated (never physical), the root cause remains unresolved, `examples/esp32_imu/sdkconfig.defaults` is unchanged, and physical Xtensa ESP32 verification is still required.
+
 ---
 
 ## 2. Edge GPU / SBC Deployment (`target: gpu_sbc`)
@@ -138,3 +140,5 @@ Before promoting physical Edge GPU performance claims:
 For each MCU, retain a build manifest, measured application size and logs from repeated boots. Confirm the full operator resolver, every golden vector and replayed preprocessing on recorded sensor inputs. Compare measured arena with the live-buffer estimate and measure total SRAM separately. Capture both inference and live-window P50/P95/P99, stack watermarks, minimum heap, jitter, gaps, acquisition errors and dropped samples. Distinguish the full window duration from delay after the last sample. Integrate synchronized rail data only when available. See the [firmware procedure](../examples/esp32_imu/README.md).
 
 For Jetson, retain all three plans, layer reports, parity vectors and power/thermal time series under fixed clocks. Inspect peak memory and actual workspace separately from the builder limit. Keep host results outside target campaigns. Require compatible resource evidence and target validation predictions before accepting a Pareto winner.
+
+The `21a6848` [RTX 3050 seed-42 reproduction and simulated ARM64 ORT 1.32.0 CPU replay](MODELOPT_PTQ.md#seed-42-host-and-emulated-arm64-reproduction-from-21a6848) (`32/32` class agreement, max abs diff `3.814697265625e-6`, `evidence_kind: simulated`) are diagnostic/simulated only and do not qualify Jetson, strict INT8, or floating-output numerical acceptance.

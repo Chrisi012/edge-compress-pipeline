@@ -26,6 +26,8 @@ Set `enabled: false` to reuse a stage checkpoint. Keep the original data availab
 
 Both size-optimized synthetic live builds now fit the unchanged 256 KiB application Flash cap. See the [linker and runtime evidence](docs/ROBUSTNESS_ACCEPTANCE.md#hardware-evidence). The RTX 3050 host showed floating-point pooling in an INT8 request. Only the specific ESP32-C3 application below has physical evidence of feasibility. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
 
+Follow-up `21a6848` checks remain non-physical: see the [RTX 3050 seed-42 reproduction and simulated ARM64 ORT 1.32.0 CPU replay](docs/MODELOPT_PTQ.md#seed-42-host-and-emulated-arm64-reproduction-from-21a6848) (strict INT8 and floating-output qualification pending; 32/32 class agreement, max abs diff `3.814697265625e-6`, simulated) and the [simulated ESP32 QEMU MAC16 A/B diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md#simulated-and-host-reproduction-campaigns-from-21a6848) (MAC16 enabled failed with INT8 error 38, disabled passed 4/4 with zero error; root cause unresolved, defaults unchanged).
+
 ## Statistical reporting for new studies
 
 The [prospective protocol](docs/BENCHMARK_PROTOCOL.md#prospective-analysis-and-evidence) defines two primary accuracy comparisons before evaluation. The report separates these from exploratory endpoints, reports raw and Holm-adjusted probabilities, and gives paired effects with confidence intervals. UCI-HAR also reports uncertainty across held-out subjects separately from training-seed variability. Equivalence and non-inferiority require prespecified margins.
@@ -436,7 +438,7 @@ See the [deployment guide](deployment/README.md) for input formats, on-device Te
 ## Limitations
 
 - **EuroSAT spatial coverage**. Duplicate grouping keeps visually similar pairs in one split. Nearby patches may still share landscape features. Evaluating transfer to unseen regions requires spatial metadata and a geographic holdout.
-- **Hardware scope.** The synthetic ESP32-C3 measurement does not qualify UCI-HAR firmware, Xtensa ESP32 or Jetson. Energy was not measured. Both registered OSF paired-v2 studies remain **BLOCKED**.
+- **Hardware scope.** The synthetic ESP32-C3 measurement does not qualify UCI-HAR firmware, Xtensa ESP32 or Jetson. Energy was not measured. Follow-up `21a6848` [ESP32 QEMU MAC16 A/B](docs/ROBUSTNESS_ACCEPTANCE.md#simulated-and-host-reproduction-campaigns-from-21a6848) and [ARM64 ORT 1.32.0 CPU replay](docs/MODELOPT_PTQ.md#seed-42-host-and-emulated-arm64-reproduction-from-21a6848) runs are **simulated** (never physical), and the RTX 3050 seed-42 check remains host-only with strict INT8 and floating-output qualification pending. Both registered OSF paired-v2 studies remain **BLOCKED**.
 - **Static Single-Branch Operator Scope & Eager QAT Deprecations**: `IMUNet` targets TFLM/ESP-DL compatible single-branch topologies (`Conv1d`, `BatchNorm1d`, `ReLU6`/`ReLU`, static `AvgPool1d`, `Linear`) without multi-branch residual skip connections or dynamic shapes. INT8 QAT uses PyTorch's eager `torch.ao.quantization` API (`dynamo=False` ONNX export), which emits PyTorch 2.15 deprecation warnings.
 
 ## Milestone Roadmap

@@ -123,6 +123,58 @@ WSL2, CUDA ModelOpt 0.49.0 with the extension fallback, ORT CPU BASIC and strong
 
 Every listed pair had zero top-1 disagreements per seed. Originally the inspector showed FP32 pool I/O, an opaque Gemm weight and two owners of the Gemm tag. In all five companion builds the inspector reconciled 16/16 tags including Flatten. Pool I/O and classifier input and weights were INT8. All five biases and the final logits were FP32. These observations identify operand formats only. Accumulator precision, strict INT8, numerical acceptance and Jetson qualification remain unverified. RC1 and both registered BLOCKED outcomes stand.
 
+### Seed-42 host and emulated ARM64 reproduction from 21a6848
+
+These independent reruns used source commit `21a684828a9e8fc522ad88a0582f2d89da82a7df` without retraining, held-out scoring, or modifying thresholds. Raw evidence archives remain private outside Git.
+
+#### RTX 3050 seed-42 reproduction
+
+Host GPU diagnostic only (non-Jetson), private archive `rtx3050-seed42-D2dQVlFG` (`SHA256SUMS` digest `91fb9298f9f24c8facac1f6612ec6631855f45c2fa71a61898bd8d928ddb33a3`). Verification confirmed `source_sha256` `3573f1e6d0fc1e3335652f31a363f9dc916fe49cb644e973bdff4a459840a0b4` and `locks/modelopt/cu132.txt` SHA-256 `f03172cf93ced8e1aa574f7125b129768ddc3ff144d5d846efcace8075a6338f` against `21a6848`.
+
+- **Inputs.** Pinned seed-42 KD FP32 parent `retrained_model.pth` (`c88b041c6a716f0bc1c4c77c4244d2d7c9d31059e3cca88265ed13b6b4c8f0a0`), 1,350 calibration rows (`2daaa3b186faf52166fcc88b424edca557a15b3668854c689ac6011852322e5c`), and 2,700 validation rows (`66c2a20242f15151077ea12c056861b59f7519ded00e8b4fdbbab4204ce1d296`; raw float32 array bytes `d50743cc105ff061c0622b11cc018dc5fd9bf01e78b8c6a337bfdaa04b90e233`).
+- **Environment.** NVIDIA GeForce RTX 3050 6GB Laptop GPU, PyTorch `2.15.0+cu132`, `nvidia-modelopt==0.49.0` (extension fallback, TF32 off), ONNX `1.23.2`, ORT `1.32.0` (`CPUExecutionProvider/ORT_ENABLE_BASIC/1`), NumPy `2.5.5`, and TensorRT `10.13.3.9` (`strongly_typed=true`, `tf32=false`, 512 MiB workspace, batch 1).
+- **Verified digests.** `manifest.json` `b88d6a85958112c348e9112f2f82d5c7c292026d03d1b24422f37d2cbe13c0c9`, `modelopt_max_qdq.onnx` `21a2a93fa92f3e31f7968cc8e94ab34947af75d8bc7465e5ae5abcfc864a06ea` (408,784 B), `modelopt_trt_qdq.onnx` `e2ed2bec1fb3c173fde0d568b27185f74847bfd6d462632c298ef50b12baeec1` (408,774 B), TensorRT plan `7809d0239450e89bc950c5641664529a0c94663c9a7ff21ae60f275adb67fa5b`, and validation ORT logits `1782eb6769379b32c8d92f3e57abb6d9f4de8b19da6ec0fa52da593000135404` (bit-exact across both graphs on all 2,700 validation rows; 2,702 probes including two edge probes).
+- **Validation metrics (2,700 rows).** FP32 parent scored `90.6667%` accuracy / `90.2601%` Macro-F1. Native ModelOpt and both ORT graphs scored `90.3704%` accuracy (`-0.2963 pp`) / `89.9633%` Macro-F1 (`-0.2968 pp`), `99.2222%` top-1 agreement vs FP32 (21 disagreements; 13 reference-only, 5 candidate-only). Native vs ORT had `0/2,700` disagreements (`100.0%`), max abs diff `0.03876734`, mean `4.653178e-5`, P95 `9.536743e-7`, P99 `1.907349e-6`, and edge max `3.814697e-6`. ORT vs companion TensorRT had `0/2,700` disagreements, max abs diff `0.03876734`, and mean `4.177305e-5`.
+- **Inspection and qualification status.** All 16/16 expected ONNX tags reconciled; `/global_pool/GlobalAveragePool` ran `Int8 -> Int8` (`matched`), and all convolution and classifier inputs and weights were `Int8`. All five biases and the classifier/flatten outputs remain `Float`, accumulator precision is unverified, and the report records `verified_formats=false`, `deployment_qualified=false`, and `floating_output_contract=pending`. Strict INT8 qualification, floating-output numerical qualification, and physical Jetson acceptance remain pending. RC1 and both registered OSF paired-v2 studies remain **BLOCKED**.
+
+#### Simulated ARM64 Ubuntu 24.04.5 CPU replay
+
+**Evidence kind: simulated** (never physical ARM64 or Jetson evidence). Private archive `arm64-qualification-1AteXZwH` (`SHA256SUMS` digest `61e3e3686784a4f5d196b5b48f9f7af414ad3328c897089b50ed06f05bd61558`), executed from source commit `21a684828a9e8fc522ad88a0582f2d89da82a7df` under `qemu-aarch64` `10.2.1` (Debian `1:10.2.1+ds-1ubuntu3.4`, binary SHA-256 `d1e62de58bc53965da495299ed52788620f23850e59b4dfdc0fd7371d51d601a`) with the Ubuntu `24.04.5` ARM64 base rootfs (`a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2`), Python `3.12.3`, and pinned offline `aarch64` wheels (`onnxruntime==1.32.0`, `numpy==2.5.5`, `flatbuffers==26.12.11`, `protobuf==7.37.0`, `sympy==1.14.0`, `mpmath==1.3.0`, `packaging==26.4`).
+
+The replay loaded the bit-identical RTX 3050 graphs above and 32 evenly spaced validation probes (`np.linspace(0, 2699, 32, dtype=int)`, bit-exact slice of `validation.npy`) with batch size 1, single-threaded `CPUExecutionProvider`, and `ORT_ENABLE_BASIC`, compared against x86-64 host ORT `1.32.0`:
+
+| Graph | Class agreement | Max abs diff | Mean abs diff | Exact equal |
+|---|---:|---:|---:|---|
+| `modelopt_max_qdq.onnx` | 32/32 | `3.814697265625e-6` | `6.345799192786217e-7` | `false` |
+| `modelopt_trt_qdq.onnx` | 32/32 | `3.814697265625e-6` | `6.345799192786217e-7` | `false` |
+
+The two graphs matched each other bit-for-bit within each architecture. `qemu-aarch64` emitted ORT `cpuinfo` parse/vendor warnings. This emulated CPU-only check covers 32 probes rather than the full 2,700-row validation split and provides no GPU, TensorRT, latency, memory, thermal, or energy qualification for Jetson.
+
+#### Reproducibility instructions
+
+Keep archives, extracted validation arrays, and raw reports outside Git:
+
+```bash
+# 1. Host RTX 3050 seed-42 export + TensorRT inspection (fresh output dir)
+"$py" -m deployment.modelopt_ptq --profile nvidia-modelopt-max \
+  --tensorrt-layout \
+  --config configs/research/gpu_sbc_eurosat_research.yaml \
+  --checkpoint "$seed42_retrained_pth" \
+  --checkpoint-sha256 c88b041c6a716f0bc1c4c77c4244d2d7c9d31059e3cca88265ed13b6b4c8f0a0 \
+  --device cuda --output "$export_dir"
+python -m deployment.modelopt_inspection "$export_dir" \
+  --manifest-sha256 "$manifest_sha256" --validation-npy "$validation_npy" > "$fresh_report"
+
+# 2. Verify private inventories and replay 32 probes on x86-64 host and QEMU ARM64
+(cd "$rtx_dir" && sha256sum -c SHA256SUMS)
+(cd "$arm_dir" && sha256sum -c SHA256SUMS)
+(cd "$arm_dir/replay" && sha256sum -c INPUTS.sha256)
+# Build probes with np.linspace(0, 2699, 32, dtype=int) from validation.npy.
+# Run replay.py with ORT_ENABLE_BASIC, intra_op=1, inter_op=1, CPUExecutionProvider
+# on host x86-64 and inside the pinned Ubuntu 24.04.5 ARM64 rootfs via qemu-aarch64
+# using the offline aarch64 wheelhouse, then record evidence_kind="simulated".
+```
+
 ### Prospective floating-output proposal, pending approval
 
 Freeze the three pairwise comparisons between native, ORT and TensorRT before a new confirmation run. For each class j, define a reference sensitivity `B_j = s_x × sum_i abs(W_dq[j,i])`, where `s_x` is the classifier input scale and `W_dq` is its dequantized weight matrix. This bounds the effect of at most one input code per feature by the triangle inequality. It is a proposed ceiling, not a proof of upstream error or an output quantization step.
