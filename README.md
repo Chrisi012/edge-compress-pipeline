@@ -8,7 +8,7 @@ The model compression workflow combines structured pruning, knowledge distillati
 
 Supported deployment paths include TFLite Micro on the ESP32 and RISC-V–based ESP32-C3, and ONNX export for TensorRT on NVIDIA Jetson.
 
-**Release candidate (v1.0.0-rc1).** One [synthetic IMU application on an ESP32-C3 SuperMini](docs/C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification. Real-data deployment and other devices remain unverified. The historical five-seed results still require revalidation under the current protocol.
+**Scoped release (`v1.0.0`).** See the [v1.0.0 support matrix](#v100-support-matrix) for Verified, Simulated, and Deferred/Blocked boundaries. One [synthetic IMU application on an ESP32-C3 SuperMini](docs/C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification (`measured_feasible`). Historical `v1.0.0-rc1` five-seed tables remain descriptive, and both registered OSF `paired-v2` studies remain **BLOCKED**.
 
 ## Workflow Overview
 
@@ -16,13 +16,29 @@ Supported deployment paths include TFLite Micro on the ESP32 and RISC-V–based 
 
 Set `enabled: false` to reuse a stage checkpoint. Keep the original data available for resume, export and evaluation. Use `--dry-run` to inspect the plan without loading data.
 
+## v1.0.0 Support Matrix
+
+| Tier | Scope | Status & Boundaries |
+|---|---|---|
+| **Verified** | Software pipeline & CI | Stages 0–4, `eval/benchmark.py`, `eval/pareto_sweep.py`, `eval/robustness.py`, `eval/adaptive.py`, `eval/run_ablation.py`, locked Python 3.12 CPU CI (Linux/Windows), ESP-IDF v5.3.2 cross-builds (ESP32/ESP32-C3 live + C3 USB), and isolated ModelOpt CPU tests. |
+| **Verified** | Physical synthetic ESP32-C3 SuperMini | `measured_feasible` / `feasible: true` on one board and boot: 40/40 validation predictions matched host LiteRT, 236,864 B Flash (< 262,144 B app cap), 100,314 B SRAM under campaign contract, 5.048 ms P95 invoke, 100 consecutive live windows. Stationary recording only; see [C3 qualification](docs/C3_USB_QUALIFICATION.md#verified-campaign). |
+| **Verified** | Host RTX 3050 seed-42 diagnostic replay | Commit `21a6848` ModelOpt symmetric Max PTQ & TensorRT companion layout replay reproduced exact 2,700-row validation and ORT/TRT parity (`0/2,700` disagreements). Host diagnostic only (non-Jetson, `deployment_qualified=false`); see [MODELOPT_PTQ.md](docs/MODELOPT_PTQ.md#rtx-3050-seed-42-reproduction). |
+| **Simulated** | ESP32 Xtensa QEMU MAC16 A/B | `evidence_kind: simulated` (`qemu-system-xtensa` 9.0.0, non-physical): `CONFIG_NN_ESP32_MAC16=y` failed (`max_int8_diff=38`), disabled passed 4/4 (`max_int8_diff=0`), each reproduced twice. Root cause unresolved; production `sdkconfig.defaults` unchanged. See [ROBUSTNESS_ACCEPTANCE.md](docs/ROBUSTNESS_ACCEPTANCE.md#simulated-and-host-reproduction-campaigns-from-21a6848). |
+| **Simulated** | ARM64 Ubuntu 24.04.5 / ORT 1.32.0 CPU replay | `evidence_kind: simulated` (`qemu-aarch64` 10.2.1, non-physical): 32/32 class agreement and `3.814697265625e-6` max abs diff per graph on 32 validation probes. CPU-only; provides no GPU, TensorRT, timing, memory, thermal, or power qualification. See [MODELOPT_PTQ.md](docs/MODELOPT_PTQ.md#simulated-arm64-ubuntu-24045-cpu-replay). |
+| **Deferred to `v1.1.0+` / Blocked** | Physical Xtensa ESP32 & MAC16 root cause | Requires physical Xtensa ESP32 A/B validation to separate QEMU emulation from `esp-nn` 1.6.0 kernel behavior plus physical memory, parity, and timing capture. |
+| **Deferred to `v1.1.0+` / Blocked** | Real UCI-HAR MCU & synchronized energy | Real-data MCU firmware qualification, independent repeatability, and synchronized external rail energy measurements remain uncollected. |
+| **Deferred to `v1.1.0+` / Blocked** | Native NVIDIA Jetson qualification | Native FP32/FP16/INT8 TensorRT builds, validation parity, precision/fallback audit, peak memory/workspace, sustained latency/throughput, throttling, and power traces remain blocked. |
+| **Deferred to `v1.1.0+` / Blocked** | TensorRT strict INT8 & FP32-output contract | `verified_formats=false` (FP32 biases/outputs, unverified accumulator precision) and `floating_output_contract=pending` (`deployment_qualified=false`) pending externally registered confirmation. |
+| **Deferred to `v1.1.0+` / Blocked** | OSF `paired-v2` studies | Both registered OSF `paired-v2` five-seed studies (UCI-HAR and EuroSAT RGB) remain **BLOCKED** pending registered execution, validation freeze, and untouched confirmation. |
+| **Deferred to `v1.1.0+` / Blocked** | EuroSAT geographic metadata | `split_policy: geographic_strict` and regional transfer remain unverified without GeoTIFF/CRS spatial metadata (`data.geo_metadata_path`). |
+
 ## Experimental integrity
 
 **RC1 results are historical.** New standard and research profiles share the official UCI-HAR holdout and duplicate-isolated EuroSAT splits. Geographic transfer remains unverified. Training stages, benchmarking and robustness diagnostics use validation by default. See [final scoring and resume](docs/INTEGRITY_GATES.md#study-wide-validation-freeze) for the required runtime checks, frozen winners and new artifact directories. Old results cannot qualify a new run.
 
 ## Robustness and release decision
 
-**Retain RC1.** A [300-image EuroSAT validation diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md) reproduced the noise sensitivity across FP32, QAT INT8 and ORT. The historical 52.56% retention averages 18 stresses. At σ = 0.10 the historical 6.17% is absolute Macro-F1. See the [validation curves](docs/assets/radiometric_validation.svg) and [adaptive screen](docs/METHODOLOGY.md#adaptive-screen) before interpreting either number.
+**Scoped `v1.0.0` release decision.** The `v1.0.0-rc1` tag is preserved, and unresolved physical, strict-INT8, OSF `paired-v2`, and geographic items are deferred to `v1.1.0+` (see [support matrix](#v100-support-matrix)). A [300-image EuroSAT validation diagnostic](docs/ROBUSTNESS_ACCEPTANCE.md) reproduced the noise sensitivity across FP32, QAT INT8 and ORT. The historical 52.56% retention averages 18 stresses. At σ = 0.10 the historical 6.17% is absolute Macro-F1. See the [validation curves](docs/assets/radiometric_validation.svg) and [adaptive screen](docs/METHODOLOGY.md#adaptive-screen) before interpreting either number.
 
 Both size-optimized synthetic live builds now fit the unchanged 256 KiB application Flash cap. See the [linker and runtime evidence](docs/ROBUSTNESS_ACCEPTANCE.md#hardware-evidence). The RTX 3050 host showed floating-point pooling in an INT8 request. Only the specific ESP32-C3 application below has physical evidence of feasibility. [Measurement campaigns](docs/hardware_optimization.md#re-score-hardware-results) require artifact and execution context matches.
 
@@ -225,7 +241,7 @@ edge-compress-pipeline/
 │   ├── reproducibility.py              # Deterministic seeding & DataLoader helpers
 │   └── training.py                     # Shared device, evaluation, and checkpoint loaders
 ├── tests/                              # Unit, leakage, statistics, robustness & E2E suites
-├── CHANGELOG.md                        # Versioned release history through v1.0.0-rc1
+├── CHANGELOG.md                        # Versioned release history through v1.0.0
 ├── AGENTS.md                           # AI agent invariants & verification guide
 ├── run_pipeline.py                     # Single CLI entry point
 ├── pyproject.toml
@@ -452,7 +468,15 @@ See the [deployment guide](deployment/README.md) for input formats, on-device Te
 - **`v0.7.0`**: Real-world EuroSAT RGB (`64×64`, 10-class) `gpu_sbc` benchmark (`configs/gpu_sbc_eurosat.yaml`), checksum-verified download and NPZ conversion helper (`scripts/download_eurosat.py`), stratified train-only vision loader, and verified static FP32/FP16/INT8-QDQ ONNX Runtime results (`93.53%` INT8 QDQ accuracy, `-74.7%` params, `-73.5%` MACs).
 - **`v0.8.0`**: Temporal padding checks, live IMU preprocessing, checkpoint provenance, paired runtime diagnostics, symmetric QDQ export and controlled calibration and ablations.
 - **`v1.0.0-rc1`**: Strict `official_subject_holdout` UCI-HAR leakage audit, SHA-256 + 64-bit `dHash` duplicate & geographic EuroSAT splitting, 5-seed controlled 8-arm ablations (`Compact From Scratch`, 95% Student-$t$ CIs, paired $t$/Wilcoxon tests, training cost, `--resume`), physical IMU & vision robustness suite, separated `configs/ci/` vs. `configs/research/`, verified five-seed UCI-HAR and EuroSAT RGB results and plots, and complete methodology/protocol/deployment/audit documentation.
+- **`v1.0.0`** (scoped release): Added hardware-aware Pareto optimization, export quality/drift/bias-reference gates, validation-only selection freezes, `paired-v2` Holm-adjusted statistics and subject-clustered bootstrap, stratified robustness and adaptive screen, opt-in ModelOpt symmetric Max PTQ and TensorRT companion layout diagnostics, size-optimized ESP-IDF v5.3.2 live builds under 256 KiB, verified physical synthetic ESP32-C3 SuperMini qualification (`measured_feasible`), `21a6848` host/simulated evidence, the [`v1.0.0` support matrix](#v100-support-matrix), and MIT dependency compatibility notes.
+- **`v1.1.0+`** (deferred / blocked): Physical Xtensa ESP32 qualification and `CONFIG_NN_ESP32_MAC16` root cause, real-data UCI-HAR MCU deployment and synchronized rail energy, native NVIDIA Jetson TensorRT qualification, strict INT8 and registered floating-output numerical qualification, both registered OSF `paired-v2` studies (currently **BLOCKED**), and EuroSAT GeoTIFF/CRS spatial metadata.
 
 ## License
 
 This project is released under the MIT License — see [LICENSE](LICENSE) for full details.
+
+### Dependency & License Compatibility
+
+- **Locked Python CPU environment (`locks/x86_64-unknown-linux-gnu.txt`, 39 packages)**: All direct and transitive packages use MIT-compatible permissive licenses (`MIT`, `MIT-CMU`, `0BSD`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `PSF-2.0`, `Matplotlib`, `Zlib`, `ISC`, `BSL-1.0`, `CC0-1.0`), plus `tqdm==4.70.2` dual-licensed `MPL-2.0 AND MIT` (permissive when used unmodified). Zero GPL, LGPL, AGPL, or proprietary packages are included.
+- **Embedded firmware & optional GPU tooling**: `ESP-IDF` v5.3.2, `espressif/esp-tflite-micro` 1.4.4, and `espressif/esp-nn` 1.6.0 are Apache-2.0. Optional `nvidia-modelopt` (`locks/modelopt/`) is Apache-2.0; user-installed NVIDIA CUDA and TensorRT runtimes are governed by NVIDIA EULAs and are not redistributed by this repository.
+- **Datasets**: UCI-HAR and EuroSAT RGB are not bundled and are downloaded separately by the user under their respective upstream terms.

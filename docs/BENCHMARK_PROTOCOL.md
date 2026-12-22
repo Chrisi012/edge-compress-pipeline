@@ -172,7 +172,7 @@ The local evidence directory `artifacts/gpu_sbc_eurosat_research_v1/` contains `
 
 ## 6. Running the prospective protocol
 
-Predeclare the sample cap, split, draws, runtime panel and clean loss limits. Diagnose with `--split val`. Freeze all choices before the final test commands below. A missing artifact, mismatched provenance or incomplete runtime panel invalidates a comparison. Use `--eager-only` solely for a separately identified eager study. New capped runs are stratified and cannot reproduce the legacy first-N subset by cap alone. See [simulation methods](METHODOLOGY.md#prospective-simulations) and [RC1 acceptance](ROBUSTNESS_ACCEPTANCE.md).
+Predeclare the sample cap, split, draws, runtime panel and clean loss limits. Diagnose with `--split val`. Freeze all choices before the final test commands below. A missing artifact, mismatched provenance or incomplete runtime panel invalidates a comparison. Use `--eager-only` solely for a separately identified eager study. New capped runs are stratified and cannot reproduce the legacy first-N subset by cap alone. See [simulation methods](METHODOLOGY.md#prospective-simulations) and [v1.0.0 scoped acceptance](ROBUSTNESS_ACCEPTANCE.md).
 
 ### Register before execution
 

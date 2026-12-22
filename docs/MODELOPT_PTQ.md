@@ -1,6 +1,6 @@
 # NVIDIA symmetric Max PTQ for EdgeVisionNet
 
-**RC1 · opt-in · validation only.** This command starts from a trusted pruned and retrained FP32 checkpoint. It bypasses affine conversion and training. It has no test, registration, candidate-selection or deployment-publication mode. Both OSF paired-v2 studies remain **BLOCKED**.
+**v1.0.0 (opt-in diagnostic) · validation only.** This command starts from a trusted pruned and retrained FP32 checkpoint. It bypasses affine conversion and training. It has no test, registration, candidate-selection or deployment-publication mode. Both OSF paired-v2 studies remain **BLOCKED**.
 
 ## Isolated environment
 
@@ -121,7 +121,7 @@ WSL2, CUDA ModelOpt 0.49.0 with the extension fallback, ORT CPU BASIC and strong
 | 789 | 0.03258801 | 0.03258801 | 0.00000191 | 0.03258705 |
 | 999 | 0.03634930 | 0.03634930 | 0.00000191 | 0.04973364 |
 
-Every listed pair had zero top-1 disagreements per seed. Originally the inspector showed FP32 pool I/O, an opaque Gemm weight and two owners of the Gemm tag. In all five companion builds the inspector reconciled 16/16 tags including Flatten. Pool I/O and classifier input and weights were INT8. All five biases and the final logits were FP32. These observations identify operand formats only. Accumulator precision, strict INT8, numerical acceptance and Jetson qualification remain unverified. RC1 and both registered BLOCKED outcomes stand.
+Every listed pair had zero top-1 disagreements per seed. Originally the inspector showed FP32 pool I/O, an opaque Gemm weight and two owners of the Gemm tag. In all five companion builds the inspector reconciled 16/16 tags including Flatten. Pool I/O and classifier input and weights were INT8. All five biases and the final logits were FP32. These observations identify operand formats only. Accumulator precision, strict INT8, numerical acceptance and Jetson qualification remain unverified. This path remains diagnostic-only in v1.0.0 (strict qualification deferred to v1.1.0+), and both registered OSF BLOCKED outcomes stand.
 
 ### Seed-42 host and emulated ARM64 reproduction from 21a6848
 
@@ -135,7 +135,7 @@ Host GPU diagnostic only (non-Jetson), private archive `rtx3050-seed42-D2dQVlFG`
 - **Environment.** NVIDIA GeForce RTX 3050 6GB Laptop GPU, PyTorch `2.15.0+cu132`, `nvidia-modelopt==0.49.0` (extension fallback, TF32 off), ONNX `1.23.2`, ORT `1.32.0` (`CPUExecutionProvider/ORT_ENABLE_BASIC/1`), NumPy `2.5.5`, and TensorRT `10.13.3.9` (`strongly_typed=true`, `tf32=false`, 512 MiB workspace, batch 1).
 - **Verified digests.** `manifest.json` `b88d6a85958112c348e9112f2f82d5c7c292026d03d1b24422f37d2cbe13c0c9`, `modelopt_max_qdq.onnx` `21a2a93fa92f3e31f7968cc8e94ab34947af75d8bc7465e5ae5abcfc864a06ea` (408,784 B), `modelopt_trt_qdq.onnx` `e2ed2bec1fb3c173fde0d568b27185f74847bfd6d462632c298ef50b12baeec1` (408,774 B), TensorRT plan `7809d0239450e89bc950c5641664529a0c94663c9a7ff21ae60f275adb67fa5b`, and validation ORT logits `1782eb6769379b32c8d92f3e57abb6d9f4de8b19da6ec0fa52da593000135404` (bit-exact across both graphs on all 2,700 validation rows; 2,702 probes including two edge probes).
 - **Validation metrics (2,700 rows).** FP32 parent scored `90.6667%` accuracy / `90.2601%` Macro-F1. Native ModelOpt and both ORT graphs scored `90.3704%` accuracy (`-0.2963 pp`) / `89.9633%` Macro-F1 (`-0.2968 pp`), `99.2222%` top-1 agreement vs FP32 (21 disagreements; 13 reference-only, 5 candidate-only). Native vs ORT had `0/2,700` disagreements (`100.0%`), max abs diff `0.03876734`, mean `4.653178e-5`, P95 `9.536743e-7`, P99 `1.907349e-6`, and edge max `3.814697e-6`. ORT vs companion TensorRT had `0/2,700` disagreements, max abs diff `0.03876734`, and mean `4.177305e-5`.
-- **Inspection and qualification status.** All 16/16 expected ONNX tags reconciled; `/global_pool/GlobalAveragePool` ran `Int8 -> Int8` (`matched`), and all convolution and classifier inputs and weights were `Int8`. All five biases and the classifier/flatten outputs remain `Float`, accumulator precision is unverified, and the report records `verified_formats=false`, `deployment_qualified=false`, and `floating_output_contract=pending`. Strict INT8 qualification, floating-output numerical qualification, and physical Jetson acceptance remain pending. RC1 and both registered OSF paired-v2 studies remain **BLOCKED**.
+- **Inspection and qualification status.** All 16/16 expected ONNX tags reconciled; `/global_pool/GlobalAveragePool` ran `Int8 -> Int8` (`matched`), and all convolution and classifier inputs and weights were `Int8`. All five biases and the classifier/flatten outputs remain `Float`, accumulator precision is unverified, and the report records `verified_formats=false`, `deployment_qualified=false`, and `floating_output_contract=pending`. Strict INT8 qualification, floating-output numerical qualification, and physical Jetson acceptance remain pending. This path remains diagnostic-only in v1.0.0 (strict qualification deferred to v1.1.0+), and both registered OSF paired-v2 studies remain **BLOCKED**.
 
 #### Simulated ARM64 Ubuntu 24.04.5 CPU replay
 

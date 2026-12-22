@@ -1,6 +1,6 @@
-# RC1 robustness and hardware acceptance
+# v1.0.0 scoped acceptance and hardware status
 
-**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. Both optimized synthetic live builds fit the independent 256 KiB application limit. The [synthetic ESP32-C3 application](C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification on one board. Additional `21a6848` host RTX 3050 and emulated QEMU campaigns remain non-physical diagnostics. Other deployments remain unverified.
+**Scoped `v1.0.0` release.** Software pipelines/CI, one physical [synthetic ESP32-C3 application](C3_USB_QUALIFICATION.md#verified-campaign) (`measured_feasible`), and the `21a6848` host RTX 3050 diagnostic replay are verified within their stated scopes. Both optimized synthetic live builds fit the independent 256 KiB application limit. Emulated QEMU campaigns remain `simulated` (non-physical). Physical Xtensa ESP32/MAC16, real UCI-HAR MCU/energy, native Jetson, strict INT8/floating-output qualification, both OSF `paired-v2` **BLOCKED** studies, and EuroSAT geographic metadata are deferred to `v1.1.0+`. The `v1.0.0-rc1` tag is preserved.
 
 ## EuroSAT diagnosis
 
@@ -140,6 +140,22 @@ These earlier images exceeded the same application cap. The optimized builds abo
 | INT8 request `0dd91db1382d` | 0.179377 | 0.1352 / 0.2013 / 0.3214 | 6,873 | 718,476 / 49,152 |
 
 FP32 and FP16 matched visible compute formats. The INT8 error fell within two output steps plus epsilon (0.358763), but `/global_pool/GlobalAveragePool` used floating point. Exclude this mixed execution from strict INT8 acceptance. Host timings are diagnostic only. The power and clock campaign was uncontrolled.
+
+## v1.0.0 support matrix
+
+| Tier | Scope | Status & Boundaries |
+|---|---|---|
+| **Verified** | Software pipeline & CI | Stages 0–4, `eval/benchmark.py`, `eval/pareto_sweep.py`, `eval/robustness.py`, `eval/adaptive.py`, `eval/run_ablation.py`, locked Python 3.12 CPU CI (Linux/Windows), ESP-IDF v5.3.2 cross-builds (ESP32/ESP32-C3 live + C3 USB), and isolated ModelOpt CPU tests. |
+| **Verified** | Physical synthetic ESP32-C3 SuperMini | `measured_feasible` / `feasible: true` on one board/boot (40/40 LiteRT matches, 236,864 B Flash < 262,144 B cap, 100,314 B SRAM under campaign contract, 5.048 ms P95 invoke, 100 live windows). Stationary recording only ([C3 qualification](C3_USB_QUALIFICATION.md#verified-campaign)). |
+| **Verified** | Host RTX 3050 seed-42 diagnostic replay | Commit `21a6848` ModelOpt symmetric Max PTQ & TensorRT companion layout replay reproduced exact 2,700-row validation and ORT/TRT parity (`0/2,700` disagreements). Host diagnostic only (`deployment_qualified=false`; [MODELOPT_PTQ.md](MODELOPT_PTQ.md#rtx-3050-seed-42-reproduction)). |
+| **Simulated** | ESP32 Xtensa QEMU MAC16 A/B | `evidence_kind: simulated` (`qemu-system-xtensa` 9.0.0, non-physical): `CONFIG_NN_ESP32_MAC16=y` failed (`max_int8_diff=38`), disabled passed 4/4 (`max_int8_diff=0`), each reproduced twice; root cause unresolved, `sdkconfig.defaults` unchanged. |
+| **Simulated** | ARM64 Ubuntu 24.04.5 / ORT 1.32.0 CPU replay | `evidence_kind: simulated` (`qemu-aarch64` 10.2.1, non-physical): 32/32 class agreement and `3.814697265625e-6` max abs diff per graph on 32 probes; CPU-only ([MODELOPT_PTQ.md](MODELOPT_PTQ.md#simulated-arm64-ubuntu-24045-cpu-replay)). |
+| **Deferred to `v1.1.0+` / Blocked** | Physical Xtensa ESP32 & MAC16 root cause | Physical Xtensa ESP32 A/B validation, memory, parity, and timing capture required. |
+| **Deferred to `v1.1.0+` / Blocked** | Real UCI-HAR MCU & synchronized energy | Real-data MCU firmware qualification, repeatability, and synchronized rail energy remain uncollected. |
+| **Deferred to `v1.1.0+` / Blocked** | Native NVIDIA Jetson qualification | Native FP32/FP16/INT8 builds, parity, precision/fallback audit, memory/workspace, sustained timing, throttling, and power traces remain blocked. |
+| **Deferred to `v1.1.0+` / Blocked** | TensorRT strict INT8 & FP32-output contract | `verified_formats=false` (FP32 biases/outputs, unverified accumulator precision) and `floating_output_contract=pending` (`deployment_qualified=false`). |
+| **Deferred to `v1.1.0+` / Blocked** | OSF `paired-v2` studies | Both registered OSF `paired-v2` five-seed studies (UCI-HAR and EuroSAT RGB) remain **BLOCKED**. |
+| **Deferred to `v1.1.0+` / Blocked** | EuroSAT geographic metadata | `split_policy: geographic_strict` and regional transfer remain unverified without GeoTIFF/CRS spatial metadata (`data.geo_metadata_path`). |
 
 ## Acceptance checklist and traceability
 

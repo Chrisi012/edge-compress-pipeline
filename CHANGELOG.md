@@ -5,11 +5,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## Unreleased
+## [Unreleased]
 
-- Added provenance-checked, stratified robustness simulations, paired uncertainty, a validation-only augmentation and compression screen, and projected footprint isolation.
-- Added TensorRT FP32 inspection, live firmware latency summaries and campaign identity checks. Older device reports require recollection with matching context.
-- [RC1 acceptance](docs/ROBUSTNESS_ACCEPTANCE.md) remains blocked by physical validation. Both live images exceed the example Flash cap and the host INT8 engine falls back to floating-point pooling.
+## [1.0.0] - 2026-12-22
+
+Scoped release documenting verified software pipelines/CI, one physical synthetic ESP32-C3 SuperMini qualification (`measured_feasible`), and host/simulated diagnostics while deferring unverified physical targets, strict INT8/floating-output qualification, OSF `paired-v2` studies, and EuroSAT spatial metadata to `v1.1.0+`.
+
+### Added
+- **Hardware-Aware Pareto Optimization & Deployment Packaging (`eval/pareto_sweep.py`, `utils/hardware.py`, `models/liveness.py`, `models/deployment.py`, `models/compact_qdq.py`, `deployment/package.py`, `deployment/measurements.py`)**: Added graph-liveness memory profiling, non-dominated Pareto selection with strict budget checks, compact QDQ exports, portable deployment bundles, and campaign-context measurement ingestion.
+- **Export Integrity, Validation Freezes & Prospective Statistics (`stages/export/quality.py`, `stages/export/integrity.py`, `stages/export/publication.py`, `eval/study.py`, `eval/research.py`, `eval/statistics.py`, `eval/subject_bootstrap.py`)**: Added signed-grid drift and INT32 bias-reference gates, study-wide validation-only selection freezes, external plan-digest registration, `paired-v2` Holm-adjusted paired inference, and subject-clustered UCI-HAR bootstrap intervals.
+- **Stratified Robustness, Adaptive Screening & Spatial Separation (`eval/robustness.py`, `eval/adaptive.py`, `data/vision_dataset.py`)**: Added paired-draw stratified robustness simulations, a validation-only bounded compression/augmentation screen, and projected-footprint spatial grouping.
+- **ESP-IDF v5.3.2 Firmware Fit & Physical Synthetic ESP32-C3 Qualification (`examples/esp32_imu/`, `deployment/usb_session.py`, `scripts/review_c3_usb.py`, `docs/C3_USB_QUALIFICATION.md`)**: Size-optimized live images fit the unchanged 256 KiB application Flash cap; added boot-bound native USB qualification and offline review; recorded verified `measured_feasible` qualification on one physical ESP32-C3 SuperMini running the synthetic CI model.
+- **Opt-In ModelOpt Symmetric PTQ & `21a6848` Diagnostics (`deployment/modelopt_ptq.py`, `deployment/modelopt_layout.py`, `deployment/modelopt_inspection.py`, `locks/modelopt/`, `docs/MODELOPT_PTQ.md`, `docs/ROBUSTNESS_ACCEPTANCE.md`)**: Added isolated hash-locked ModelOpt symmetric Max PTQ with FP32 bias-preserving export, optional spatial TensorRT companion layout, and layer inspection; recorded independent RTX 3050 seed-42 host reproduction and simulated ESP32 QEMU MAC16 A/B and ARM64 ORT `1.32.0` CPU replay evidence.
+
+### Changed
+- Bumped package version in `pyproject.toml` from `1.0.0rc1` to `1.0.0`.
+- Added the scoped `v1.0.0` support matrix (`README.md`, `docs/ROBUSTNESS_ACCEPTANCE.md`) and MIT dependency compatibility notes (`README.md`).
+
+### Scoped Release Boundaries (Deferred to `v1.1.0+` / Blocked)
+- Physical Xtensa ESP32 qualification and `CONFIG_NN_ESP32_MAC16` root-cause resolution on physical silicon (QEMU A/B remains `simulated`).
+- Physical real-data UCI-HAR MCU deployment, independent repeatability, and synchronized rail energy measurements.
+- Physical NVIDIA Jetson native FP32/FP16/INT8 TensorRT builds, parity, precision/fallback audit, peak memory/workspace, sustained timing, throttling, and power traces.
+- TensorRT strict INT8 qualification (`verified_formats=false`, FP32 biases/outputs, unverified accumulator precision) and externally registered floating-output numerical contract (`deployment_qualified=false`, `floating_output_contract=pending`).
+- Both registered OSF `paired-v2` five-seed studies (UCI-HAR and EuroSAT RGB) remain **BLOCKED**.
+- EuroSAT geographic generalization (`split_policy: geographic_strict`) pending GeoTIFF/CRS spatial metadata (`data.geo_metadata_path`).
 
 ## [1.0.0-rc1] - 2026-12-17
 
