@@ -1,6 +1,6 @@
 # RC1 robustness and hardware acceptance
 
-**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. Both optimized synthetic live builds fit the independent 256 KiB application limit. The [synthetic ESP32-C3 application](C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification on one board. Other deployments remain unverified.
+**Retain v1.0.0-rc1.** The simulated EuroSAT failure is reproducible on validation data. Both optimized synthetic live builds fit the independent 256 KiB application limit. The [synthetic ESP32-C3 application](C3_USB_QUALIFICATION.md#verified-campaign) passed physical qualification on one board. Additional `21a6848` host RTX 3050 and emulated QEMU campaigns remain non-physical diagnostics. Other deployments remain unverified.
 
 ## EuroSAT diagnosis
 
@@ -74,6 +74,31 @@ IMU selected QAT provisionally with estimated feasibility. The 0.017 pp KD advan
 
 The [verified USB campaign](C3_USB_QUALIFICATION.md#verified-campaign) used a different binary and model digest from the historical cross-build comparisons below. Its measurements apply only to that campaign.
 
+### Simulated and host reproduction campaigns from 21a6848
+
+**ESP32 Xtensa QEMU A/B (`evidence_kind: simulated`, non-physical).** Private archive `esp32-qemu-Qe2E0rhs` (`SHA256SUMS` digest `0ddbec21b78b2949c344e5c65901dbcaf3595c50b7999d4f0f6efb49b595733e`), built from source commit `21a684828a9e8fc522ad88a0582f2d89da82a7df` (19/19 bundled firmware and deployment source files matched bit-for-bit) and run in `qemu-system-xtensa` `9.0.0` (`esp_develop_9.0.0_20240606`, binary SHA-256 `ea849bf73984d0b0d87dd56ccbab587f3287d59720451dd0860cce248477e990`). Both `selftest` builds used ESP-IDF `v5.3.2`, `xtensa-esp32-elf-gcc` `13.2.0`, `espressif/esp-tflite-micro` `1.4.4`, `espressif/esp-nn` `1.6.0` (`esp32.lock` SHA-256 `48fca50633cf7ccb4962d67f92f05592cc2e7cbeca8a188e76e486c3a97a41ec`), the 6,960-byte synthetic CI FlatBuffer `5a210629598f5eef88a2a564b4b645338505dcc7ebf69c4d2bd96ae9682dd7bc`, and golden header `3f9b332fc39a2a257a123597783942722e83ae11ea94e706d029ba7344313c8e` (indices 0, 13, 26, 39; expected classes 2, 4, 1, 4). Each 4 MB merged flash image embedded its exact application binary at `0x10000`. The sole `sdkconfig` difference was `CONFIG_NN_ESP32_MAC16` (both kept `CONFIG_NN_OPTIMIZED=y`, `CONFIG_NN_OPTIMIZATIONS=1`, and `# CONFIG_NN_SKIP_NUDGE is not set`).
+
+| `CONFIG_NN_ESP32_MAC16` | App bytes (SHA-256 prefix) | Static RAM | Arena used / cap | Golden result (2 runs each) |
+|---|---:|---:|---:|---|
+| Enabled (`y`) | 241,616 (`0f31de5f`) | 69,730 | 9,180 / 16,384 | **FAIL** on index 0 (`expected=2`, `predicted=2`, `max_int8_diff=38` vs tol `1`) |
+| Disabled (not set) | 236,768 (`3114ea9c`) | 69,730 | 3,436 / 16,384 | **PASS** 4/4 golden vectors (`max_int8_diff=0` on every vector) |
+
+Emulated `EDGE_BENCH` timings are non-physical and excluded from latency claims. **Root cause remains unresolved:** QEMU emulation cannot distinguish a `qemu-system-xtensa` MAC16 emulation bug from an `esp-nn` `1.6.0` MAC16 kernel defect on this model. Production `examples/esp32_imu/sdkconfig.defaults` remains **unchanged**. Physical Xtensa ESP32 A/B validation is required before changing defaults or promoting ESP32 compliance.
+
+Reproduce offline (keep binaries and raw logs private outside Git):
+
+```bash
+# Build two isolated selftest projects from a verified commit-21a6848 bundle (ESP-IDF v5.3.2)
+bash "$bundle/firmware/build.sh" esp32 selftest "$dir_mac16"
+bash "$bundle/firmware/build.sh" esp32 selftest "$dir_no_mac16"
+# In "$dir_no_mac16" only, unset CONFIG_NN_ESP32_MAC16 in sdkconfig and rebuild with idf.py build.
+# Confirm sdkconfig.diff changes only CONFIG_NN_ESP32_MAC16.
+# Merge bootloader (0x1000), partition table (0x8000), and app (0x10000) into 4 MB flash images.
+# Boot each image twice in pinned qemu-system-xtensa and classify logs as evidence_kind="simulated".
+```
+
+**Host RTX 3050 and simulated ARM64 ORT replay.** See [MODELOPT_PTQ.md](MODELOPT_PTQ.md#seed-42-host-and-emulated-arm64-reproduction-from-21a6848) for the verified `21a6848` seed-42 RTX 3050 export/TensorRT inspection (strict INT8, floating-output numerical qualification, and Jetson acceptance remain pending) and the simulated Ubuntu `24.04.5` / Python `3.12.3` / ORT `1.32.0` ARM64 CPU replay (`32/32` class agreement and `3.814697265625e-6` max abs diff per graph; non-physical CPU-only evidence).
+
 ### Historical F4–F6 qualification checks on synthetic CI profiles
 
 **VERIFIED cross-compilation.** ESP-IDF v5.3.2, `configs/ci/imu_esp32_ci.yaml`, 6,960-byte FlatBuffer `56ccf17f1e95aaf1cb05f330561f953e7325f5127036b34160c7a37631d9b357`. The table gives linked application sizes in bytes. The cap excludes bootloader and partition table. Static RAM includes the reserved arena. Dynamic heap and stack usage still require hardware.
@@ -127,6 +152,8 @@ FP32 and FP16 matched visible compute formats. The INT8 error fell within two ou
 | VERIFIED | Both synthetic live images fit the cap. Campaign replay, target validation binding, memory accounting and strict rejection paths have synthetic regression coverage in `tests/test_hardware_acceptance.py`. |
 | UNRESOLVED | Vision screen rejection, incomplete precision evidence and host INT8 pooling fallback. |
 | VERIFIED | [One ESP32-C3 SuperMini](C3_USB_QUALIFICATION.md#verified-campaign) passed strict replay for the synthetic CI graph, including resource checks, validation predictions and stream continuity. |
+| SIMULATED | ESP32 QEMU `selftest` A/B at `21a6848` (non-physical): MAC16 enabled failed (INT8 diff 38) and disabled passed 4/4 (diff 0), each reproduced twice; root cause unresolved, production firmware defaults unchanged. |
+| SIMULATED | Host RTX 3050 seed-42 ModelOpt reproduction and simulated ARM64 Ubuntu 24.04.5 / Python 3.12 / ORT 1.32.0 CPU replay at `21a6848` (32/32 class agreement, max abs diff `3.814697265625e-6`); strict INT8, floating-output contract and physical Jetson acceptance remain pending. |
 | BLOCKED | Xtensa ESP32 and real-data MCU applications require their own physical campaigns. Energy requires synchronized measurements. |
 | BLOCKED | Jetson unavailable. Require native FP32/FP16/INT8 builds, parity, precision/fallback review, workspace, peak memory, sustained throughput, latency, throttling, temperature and power. |
 | BLOCKED | Compare like-for-like physical costs with analytical predictions and rescore on matching target validation predictions before promotion. See [deployment](DEPLOYMENT_GUIDE.md) and [campaign contract](hardware_optimization.md). |

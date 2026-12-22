@@ -17,6 +17,8 @@ bash artifacts/esp/firmware/build.sh esp32c3 live
 
 The bundle includes the C++17 project, model array, sensor constants, golden vectors, per-chip dependency locks and host replay source. Keep the bundle intact. The script creates an isolated project, checks resolved component versions and hashes (esp-tflite-micro 1.4.4 and esp-nn 1.6.0), then writes `build/size.txt` and `build/firmware.sha256`. The CI workflow builds both chips in live mode with a digest-pinned ESP-IDF image. Download the matching chip's build outputs and the input bundle from the same run.
 
+In a [simulated ESP32 QEMU `selftest` A/B diagnostic](../../docs/ROBUSTNESS_ACCEPTANCE.md#simulated-and-host-reproduction-campaigns-from-21a6848) at `21a6848`, enabling `CONFIG_NN_ESP32_MAC16` failed with `max_int8_diff=38` while disabling it passed 4/4 golden vectors with zero error (each reproduced twice). This evidence is simulated (never physical), its root cause remains unresolved, and `sdkconfig.defaults` is unchanged. Physical Xtensa ESP32 validation is still required.
+
 ## Physical validation campaign
 
 For the **ESP32-C3 SuperMini on native USB**, follow the [opt-in USB qualification runbook](../../docs/C3_USB_QUALIFICATION.md). It uses the 40-row synthetic measurement bundle, GPIO6 SDA and GPIO7 SCL. The reset-after-open UART procedure below is for the original live mode.
