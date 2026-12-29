@@ -422,6 +422,16 @@ uv pip check
 
 For AI coding agents and automated CLI workflows, see [AGENTS.md](AGENTS.md) for repository invariants, artifact paths, and verification commands.
 
+## Inspect an external TFLite model
+
+Bring your own model (BYOM) for [standalone TFLite inspection](docs/TFLITE_INSPECTION.md). Run from the repository root with the dependencies above.
+
+```bash
+python -m deployment.inspect_tflite external.tflite --output inspection.json
+```
+
+The versioned JSON describes graph connectivity, tensor shapes and types, quantization, operator versions, file size and SHA-256. The initial profile covers static INT8 graphs with one input and one output. Inspection never executes the model or establishes hardware feasibility.
+
 ## End-to-End ESP32 Deployment
 
 For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-compile C++17 firmware files under `artifacts/<experiment_name>/`:
