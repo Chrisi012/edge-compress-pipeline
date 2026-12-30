@@ -1,70 +1,71 @@
 # Edge Compress Pipeline
 
-**Make neural networks smaller for microcontrollers and edge GPUs.** Use the built-in PyTorch examples for motion sensors and images, or bring a TensorFlow Lite model you already have.
+**Compress neural networks for small devices and check how much memory they need.**
 
-[Quickstart](#quickstart) · [Bring your own model](#bring-your-own-model) · [Hardware support](#hardware-support) · [Documentation](#documentation)
+Edge Compress Pipeline is an open-source Python toolkit for microcontrollers and edge GPUs. Start with a motion sensor or image classification example, or bring your own TensorFlow Lite model. You can try it on a laptop without a development board.
 
-## Will it fit?
+[Install](#installation) · [Run the demo](#quickstart) · [Bring your own model](#bring-your-own-model) · [Hardware](#hardware-compatibility) · [Docs](#documentation)
 
-A model can fit in your board’s flash storage and still run out of working memory (RAM) halfway through a prediction. Making it smaller can also change its answers. Edge Compress Pipeline helps you check both risks before you put firmware on a board.
+## Key features
 
-## How it works
-
-- **Built-in examples** remove less useful parts of a network, retrain the smaller model and try lower-precision numbers. Compare accuracy and size before choosing an export.
-- **Your own model** skips training. Check its operations and estimated memory use, then generate an ESP32-C3 project that compares every output value against a reference from your computer.
+- **Compare smaller models.** Remove less useful parts of a PyTorch network and use 8-bit numbers to save space. See how each change affects accuracy.
+- **Check memory limits.** A model can fit in flash storage and still run out of RAM during a prediction. Check both budgets and see which costs still need measuring.
+- **Test the outputs.** Export to TFLite or ONNX. For supported TFLite models, generate an ESP32-C3 project that checks every output value against a reference from your computer.
 
 ![Two paths. Compress a built-in model and export TFLite or ONNX. Check an existing INT8 TFLite model and generate an ESP32-C3 diagnostic.](docs/assets/model-workflow.svg)
 
-## Quickstart
+## Installation
 
-From the repository root on Linux x86-64, use `uv` to set up Python 3.12 and preview the motion sensor example. The preview lists each step without training, downloading a dataset or connecting a board.
+On **Linux x86-64**, install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/), then run these commands to set up Python 3.12 and the CPU dependencies.
 
 ```bash
-uv venv .venv --python 3.12
+git clone https://github.com/Chrisi012/edge-compress-pipeline.git
+cd edge-compress-pipeline
+uv venv --python 3.12
 source .venv/bin/activate
 uv pip install --torch-backend cpu --require-hashes -r locks/x86_64-unknown-linux-gnu.txt
-python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml --dry-run
 ```
 
-[More examples and Windows setup](docs/TECHNICAL_REFERENCE.md#quickstart)
+[Windows setup and other examples](docs/TECHNICAL_REFERENCE.md#quickstart) · The TFLite examples below use the Linux environment.
+
+## Quickstart
+
+Build a small activity classifier from synthetic motion sensor data, package it and run it on your computer.
+
+```bash
+python run_pipeline.py --config configs/ci/imu_esp32_ci.yaml
+python -m deployment.package --config configs/ci/imu_esp32_ci.yaml --output artifacts/esp
+python artifacts/esp/inference.py
+```
+
+The last command prints 16 predictions with labels such as `walk` and `idle`. Open `artifacts/esp/` to find the compressed model, sample inputs and the script that runs them.
 
 ## Bring your own model
 
-Use a trusted `external.tflite` with fixed shapes, one input, one output and a batch size of one. Supply representative inputs in `vectors.npy` as signed 8-bit integers (INT8), already scaled for your model.
+Already have an INT8 TFLite model? Skip training. Use a trusted model with fixed shapes, one input, one output and a batch size of one. Put representative inputs in `vectors.npy` as signed 8-bit integers scaled for your model.
 
 ```bash
+python -m deployment.inspect_tflite external.tflite -o inspection.json
 python -m deployment.generate_tflite_firmware external.tflite \
   --inputs vectors.npy --output artifacts/c3-diagnostic
 ```
 
-Check `artifacts/c3-diagnostic/preflight.json` for the memory estimate. Save the printed SHA-256 digest for the [separate build check](docs/TFLITE_FIRMWARE.md). This command never flashes a board.
+Check `artifacts/c3-diagnostic/preflight.json` for estimated memory use. Save the printed SHA-256 digest for the [ESP32-C3 build check](docs/TFLITE_FIRMWARE.md). These commands never flash a board.
 
-**No model handy?** Generate two examples with `python -m tests.byom_fixtures artifacts/byom`. Here’s an excerpt from `artifacts/byom/cnn/project/manifest.json`.
+## Hardware compatibility
 
-```json
-{
-  "hardware_qualification": "not_assessed",
-  "preflight_status": "unverified",
-  "vectors": 3
-}
-```
-
-Here, three inputs have reference answers. Some memory costs are still unknown, and the report contains no board measurements.
-
-## Hardware support
-
-| Target | What you can do | What’s verified |
+| Target | Supported workflow | Verification status |
 |---|---|---|
-| ESP32-C3 | Generate and build a TFLite Micro diagnostic | **Build verified** for the two examples above. **Physically verified** only for a [separate synthetic motion sensor app](docs/C3_USB_QUALIFICATION.md#verified-campaign) on one SuperMini. |
-| ESP32 | Estimate memory and build the motion sensor app | **Simulated** in the QEMU emulator. One [optimized configuration](docs/TECHNICAL_REFERENCE.md#v100-support-matrix) gave different answers. Board tests are pending. |
-| NVIDIA Jetson | Export ONNX and build with TensorRT | **Host tested** on an [RTX 3050](docs/MODELOPT_PTQ.md#rtx-3050-seed-42-reproduction). Jetson testing is pending. |
+| ESP32-C3 | Generate and build a TFLite Micro diagnostic | Two example projects passed build checks. **Physical verification** covers only a [separate synthetic motion sensor app](docs/C3_USB_QUALIFICATION.md#verified-campaign) on one SuperMini. |
+| ESP32 | Estimate memory and build the motion sensor app | **Simulation** in QEMU exposed [different outputs](docs/TECHNICAL_REFERENCE.md#v100-support-matrix) with one optimization enabled. Board tests are pending. |
+| NVIDIA Jetson | Export ONNX and build with TensorRT | **Host testing** used an [RTX 3050](docs/MODELOPT_PTQ.md#rtx-3050-seed-42-reproduction). Jetson tests are pending. |
 
-For both ESP32 targets, the project caps the complete application binary at **256 KiB**. Memory estimates and successful builds cannot establish how a model behaves on a device.
+This project limits the application binary to **256 KiB** on both ESP32 targets. A successful build still needs a device test to confirm memory use and predictions.
 
 ## Documentation
 
-[Model inspection](docs/TFLITE_INSPECTION.md) · [Memory estimates](docs/TFLITE_PREFLIGHT.md) · [Deployment](docs/DEPLOYMENT_GUIDE.md) · [Technical reference](docs/TECHNICAL_REFERENCE.md)
-
-[Historical results](docs/HISTORICAL_RESULTS.md) · [Methods](docs/METHODOLOGY.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md) · [Audit history](docs/AUDIT_TRACEABILITY_v1.0.0-rc1.md)
+- **Check a model** · [TFLite inspection](docs/TFLITE_INSPECTION.md) · [Memory estimates](docs/TFLITE_PREFLIGHT.md)
+- **Deploy** · [ESP32 and Jetson guide](docs/DEPLOYMENT_GUIDE.md) · [Technical reference](docs/TECHNICAL_REFERENCE.md)
+- **Explore the evidence** · [Historical results](docs/HISTORICAL_RESULTS.md) · [Methods](docs/METHODOLOGY.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md) · [Audit history](docs/AUDIT_TRACEABILITY_v1.0.0-rc1.md)
 
 [Contributing](AGENTS.md#git-conventions) · [MIT license](LICENSE)
