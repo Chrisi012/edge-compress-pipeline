@@ -1,6 +1,6 @@
 # Deploy and verify a release
 
-Use the [packaging commands](../README.md#portable-deployment-packages) after a successful Stage 4 run with the matching data and config. Re-export older models to generate indexed golden vectors. Use Linux with LiteRT for ESP32. Follow the [firmware guide](../examples/esp32_imu/README.md) for cross-compilation, board measurements, IMU recording and replay.
+Use the [packaging commands](../docs/TECHNICAL_REFERENCE.md#portable-deployment-packages) after a successful Stage 4 run with the matching data and config. Re-export older models to generate indexed golden vectors. Use Linux with LiteRT for ESP32. Follow the [firmware guide](../examples/esp32_imu/README.md) for cross-compilation, board measurements, IMU recording and replay.
 
 ## Transfer and smoke test
 

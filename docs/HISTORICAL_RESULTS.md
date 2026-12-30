@@ -1,0 +1,252 @@
+# Historical results
+
+[Project overview](../README.md) · [Support matrix](TECHNICAL_REFERENCE.md#v100-support-matrix) · [Benchmark protocol](BENCHMARK_PROTOCOL.md)
+
+These tables describe earlier runs. Both registered OSF paired-v2 studies remain **BLOCKED**. The perturbation tests use simulated changes to recorded inputs. See the [physical campaign](C3_USB_QUALIFICATION.md#verified-campaign) for the separate synthetic ESP32-C3 result.
+
+## v1.0.0-rc1 Scientific Validation & Release Candidate
+
+> **Historical evidence.** The tables and plots below retain the original protocol. Export checks used held-out probes and the former selector mixed checkpoint and deployable file sizes. The five-seed selections and deployment claims are pending revalidation. See [current gates and the EuroSAT validation replay](INTEGRITY_GATES.md). Historical Flash columns describe file sizes and peak SRAM columns are analytical estimates.
+
+`v1.0.0-rc1` introduces strict data-leakage controls (`official_subject_holdout` for UCI-HAR; exact SHA-256 + 64-bit `dHash` duplicate grouping and optional geographic splitting for EuroSAT), 5-seed controlled 8-arm ablations (including `Compact From Scratch (FP32)`), 95% Student-$t$ confidence intervals, paired statistical tests, physical-domain robustness suites, validation-only model selection, and separated lightweight CI vs. full research configurations.
+
+- **Documentation Suite**: [Mathematical Methodology](METHODOLOGY.md) · [Benchmark Protocol](BENCHMARK_PROTOCOL.md) · [Deployment Guide](DEPLOYMENT_GUIDE.md) · [Audit & Traceability Matrix](AUDIT_TRACEABILITY_v1.0.0-rc1.md) · [Changelog](../CHANGELOG.md)
+
+### Verified 5-Seed UCI-HAR Research Ablation (`esp32`, Official 9-Subject Holdout)
+
+Executed with `configs/research/imu_esp32_uci_har_research.yaml` across 5 training seeds (`42, 123, 456, 789, 999`) under `split_policy: official_subject_holdout` (`train`: 16 subjects / 5,524 windows; `val`: 3 subjects / 1,095 windows; `calibration`: 2 subjects / 733 windows; held-out `test`: 9 official UCI-HAR test subjects / 2,947 windows; `subject_overlap_count = 0`; `cross_split_exact_duplicates = 0`; standardizer fit strictly on `train`):
+
+![UCI-HAR 5-Seed Controlled Ablation](assets/ablation_uci_har.png)
+
+| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Test Acc (%) | Test Macro-F1 (%) | 95% CI Acc (%) | Cum. Time (s) | Cum. Train GFLOPs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline FP32 | 30,982 | 709,184 | 133.80 | 16.00 | 90.54 ± 0.94 | 90.71 ± 0.91 | [89.37, 91.71] | 25.5 | 705.16 |
+| + Structured Pruning (50%) | 8,326 | 198,944 | 43.12 | 8.00 | 36.20 ± 7.80 | 26.39 ± 6.88 | [26.52, 45.88] | 25.8 | 705.16 |
+| Compact From Scratch (FP32) | 8,326 | 198,944 | 44.55 | 8.00 | 88.67 ± 1.50 | 88.94 ± 1.49 | [86.81, 90.53] | 19.2 | 197.81 |
+| + Retrain (CE only, KD disabled) | 8,326 | 198,944 | 45.26 | 8.00 | 90.77 ± 1.04 | 90.93 ± 1.01 | [89.48, 92.07] | 39.3 | 837.03 |
+| + Retrain (CE + KD) | 8,326 | 198,944 | 45.26 | 8.00 | 90.42 ± 0.99 | 90.62 ± 0.95 | [89.20, 91.65] | 43.5 | 993.73 |
+| + PTQ INT8 (MinMax) | 8,326 | 198,944 | 13.85 | 2.00 | 87.98 ± 2.44 | 88.19 ± 2.44 | [84.95, 91.01] | 44.8 | 993.73 |
+| + PTQ INT8 (Histogram) | 8,326 | 198,944 | 13.85 | 2.00 | 88.58 ± 2.05 | 88.84 ± 1.98 | [86.03, 91.12] | 45.2 | 993.73 |
+| + QAT INT8 | 8,326 | 198,944 | 13.85 | 2.00 | 88.25 ± 1.08 | 88.52 ± 1.02 | [86.90, 89.59] | 120.9 | 1072.86 |
+
+#### Historical paired comparisons (UCI-HAR, $n = 5$ seeds, unadjusted)
+
+| Comparison (Candidate − Reference) | Δ Acc Mean ± SD (pp) | Δ Acc 95% CI (pp) | Paired $t$ $p$ | Wilcoxon $p$ | Evidence ($\alpha = 0.05$) |
+|---|---:|---:|---:|---:|---|
+| + Retrain (CE + KD) − + Retrain (CE only) | -0.35 ± 1.29 | [-1.95, +1.26] | 0.5821 | 0.6250 | `inconclusive_ci_crosses_zero_or_p_ge_alpha` |
+| + Retrain (CE + KD) − Compact From Scratch | +1.76 ± 2.02 | [-0.75, +4.27] | 0.1239 | 0.1875 | `inconclusive_ci_crosses_zero_or_p_ge_alpha` |
+| + Retrain (CE only) − Compact From Scratch | +2.10 ± 1.75 | [-0.07, +4.28] | 0.0549 | 0.0625 | `inconclusive_ci_crosses_zero_or_p_ge_alpha` |
+| + PTQ (Histogram) − + PTQ (MinMax) | +0.60 ± 0.54 | [-0.07, +1.27] | 0.0691 | 0.0625 | `inconclusive_ci_crosses_zero_or_p_ge_alpha` |
+| + QAT INT8 − + PTQ (Histogram) | -0.33 ± 1.32 | [-1.98, +1.31] | 0.6045 | 0.6250 | `inconclusive_ci_crosses_zero_or_p_ge_alpha` |
+| + QAT INT8 − Baseline FP32 | -2.29 ± 0.38 | [-2.76, -1.82] | 0.0002 | 0.0625 | `paired_difference_detected` |
+| + QAT INT8 − Compact From Scratch | -0.42 ± 2.05 | [-2.97, +2.13] | 0.6703 | 0.8750 | `inconclusive_ci_crosses_zero_or_p_ge_alpha` |
+
+- **Validation-Only Selection**: Selecting strictly on `val` Macro-F1 (within Flash/arena budgets) picked `+ Retrain (CE + KD)` on 4/5 seeds and `+ Retrain (CE only)` on 1/5 seeds, achieving **90.67 ± 1.28% Test Accuracy** (**90.84 ± 1.22% Macro-F1**) on the independent 9-subject test set.
+- **5-Seed LiteRT (`.tflite` INT8) Host Parity**: Across all 5 seeds (`2,947` held-out windows each, `14,184` bytes FlatBuffer), LiteRT INT8 achieved **99.49%–99.73%** Top-1 prediction agreement with PyTorch eager INT8 (`86.90%–89.62%` accuracy, `87.27%–89.84%` Macro-F1).
+- The historical UCI-HAR paired accuracy change from baseline to QAT INT8 was `−2.29 ± 0.38 pp` (raw *p* = 0.0002). KD versus CE-only recovery (raw *p* = 0.5821) and QAT versus Histogram PTQ (raw *p* = 0.6045) were inconclusive. Neither comparison establishes equivalence.
+
+### Verified 5-Seed UCI-HAR Physical Perturbation Robustness
+
+Evaluated across all 5 seeds on raw unstandardized held-out windows (`2,947` windows) prior to frozen train-split standardization (`eval/robustness.py`):
+
+![UCI-HAR 5-Seed Perturbation Robustness](assets/robustness_uci_har.png)
+
+| Model | Clean Macro-F1 (%) | Mean Perturbed Macro-F1 (%) | Mean Retention (%) |
+|---|---:|---:|---:|
+| FP32 Base | 90.71 | 79.77 | 87.95% |
+| Retrained (CE + KD) | 90.62 | 79.44 | 87.66% |
+| INT8 QAT (PyTorch) | 88.52 | 78.19 | 88.34% |
+| LiteRT INT8 (`.tflite`) | 88.52 | 78.19 | 88.33% |
+
+*(Dominant failure modes are DC `bias_drift` and additive `gaussian_noise`; `sample_dropout` up to 30% and `axis_scale` up to 35% retain >86.7% INT8 Macro-F1, and LiteRT INT8 matches PyTorch INT8 within 0.01% retention across all 18 perturbation levels.)*
+
+### EuroSAT RGB five-seed results
+
+**Validation-selected models achieved 92.74 ± 0.49% held-out accuracy** (95% CI [92.13, 93.35]) and **92.42 ± 0.55% Macro-F1** (95% CI [91.74, 93.10]). Among candidates within the Flash and arena budgets, validation Macro-F1 selected CE-only retraining for seeds 42, 123 and 456, and INT8 QAT for 789 and 999. The 4,050 test images played no role in selection.
+
+The [EuroSAT research configuration](../configs/research/gpu_sbc_eurosat_research.yaml) ran locally on an RTX 3050. All five seeds shared one split (seed 42) of 18,900 training, 2,700 validation, 1,350 calibration and 4,050 test images. The standard JPEG patches lack coordinates and coordinate reference system (CRS) metadata. The loader used `deduplicated_stratified_fallback`, kept two near-duplicate pairs together and recorded **zero cross-split group overlaps**. Geographic independence remains unverified.
+
+#### Held-out performance after 50% channel pruning
+
+The baseline has 391,466 parameters and 15,043,072 MACs. Every compact arm uses the same 98,970-parameter architecture with 3,982,592 MACs. Values are means ± sample SD across training seeds with 95% Student-*t* intervals.
+
+| Configuration | Test accuracy (%) | 95% CI | Test Macro-F1 (%) | 95% CI |
+|---|---:|---:|---:|---:|
+| Baseline FP32 | 93.02 ± 0.49 | [92.41, 93.62] | 92.71 ± 0.53 | [92.05, 93.37] |
+| Structured pruning before retraining | 16.91 ± 4.83 | [10.91, 22.90] | 9.74 ± 5.45 | [2.97, 16.51] |
+| Compact From Scratch (FP32) | 90.81 ± 0.84 | [89.77, 91.86] | 90.37 ± 0.89 | [89.26, 91.48] |
+| Retrain (CE only) | 92.77 ± 0.45 | [92.21, 93.33] | 92.45 ± 0.50 | [91.83, 93.07] |
+| Retrain (CE + KD) | 92.23 ± 0.33 | [91.82, 92.64] | 91.91 ± 0.38 | [91.44, 92.38] |
+| PTQ INT8 (MinMax) | 92.06 ± 0.64 | [91.27, 92.85] | 91.74 ± 0.67 | [90.92, 92.57] |
+| PTQ INT8 (Percentile) | 92.09 ± 0.46 | [91.51, 92.67] | 91.77 ± 0.49 | [91.16, 92.39] |
+| QAT INT8 | 92.56 ± 0.46 | [91.99, 93.13] | 92.24 ± 0.49 | [91.63, 92.85] |
+
+![EuroSAT test accuracy and Macro-F1 with confidence intervals, footprint and training time](assets/ablation_eurosat.png)
+
+**Distillation reduced accuracy on all five seeds.** With `alpha=0.5`, `T=4.0` and eight recovery epochs, the paired accuracy difference (CE + KD minus CE only) was **−0.54 ± 0.25 pp** (*p* = 0.0080). Relative to Compact From Scratch, pruning with CE-only retraining gained **+1.96 pp** (*p* = 0.0089) and QAT INT8 gained **+1.74 pp** (*p* = 0.0192). These historical probabilities are unadjusted. Training budgets differed across those arms. The QAT–baseline comparison was inconclusive.
+
+<details>
+<summary>All seven paired accuracy comparisons</summary>
+
+Differences are candidate minus reference in percentage points (pp). The paired *t* tests are two-sided and unadjusted. No Wilcoxon signed-rank test reached *p* < 0.05. These comparisons describe variation across five training seeds on one split.
+
+| Candidate − reference | Mean ± SD (pp) | 95% paired CI (pp) | Paired *t* p | Wilcoxon p |
+|---|---:|---:|---:|---:|
+| CE + KD − CE only | −0.54 ± 0.25 | [−0.84, −0.23] | 0.0080 | 0.0625 |
+| CE + KD − Compact From Scratch | +1.42 ± 0.80 | [+0.42, +2.42] | 0.0170 | 0.0625 |
+| CE only − Compact From Scratch | +1.96 ± 0.92 | [+0.81, +3.10] | 0.0089 | 0.0625 |
+| QAT INT8 − Percentile PTQ | +0.47 ± 0.24 | [+0.17, +0.77] | 0.0120 | 0.0625 |
+| Percentile PTQ − MinMax PTQ | +0.03 ± 0.23 | [−0.26, +0.32] | 0.7899 | 1.0000 |
+| QAT INT8 − Baseline FP32 | −0.46 ± 0.52 | [−1.10, +0.18] | 0.1170 | 0.0625 |
+| QAT INT8 − Compact From Scratch | +1.74 ± 1.03 | [+0.47, +3.02] | 0.0192 | 0.0625 |
+
+</details>
+
+#### EuroSAT radiometric robustness
+
+The five-seed robustness study used the first 1,000 held-out images for both clean and perturbed scores. Each of six perturbations had three severity levels. Retention measures how much of each model’s clean Macro-F1 it retained, averaged across seeds and the 18 perturbed conditions.
+
+| Model | Clean Macro-F1 (%) | Mean perturbed Macro-F1 (%) | Mean retention (%) |
+|---|---:|---:|---:|
+| FP32 Base | 93.17 ± 0.49 | 47.99 | 51.50 |
+| Retrained (CE + KD) | 92.26 ± 0.27 | 48.75 | 52.84 |
+| INT8 QAT (PyTorch) | 92.55 ± 0.61 | 48.64 | 52.56 |
+| ONNX FP16 (ORT) | 92.30 ± 0.30 | 48.78 | 52.84 |
+| ONNX INT8 QDQ (ORT) | 92.57 ± 0.56 | 48.65 | 52.56 |
+
+![EuroSAT Macro-F1 across six radiometric perturbations and three severities per family](assets/robustness_eurosat.png)
+
+**PyTorch INT8 QAT and ONNX INT8 QDQ tracked closely** in aggregate. Both retained 52.56% of clean Macro-F1 to two decimals. The largest gap in mean Macro-F1 was 0.1036 pp at 1% hot pixels. Individual predictions can still differ. Radiometric noise at σ = 0.10 caused the largest drop, leaving both INT8 models at 6.17% Macro-F1.
+
+The [benchmark protocol](BENCHMARK_PROTOCOL.md#eurosat-validation-results) lists historical selections and training costs. The [seed-42 validation replay](INTEGRITY_GATES.md) found one FP16 disagreement in 2,700 images and a maximum absolute error of 0.09256. The research cap is now 0.10.
+
+### Physical hardware validation
+
+The [ESP32-C3 SuperMini campaign](C3_USB_QUALIFICATION.md#verified-campaign) passed strict replay for one synthetic INT8 model. All 40 validation predictions matched host LiteRT. The application used 236,864 bytes of Flash and 100,314 bytes of SRAM under the campaign contract. P95 inference was **5.048 ms** over 100 timed invocations. The stationary recording verifies streaming and replay agreement. It cannot establish recognition accuracy. See the [deployment checklists](DEPLOYMENT_GUIDE.md) for outstanding targets.
+
+## v0.8.0 Host Verification Reference (Seed 42)
+
+**Migrating from earlier releases (`< v0.8.0`)**: Start a fresh run with all stages enabled; older checkpoints lack stage provenance metadata even though checkpoint geometry remains `schema_version: "1.0"`.
+
+- **ESP32.** The INT8 graph applies explicit zero padding before VALID convolutions to preserve PyTorch sample alignment. `benchmark_report.json` includes `litert_verification` with accuracy, macro-F1, paired logit errors and prediction changes when LiteRT is installed.
+- **Vision.** `model_int8_qdq.onnx` follows eager activation boundaries through clipping and pooling. With `export_tensorrt_qdq: true`, Stage 4 also checks a signed symmetric `model_int8_trt_qdq.onnx` candidate in ORT. Validate engine construction and accuracy on the intended TensorRT target before deployment.
+- **Quantization.** FBGEMM, x86, and oneDNN use the reduced weight range `[-64, 63]` (seven effective bits in INT8 storage) to avoid saturation in pairwise products; QNNPACK uses `[-127, 127]`.
+
+| Test split | Runtime | Accuracy | Macro-F1 | Agreement |
+| --- | --- | ---: | ---: | ---: |
+| UCI-HAR (2,047 windows) | QNNPACK | 89.06% | 89.81% | Reference |
+| UCI-HAR (2,047 windows) | LiteRT 2.4.1 | 88.96% | 89.72% | 99.80% |
+| EuroSAT (4,050 images) | FBGEMM | 94.02% | 93.80% | Reference |
+| EuroSAT (4,050 images) | ORT 1.32.0 affine QDQ | 93.93% | 93.70% | 99.90% |
+
+<details>
+<summary>Historical benchmarks through v0.7.0 (earlier export and calibration settings)</summary>
+
+## Real-World Benchmark (UCI-HAR, Subject-Wise Split)
+
+> Historical standard-profile evidence. The former subject-wise split differed from the research holdout. Do not compare these results as if they shared the current test partition.
+
+Measured end-to-end compression on the public **UCI HAR Dataset** (`10,299` windows across `30` subjects, `6` body accel/gyro channels, `T = 128` @ `50 Hz`, `6` activity classes: `walking`, `walking_upstairs`, `walking_downstairs`, `sitting`, `standing`, `laying`) using `configs/imu_esp32_uci_har.yaml` (`seed = 42`):
+
+- **Strict Subject-Wise Isolation**: `19` subjects (`6,445` windows) for training, `3` subjects (`1,088` windows) for validation, `2` subjects (`719` windows) for PTQ calibration, and `6` unseen subjects (`2,047` windows) for test evaluation, with per-channel z-score statistics fit strictly on the training split.
+- **Reproducibility**:
+
+```bash
+.venv/bin/python scripts/download_uci_har.py
+.venv/bin/python run_pipeline.py --config configs/imu_esp32_uci_har.yaml
+```
+
+| Stage          | Channels     |   Params |    MACs | Disk/Flash (KB)             | Peak SRAM (KB) | Test Acc (%) | Macro-F1 (%) |
+|----------------|--------------|----------|---------|-----------------------------|----------------|--------------|--------------|
+| FP32 Base      | [32, 64, 96] |   30,982 | 709,184 | 131.84 (base_fp32.pth)      |          16.00 |        90.82 |        91.54 |
+| Pruned         | [16, 32, 48] |    8,326 | 198,944 | 40.85 (pruned_model.pth)    |           8.00 |        25.11 |        12.78 |
+| Retrained      | [16, 32, 48] |    8,326 | 198,944 | 42.68 (retrained_model.pth) |           8.00 |        90.08 |        90.65 |
+| INT8 Quantized | [16, 32, 48] |    8,326 | 198,944 | 10.74 (model_int8.tflite)   |           2.00 |        89.64 |        90.26 |
+
+- **LiteRT (`ai-edge-litert`) INT8 Parity**: Direct execution of the exported `model_int8.tflite` (`10.74 KB` / `11,000` bytes, `model_data.{h,cc}`) over all `2,047` unseen-subject test windows achieves **89.15% Test Accuracy** and **89.75% Macro-F1**, with **93.50% top-1 prediction agreement** against PyTorch eager INT8 (`quantized_qat.pth`).
+- Physical channel pruning from `[32, 64, 96]` to `[16, 32, 48]` cut parameters by **73.1%** and MACs by **71.9%**. The INT8 FlatBuffer occupied **10.74 KiB** and the adjacent-buffer estimate was **2.00 KiB**. Complete firmware Flash and runtime arena usage require separate measurements.
+
+### Ablation Study Table (UCI-HAR, Subject-Wise Split)
+
+Controlled 3-seed (`42, 123, 999`) ablation sharing identical Stage 0 baseline and Stage 1 50%-pruned checkpoints (`[16, 32, 48]`, `mean ± std` across seeds):
+
+The original three-seed command predates registration. For new runs use the [prospective protocol](BENCHMARK_PROTOCOL.md#register-before-execution).
+
+| Configuration | Params | MACs | Flash (KB) | Peak SRAM (KB) | Accuracy (%) | Macro-F1 (%) | Δ Accuracy vs. Baseline |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline FP32 | 30,982 | 709,184 | 131.84 | 16.00 | 91.21 ± 0.42 | 91.91 ± 0.39 | 0.00% |
+| + Structured Pruning | 8,326 | 198,944 | 40.87 ± 0.03 | 8.00 | 33.58 ± 6.92 | 21.13 ± 6.65 | -57.63 ± 6.52% |
+| + Retrain (CE only, KD disabled) | 8,326 | 198,944 | 42.68 | 8.00 | 89.77 ± 0.61 | 90.46 ± 0.54 | -1.43 ± 0.20% |
+| + Retrain (CE + KD) | 8,326 | 198,944 | 42.68 | 8.00 | 89.61 ± 0.36 | 90.30 ± 0.25 | -1.60 ± 0.51% |
+| + PTQ INT8 (MinMax) | 8,326 | 198,944 | 10.74 | 2.00 | 87.72 ± 1.19 | 88.38 ± 1.16 | -3.48 ± 0.86% |
+| + PTQ INT8 (Histogram) | 8,326 | 198,944 | 10.74 | 2.00 | 87.93 ± 1.25 | 88.57 ± 1.21 | -3.27 ± 0.88% |
+| + QAT INT8 | 8,326 | 198,944 | 10.74 | 2.00 | 89.12 ± 1.36 | 89.81 ± 1.25 | -2.08 ± 1.10% |
+
+- **3-Seed LiteRT (`.tflite` INT8) Verification (`2,047` test samples, `[1, 1, 128, 6]` `int8`)**: Seed `42` (`90.62%` Acc, `91.19%` Macro-F1, `93.75%` PyTorch INT8 agreement), Seed `123` (`87.25%` Acc, `88.01%` Macro-F1, `93.84%` agreement), Seed `999` (`89.50%` Acc, `90.13%` Macro-F1, `93.50%` agreement).
+- **Ablation Takeaways**: Retraining recovers `+56.19` pp (CE-only) / `+56.03` pp (CE+KD, cutting cross-seed σ from `0.61` to `0.36`) after 50% channel pruning, Histogram PTQ outperforms MinMax by `+0.21` pp without QAT, and INT8 QAT recovers `+1.19` pp over Histogram PTQ back to `89.12 ± 1.36%` (`-2.08%` vs. FP32 baseline).
+
+## Synthetic Compression Stress-Test (Pareto Frontier)
+
+![Pareto Frontier](assets/pareto_frontier.png)
+
+Automated **synthetic** 6-axis IMU (`5` classes with injected transient MEMS spikes) sweep across structured pruning ratios `0.50 -> 0.85` (`round_to=2`, `min_channels=4` floor guard) on `configs/imu_esp32.yaml`, reusing `base_fp32.pth` and executing Stages 1 → 2 (KD) → 3 (PTQ + INT8 QAT) → 4 (Export):
+
+| Prune Ratio    | Channels     |   Params |    MACs | Flash (KB)      | Peak SRAM (KB)   |   Pruned Acc (%) | Retrained FP32 (%)   | INT8 QAT (%)   |
+|----------------|--------------|----------|---------|-----------------|------------------|------------------|----------------------|----------------|
+| 0% (FP32 Base) | [32, 64, 96] |   30,885 | 709,088 | 131.46 (.pth)   | 16.00 (FP32)     |            99.50 | —                    | —              |
+| 50%            | [16, 32, 48] |    8,277 | 198,896 | 10.66 (.tflite) | 2.00 (INT8)      |            39.83 | 99.67                | 99.83          |
+| 70%            | [8, 18, 28]  |    2,821 |  68,876 | 5.24 (.tflite)  | 1.25 (INT8)      |            39.67 | 99.17                | 99.33          |
+| 80%            | [6, 12, 18]  |    1,427 |  38,106 | 3.85 (.tflite)  | 1.12 (INT8)      |            32.33 | 99.00                | 99.17          |
+| 85%            | [4, 8, 14]   |      791 |  21,318 | 3.21 (.tflite)  | 1.00 (INT8)      |            40.00 | 98.67                | 99.17          |
+
+**Key Takeaways:**
+- **Resilience past 85% channel pruning**: Knowledge Distillation recovery plus STE INT8 QAT sustains **99.17% test accuracy** down to `[4, 8, 14]` (`791` params, `-97.4%`), cutting compute **33.3×** (`709,088 -> 21,318` MACs) with only `-0.33%` accuracy delta from the FP32 baseline (`99.50%`).
+- **ESP32 MCU headroom**: The 85%-pruned INT8 `.tflite` model occupies **3.21 KB** of Flash (`1.25%` of the 256 KB budget) and **1.00 KB** of peak activation SRAM (`1.56%` of the 64 KB TFLM arena cap).
+
+## Edge GPU / SBC Benchmark (`gpu_sbc_v1`)
+
+End-to-end 2D `(3, 32, 32)` RGB classification (10 synthetic classes with hot-pixel outlier spikes) using `configs/gpu_sbc.yaml` (`target_ratio=0.50`, `round_to=4`, `min_channels=8`, `fbgemm` + `percentile` observer, static `(1, 3, 32, 32)` ONNX exports):
+
+| Stage               | Channels      |   Params | Disk Size (KB / MB)                        |      MACs |   Peak Mem (KB) |   Test Acc (%) | Latency (ms)            |
+|---------------------|---------------|----------|--------------------------------------------|-----------|-----------------|----------------|-------------------------|
+| FP32 Base           | [32, 64, 128] |   94,762 | 380.59 KB / 0.372 MB (base_fp32.pth)       | 2,581,760 |              48 |          99.33 | 0.535 (pytorch_cpu)     |
+| Pruned              | [16, 32, 64]  |   24,346 | 103.54 KB / 0.101 MB (pruned_model.pth)    |   701,056 |              28 |          29.33 | 0.500 (pytorch_cpu)     |
+| Retrained           | [16, 32, 64]  |   24,346 | 104.93 KB / 0.102 MB (retrained_model.pth) |   701,056 |              28 |          99.5  | 0.565 (pytorch_cpu)     |
+| INT8 Quantized      | [16, 32, 64]  |   24,346 | 130.46 KB / 0.127 MB (quantized_qat.pth)   |   701,056 |               7 |          99    | 0.491 (pytorch_cpu)     |
+| ONNX FP32 (ORT)     | [16, 32, 64]  |   24,346 | 97.23 KB / 0.095 MB (model_fp32.onnx)      |   701,056 |              28 |          99.5  | 0.049 (onnxruntime_cpu) |
+| ONNX FP16 (ORT)     | [16, 32, 64]  |   24,346 | 49.88 KB / 0.049 MB (model_fp16.onnx)      |   701,056 |              14 |          99.5  | 0.075 (onnxruntime_cpu) |
+| ONNX INT8 QDQ (ORT) | [16, 32, 64]  |   24,346 | 100.91 KB / 0.099 MB (model_int8_qdq.onnx) |   701,056 |               7 |          99.5  | 0.107 (onnxruntime_cpu) |
+
+**Key Takeaways:**
+- **Physical 2D compression with zero accuracy loss**: DepGraph structured pruning + Knowledge Distillation shrinks `EdgeVisionNet` from `94,762` to `24,346` params (`-74.3%`) and `2,581,760` to `701,056` MACs (`-72.8%`) while holding `99.50%` test accuracy across FP32, FP16, and INT8 QDQ ONNX graphs (`+0.17%` vs. `99.33%` base).
+- **Outlier-resilient calibration & compact ORT runtime**: Percentile activation calibration avoids a `5.72×` scale inflation from hot-pixel outliers (`minmax` `S=0.1094` vs. `percentile` `S=0.0191`), `model_fp16.onnx` compresses disk size to `49.88 KB` (`0.049 MB`), and `ONNX INT8 QDQ` lowers peak activation memory to `7.00 KB` with zero folded `BatchNormalization` nodes (`ort_max_abs_diff = 0.0`).
+
+## Real-World Vision Benchmark (EuroSAT RGB, 64×64 Stratified Split)
+
+> Historical standard-profile evidence. The original stratifier lacked the current duplicate isolation checks. Neither the old nor the current JPEG split establishes geographic independence.
+
+Measured end-to-end 2D compression on the public **EuroSAT RGB** Sentinel-2 satellite dataset (`27,000` `(3, 64, 64)` images across `10` land-use classes, packed from Zenodo `EuroSAT_RGB.zip` with verified `MD5` / `SHA-256` checksums) using `configs/gpu_sbc_eurosat.yaml` (`seed = 42`, `target_ratio = 0.50`, `round_to = 4`, `min_channels = 8`, `fbgemm` + `percentile` observer, static `(1, 3, 64, 64)` ONNX exports):
+
+- **Historical stratified split**: `18,900` images for training, `2,700` for validation, `1,350` for PTQ calibration, and `4,050` unseen images for test evaluation, with per-channel RGB standardization fit strictly on the training split.
+- **Reproducibility**:
+
+```bash
+.venv/bin/python scripts/download_eurosat.py
+.venv/bin/python run_pipeline.py --config configs/gpu_sbc_eurosat.yaml
+```
+
+| Stage               | Channels           |   Params | Disk Size (KB / MB)                        |       MACs |   Peak Mem (KB) |   Test Acc (%) |   Macro-F1 (%) | Latency (ms)            |
+|---------------------|--------------------|----------|--------------------------------------------|------------|-----------------|----------------|----------------|-------------------------|
+| FP32 Base           | [32, 64, 128, 256] |  391,466 | 1542.96 KB / 1.507 MB (base_fp32.pth)      | 15,043,072 |             192 |          94.12 |          93.89 | 1.290 (pytorch_cpu)     |
+| Pruned              | [16, 32, 64, 128]  |   98,970 | 397.80 KB / 0.389 MB (pruned_model.pth)    |  3,982,592 |             112 |          18.79 |          10.08 | 0.804 (pytorch_cpu)     |
+| Retrained           | [16, 32, 64, 128]  |   98,970 | 399.02 KB / 0.390 MB (retrained_model.pth) |  3,982,592 |             112 |          93.26 |          93.04 | 0.812 (pytorch_cpu)     |
+| INT8 Quantized      | [16, 32, 64, 128]  |   98,970 | 496.41 KB / 0.485 MB (quantized_qat.pth)   |  3,982,592 |              28 |          92.69 |          92.47 | 0.688 (pytorch_cpu)     |
+| ONNX FP32 (ORT)     | [16, 32, 64, 128]  |   98,970 | 388.92 KB / 0.380 MB (model_fp32.onnx)     |  3,982,592 |             112 |          93.26 |          93.04 | 0.090 (onnxruntime_cpu) |
+| ONNX FP16 (ORT)     | [16, 32, 64, 128]  |   98,970 | 196.07 KB / 0.192 MB (model_fp16.onnx)     |  3,982,592 |              56 |          93.23 |          93.02 | 0.158 (onnxruntime_cpu) |
+| ONNX INT8 QDQ (ORT) | [16, 32, 64, 128]  |   98,970 | 393.47 KB / 0.384 MB (model_int8_qdq.onnx) |  3,982,592 |              28 |          93.53 |          93.29 | 0.288 (onnxruntime_cpu) |
+
+**Key Takeaways:**
+- **Real-world 2D compression with `< 0.6%` accuracy loss**: DepGraph 50% channel pruning (`[32, 64, 128, 256] -> [16, 32, 64, 128]`) + KD recovery + INT8 QAT reduces parameters by **74.7%** (`391,466 -> 98,970`), MACs by **73.5%** (`15,043,072 -> 3,982,592`), and peak activation memory by **85.4%** (`192.00 KB -> 28.00 KB`) while reaching **93.53% Test Accuracy** (**93.29% Macro-F1**) on `ONNX INT8 QDQ (ORT)` across `4,050` unseen stratified test images (`-0.59%` vs. `94.12%` FP32 Base).
+- **Percentile calibration & ONNX Runtime parity**: Percentile PTQ outperforms MinMax PTQ before QAT (**92.30%** vs. **91.53%**, avoiding a `1.19×` input scale inflation from outlier bright pixels: `minmax` `S=0.0313` vs. `percentile` `S=0.0263`). All static `(1, 3, 64, 64)` ONNX exports pass `onnx.checker` with zero `BatchNormalization` nodes (`ort_max_abs_diff = 0.0` INT8 QDQ, `2.86e-6` FP32, `6.33e-3` FP16), with `model_fp16.onnx` cutting artifact disk size by **87.3%** (`196.07 KB` vs. `1542.96 KB` `base_fp32.pth`).
+
+</details>

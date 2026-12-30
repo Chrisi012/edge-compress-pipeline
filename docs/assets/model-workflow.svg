@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="164" viewBox="0 0 840 164" role="img" aria-labelledby="title">
+  <title id="title">Choose a built-in model to compress or an external model to check</title>
+  <rect width="840" height="164" rx="16" fill="#101d30"/>
+  <g fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#66e3c2">
+      <path d="M25 47h7l5-12 8 24 6-16 4 4h6"/>
+      <path d="M227 47h42m-7-7 7 7-7 7m270-7h42m-7-7 7 7-7 7"/>
+      <path d="M613 32h19l9 9v21h-28z M632 32v10h9m-21 7h14m-14 6h9"/>
+    </g>
+    <g stroke="#82c7ff">
+      <path d="M30 102h19l9 9v21H30z M49 102v10h9m-21 7h14m-14 6h9"/>
+      <path d="M227 117h42m-7-7 7 7-7 7m270-7h42m-7-7 7 7-7 7"/>
+      <rect x="614" y="104" width="26" height="26" rx="4"/>
+      <path d="M622 112h10v10h-10z M620 99v5m7-5v5m7-5v5m-14 26v5m7-5v5m7-5v5m6-25h5m-5 7h5m-5 7h5m-36-14h5m-5 7h5m-5 7h5"/>
+    </g>
+  </g>
+  <rect x="289" y="22" width="224" height="50" rx="10" fill="#18443f"/>
+  <rect x="289" y="92" width="224" height="50" rx="10" fill="#193b60"/>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="600" fill="#f3f7ff">
+    <text x="76" y="53">Built-in model</text>
+    <text x="76" y="123">INT8 TFLite</text>
+    <text x="401" y="53" text-anchor="middle" fill="#89f3d9">Shrink and compare</text>
+    <text x="401" y="123" text-anchor="middle" fill="#a5d7ff">Check and generate</text>
+    <text x="657" y="53">TFLite or ONNX</text>
+    <text x="657" y="123">ESP32-C3 project</text>
+  </g>
+</svg>

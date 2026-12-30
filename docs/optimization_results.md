@@ -47,7 +47,7 @@ The EuroSAT result supports further testing of per-channel QAT and export. The U
 
 The runs used seed 42, existing provenance-checked FP32 baselines, the shipped split and training-order settings, CPU PyTorch 2.16.0, LiteRT 2.4.1 and ONNX Runtime 1.32.0 under Linux. UCI-HAR used two CPU threads and EuroSAT used four. A fresh baseline may yield a different checkpoint. This is a finite, single-seed comparison. The test set had no role in ranking.
 
-After preparing the datasets as described in the [quickstart](../README.md#quickstart), run the following commands. Retain each sweep directory when exporting measurements.
+After preparing the datasets as described in the [quickstart](TECHNICAL_REFERENCE.md#quickstart), run the following commands. Retain each sweep directory when exporting measurements.
 
 ```bash
 python -m eval.pareto_sweep --config configs/imu_esp32_uci_har.yaml --ratios .50 .70 .80 .85
