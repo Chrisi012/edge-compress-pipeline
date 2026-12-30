@@ -63,7 +63,21 @@ Check `artifacts/c3-diagnostic/preflight.json` for estimated memory use. Save th
 This project limits the application binary to **256 KiB** on both ESP32 targets. A successful build still needs a device test to confirm memory use and predictions.
 
 ## Documentation
+### Physical hardware validation
 
+<img src="docs/assets/esp32c3-test-setup.jpeg" width="480" alt="ESP32-C3 SuperMini with MPU6050 sensor">
+
+ESP32-C3 SuperMini with an MPU6050 motion sensor.
+
+| Measurement | Result |
+|---|---:|
+| P95 inference latency | 5.048 ms |
+| Validation prediction agreement | 40/40 |
+| Firmware size | 231.3 KiB |
+
+Results apply to the qualified synthetic IMU application.
+
+[Full qualification report](docs/C3_USB_QUALIFICATION.md)
 - **Check a model** · [TFLite inspection](docs/TFLITE_INSPECTION.md) · [Memory estimates](docs/TFLITE_PREFLIGHT.md)
 - **Deploy** · [ESP32 and Jetson guide](docs/DEPLOYMENT_GUIDE.md) · [Technical reference](docs/TECHNICAL_REFERENCE.md)
 - **Explore the evidence** · [Historical results](docs/HISTORICAL_RESULTS.md) · [Methods](docs/METHODOLOGY.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md) · [Audit history](docs/AUDIT_TRACEABILITY_v1.0.0-rc1.md)
