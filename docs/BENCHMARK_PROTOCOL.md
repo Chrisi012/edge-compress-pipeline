@@ -58,7 +58,7 @@ For each of the 5 training seeds (`[42, 123, 456, 789, 999]`), data splits remai
 
 ### EuroSAT validation results
 
-The [five-seed study](../README.md#eurosat-rgb-five-seed-results) used a fixed split with 18,900 train, 2,700 validation, 1,350 calibration and 4,050 test images. The audit found zero exact duplicates and two near-duplicate pairs. Both pairs stayed intact, with zero groups shared across splits. All five historical selections passed the original file and activation checks. Physical resource compliance remains unverified.
+The [five-seed study](HISTORICAL_RESULTS.md#eurosat-rgb-five-seed-results) used a fixed split with 18,900 train, 2,700 validation, 1,350 calibration and 4,050 test images. The audit found zero exact duplicates and two near-duplicate pairs. Both pairs stayed intact, with zero groups shared across splits. All five historical selections passed the original file and activation checks. Physical resource compliance remains unverified.
 
 | Training seed | Validation winner | Val Macro-F1 (%) | Test accuracy (%) | Test Macro-F1 (%) | KD − CE accuracy (pp) |
 |---|---|---:|---:|---:|---:|

@@ -42,7 +42,7 @@ The [new protocol](BENCHMARK_PROTOCOL.md#prospective-analysis-and-evidence) appl
 
 ### EuroSAT evidence for RC1
 
-The [eight-arm RTX 3050 study](../README.md#eurosat-rgb-five-seed-results) used split seed 42 for all five training seeds. The local reports under `artifacts/gpu_sbc_eurosat_research_v1/` provide the following evidence.
+The [eight-arm RTX 3050 study](HISTORICAL_RESULTS.md#eurosat-rgb-five-seed-results) used split seed 42 for all five training seeds. The local reports under `artifacts/gpu_sbc_eurosat_research_v1/` provide the following evidence.
 
 | Evidence | Finding |
 |---|---|

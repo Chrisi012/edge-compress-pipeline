@@ -23,7 +23,7 @@ Both [profiles](../deployment/tflm_profiles.py) use ESP-IDF 5.3.2, esp-tflite-mi
 
 | Target | Build assumption | INT8 Conv2D transient scratch |
 |---|---|---|
-| [esp32](../examples/esp32_imu/locks/esp32.lock) | Xtensa, optimized ESP-NN with MAC16 | Unknown. Dispatch depends on window geometry, including stride and padding outside inspection schema 1.0. [MAC16 numerical parity remains unresolved](../README.md#v100-support-matrix). |
+| [esp32](../examples/esp32_imu/locks/esp32.lock) | Xtensa, optimized ESP-NN with MAC16 | Unknown. Dispatch depends on window geometry, including stride and padding outside inspection schema 1.0. [MAC16 numerical parity remains unresolved](TECHNICAL_REFERENCE.md#v100-support-matrix). |
 | [esp32c3](../examples/esp32_imu/locks/esp32c3.lock) | RISC-V, optimized generic kernel | Estimated 0 bytes for this kernel only. ESP-NN 1.6.0 returns zero in `esp_nn_get_conv_scratch_size_opt`. |
 
 **Three separate checks.** Structural status comes from the inspector. Runtime `signature_match` checks the reviewed subset of operator versions, operand types, shapes and quantization grids. TFLM looks up builtins by code. The version policy is a conservative preflight filter. Resolver registration checks the five names in [main.cpp](../examples/esp32_imu/main/main.cpp) independently.
