@@ -38,17 +38,17 @@ Set up an empty directory outside the kit. Enter the independently recorded devi
 ```powershell
 $attempt = Join-Path $HOME ("byom-" + $fixture + "-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $attempt
-$device = Read-Host "Expected device MAC (12 hex)"
-$boot = Read-Host "Boot (16 hex)"
+$device = (Read-Host "Expected device MAC (12 hex)").Trim().ToLowerInvariant()
+$boot = (Read-Host "Boot (16 hex)").Trim().ToLowerInvariant()
 python -B "$project/replay.py" $build prepare $device $boot "$attempt/plan.json"
 ```
 
 Record the printed plan SHA-256 independently **before** sending anything. Start **raw received bytes only** logging at a line boundary while beacons repeat. Log to `capture.bin` in the attempt directory. Include at least one full beacon and exclude ROM startup text. Paste just the 49-character line beginning with `Q` as one burst, with no newline, within five seconds of the first character. Keep the port open. Save through the newline after the tagged `END` in `capture.bin` in the attempt directory. Stop logging. Preserve the plan and raw capture immediately and record the capture SHA-256 separately.
 
 ```powershell
-Get-FileHash "$attempt/capture.bin"
-$planPin = Read-Host "Recorded plan SHA-256"
-$rawPin = Read-Host "Recorded capture SHA-256"
+(Get-FileHash "$attempt/capture.bin").Hash.ToLowerInvariant()
+$planPin = (Read-Host "Recorded plan SHA-256").Trim().ToLowerInvariant()
+$rawPin = (Read-Host "Recorded capture SHA-256").Trim().ToLowerInvariant()
 $result = python -B "$project/replay.py" $build verify "$attempt/plan.json" $planPin "$attempt/capture.bin" $rawPin
 if ($LASTEXITCODE) { throw "Reject attempt and retain evidence" }
 $result | Set-Content -Encoding utf8 "$attempt/replay.json"
