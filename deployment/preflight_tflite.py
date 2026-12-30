@@ -176,10 +176,22 @@ def _resources(inspection, profile, support, identity, allowances):
     return resources, checks
 
 
-def preflight(data: bytes, target: str, *, estimates=None):
+def preflight(data: bytes, target: str, *, estimates=None, diagnostic_resolver=None):
     """Bind the inspection and all estimates to a single immutable model snapshot."""
     profile = target_profile(target)
     inspection = inspect_tflite(data)
+    if diagnostic_resolver is not None:
+        # A standalone diagnostic has its own registrations. Never broaden
+        # the reviewed signatures or change the existing IMU resolver policy.
+        used = {op["name"] for g in inspection.get("subgraphs", []) for op in g["operators"]}
+        if (
+            target != "esp32c3"
+            or not used
+            or sorted(used) != diagnostic_resolver
+            or not used <= profile["operator_versions"].keys()
+        ):
+            raise ValueError("Invalid diagnostic resolver")
+        profile.update(resolver=diagnostic_resolver, resolver_scope="standalone_diagnostic")
     identity = dict(
         model_sha256=inspection["sha256"],
         inspection_sha256=inspection["report_sha256"],
