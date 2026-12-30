@@ -432,6 +432,14 @@ python -m deployment.inspect_tflite external.tflite --output inspection.json
 
 The versioned JSON describes graph connectivity, tensor shapes and types, quantization, operator versions, file size and SHA-256. The initial profile covers static INT8 graphs with one input and one output. Inspection never executes the model or establishes hardware feasibility.
 
+For an [ESP32 or ESP32-C3 preflight](docs/TFLITE_PREFLIGHT.md), select a target to check the pinned runtime signatures, firmware resolver and estimated resource budgets.
+
+```bash
+python -m deployment.preflight_tflite external.tflite --target esp32c3 -o preflight.json
+```
+
+An incomplete budget returns `unverified` (exit 4). Even a complete estimate requires a separate build and physical qualification.
+
 ## End-to-End ESP32 Deployment
 
 For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-compile C++17 firmware files under `artifacts/<experiment_name>/`:
