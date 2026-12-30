@@ -8,6 +8,9 @@
 
 #include "compare.h"
 #include "model_data.h"
+#if BYOM_QUALIFICATION
+#include "qualification.h"
+#endif
 
 namespace {
 alignas(16) uint8_t arena[kArenaBytes];
@@ -39,21 +42,35 @@ const char* Diagnose() {
   const auto* output = interpreter.output(0);
   if (!Matches(input, kInputShape, kInputBytes, kInputScale, kInputZero) ||
       !Matches(output, kOutputShape, kOutputBytes, kOutputScale, kOutputZero)) return "metadata";
+#if BYOM_QUALIFICATION
+  if (!Arm(digest)) return "session";
+#else
   std::printf("BYOM_BEGIN model=%s vectors=%zu arena_used=%zu\n",
               kModelSha, kVectors, interpreter.arena_used_bytes());
+#endif
   const auto* inputs = reinterpret_cast<const int8_t*>(kPayload + kModelBytes);
   const auto* expected = inputs + kVectors * kInputBytes;
   bool passed = true;
   for (size_t i = 0; i < kVectors; ++i) {
     std::memcpy(input->data.int8, inputs + i * kInputBytes, kInputBytes);
+#if BYOM_QUALIFICATION
+    if (!InputHash(input->data.int8, digest)) return "input";
+#endif
     if (interpreter.Invoke() != kTfLiteOk) return "invoke";
     if (!Matches(output, kOutputShape, kOutputBytes, kOutputScale, kOutputZero)) return "output";
     const auto result = Compare(output->data.int8, expected + i * kOutputBytes, kOutputBytes);
     const bool ok = result.max_error <= kTolerance && (!kCheckWinner || result.winner_matches);
+#if BYOM_QUALIFICATION
+    if (!Vector(i, digest, output->data.int8)) return "vector";
+#else
     std::printf("BYOM_VECTOR index=%zu elements=%zu changed=%zu max_int8_diff=%d pass=%d\n",
                 i, kOutputBytes, result.changed, result.max_error, int(ok));
+#endif
     passed &= ok;
   }
+#if BYOM_QUALIFICATION
+  if (passed && !Benchmark(interpreter, input, inputs)) return "benchmark";
+#endif
   return passed ? nullptr : "parity";
 }
 }  // namespace
@@ -61,5 +78,9 @@ const char* Diagnose() {
 extern "C" void app_main() {
   const char* failure = Diagnose();
   if (failure) std::printf("BYOM_FAIL stage=%s\n", failure);
+#if BYOM_QUALIFICATION
+  else Finish();
+#else
   else std::printf("BYOM_PASS vectors=%zu elements=%zu\n", kVectors, kVectors * kOutputBytes);
+#endif
 }
