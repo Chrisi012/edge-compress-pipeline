@@ -440,6 +440,15 @@ python -m deployment.preflight_tflite external.tflite --target esp32c3 -o prefli
 
 An incomplete budget returns `unverified` (exit 4). Even a complete estimate requires a separate build and physical qualification.
 
+To [generate a standalone ESP32-C3 diagnostic project](docs/TFLITE_FIRMWARE.md), supply representative inputs already quantized to the external model's INT8 grid. Generation uses the pinned Linux LiteRT runtime.
+
+```bash
+python -m deployment.generate_tflite_firmware external.tflite \
+  --inputs vectors.npy --output artifacts/c3-diagnostic
+```
+
+The command prints the project manifest SHA-256. The separate offline build checks the linked application against the 256 KiB cap. Neither step establishes device parity.
+
 ## End-to-End ESP32 Deployment
 
 For `target: esp32`, Stage 4 (`stages/4_export_edge.py`) emits four ready-to-compile C++17 firmware files under `artifacts/<experiment_name>/`:

@@ -82,6 +82,16 @@ jobs:
           python artifacts/esp/inference.py
       - name: Full suite including scientific and deployment regressions
         run: python -m pytest -v -W "error:must run observer:UserWarning"
+      - name: Generate standalone C3 diagnostics from independent INT8 fixtures
+        if: runner.os == 'Linux'
+        run: python -m tests.byom_fixtures artifacts/byom
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: byom-c3-fixtures
+          path: artifacts/byom/
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify isolated ModelOpt CPU export and ORT bias arithmetic
         if: runner.os == 'Linux'
         run: |
@@ -96,6 +106,41 @@ jobs:
         with:
           name: imu-deployment
           path: artifacts/esp/
+          if-no-files-found: error
+          retention-days: 7
+
+  byom-cross-compile:
+    name: BYOM C3 diagnostic (${{ matrix.fixture }})
+    needs: python
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [mlp, cnn]
+    env:
+      IDF_IMAGE: espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: byom-c3-fixtures
+      - name: Cross-build and verify linked payload and application cap
+        working-directory: ${{ matrix.fixture }}/project
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project "$IDF_IMAGE" \
+            bash build.sh "$(cat ../manifest.sha256)"
+          python3 verify.py "$(cat ../manifest.sha256)" --check "$(sha256sum build/build-report.json | cut -d' ' -f1)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: byom-c3-${{ matrix.fixture }}-build
+          path: |
+            ${{ matrix.fixture }}/project/build/build-report.json
+            ${{ matrix.fixture }}/project/build/byom.bin
+            ${{ matrix.fixture }}/project/build/byom.elf
+            ${{ matrix.fixture }}/project/build/byom.map
+            ${{ matrix.fixture }}/project/build/bootloader/bootloader.bin
+            ${{ matrix.fixture }}/project/build/partition_table/partition-table.bin
+            ${{ matrix.fixture }}/project/build/flash_args
+            ${{ matrix.fixture }}/project/sdkconfig
           if-no-files-found: error
           retention-days: 7
 
