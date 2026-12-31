@@ -56,7 +56,7 @@ Check `artifacts/c3-diagnostic/preflight.json` for estimated memory use. Save th
 
 | Target | Supported workflow | Verification status |
 |---|---|---|
-| ESP32-C3 | Generate and build a TFLite Micro diagnostic | Two example projects passed build checks. **Physical verification** covers only a [separate synthetic motion sensor app](docs/C3_USB_QUALIFICATION.md#verified-campaign) on one SuperMini. |
+| ESP32-C3 | Generate and build a TFLite Micro diagnostic | **Physically verified** on a SuperMini for the [MLP and CNN examples](docs/TFLITE_QUALIFICATION.md#verified-fixtures) and a [separate synthetic motion sensor app](docs/C3_USB_QUALIFICATION.md#verified-campaign). Other models need their own checks. |
 | ESP32 | Estimate memory and build the motion sensor app | **Simulation** in QEMU exposed [different outputs](docs/TECHNICAL_REFERENCE.md#v100-support-matrix) with one optimization enabled. Board tests are pending. |
 | NVIDIA Jetson | Export ONNX and build with TensorRT | **Host testing** used an [RTX 3050](docs/MODELOPT_PTQ.md#rtx-3050-seed-42-reproduction). Jetson tests are pending. |
 

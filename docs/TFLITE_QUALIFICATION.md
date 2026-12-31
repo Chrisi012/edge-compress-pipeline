@@ -1,6 +1,19 @@
 # ESP32-C3 BYOM qualification runbook
 
-**Pending physical verification.** A passing build or parser test provides no physical result. These are isolated model diagnostics. They cannot inherit the IMU campaign, qualify live sensors or change any research outcome. No flashing or serial I/O is performed by the Python tools below.
+## Verified fixtures
+
+Both INT8 diagnostics from [`226fc4d`](https://github.com/Chrisi012/edge-compress-pipeline/tree/226fc4d0e6ac32394ea3a02acc74a531f7807d8e) passed on one USB-powered ESP32-C3 SuperMini (revision 0.4), one boot per fixture. Each used three inputs. All output codes were within one INT8 step of independently regenerated LiteRT 2.4.1 references.
+
+| Fixture | Exact codes | Application Flash | Arena used | Peak internal SRAM | Invoke P50 / P95 / P99 |
+|---|---:|---:|---:|---:|---:|
+| MLP | 3/3 | 183,680 B | 604 B | 76,548 B | 14 / 14 / 15 µs |
+| CNN | 20/24 | 189,904 B | 508 B | 76,548 B | 14 / 15 / 15 µs |
+
+Four CNN codes were one step below the reference. Timings cover 100 calls after ten warmups on the first input. Peak SRAM combines 59,348 B of linked static RAM, including the 16 KiB arena, with 17,200 B of peak heap use.
+
+The review checked the externally pinned inventory, both builds, complete captures and operator notes. The restoration log records a successful digest comparison of the full 4 MiB flash against the original backup. Private captures and backup remain off-repository.
+
+This result covers only these builds and inputs. Offline replay alone leaves physical status pending. Other models, boards and live sensor workloads need separate checks. The Python tools below perform no flashing or serial I/O.
 
 ## Prepare and check the kit
 
