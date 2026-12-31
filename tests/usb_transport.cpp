@@ -38,23 +38,34 @@ int mbedtls_sha256(const uint8_t* input, size_t n, unsigned char* hash, int) {
 
 ::std::string tx, rx, error, scenario;
 int credits, predictions, syncs;
+bool unarmed;
 constexpr char tag[] = "89abcdef.11111111111111111111111111111111";
 
 void deliver() {
-  assert(tx.find(::std::string("@") + tag + " ") == 0 && rx.empty());
+  assert(rx.empty());
+  if (!unarmed) assert(tx.find(::std::string("@") + tag + " ") == 0);
   if (tx.find("EDGE_FAIL") != tx.npos) {
     error = tx;
   } else if (tx.find("EDGE_VALIDATE ready") != tx.npos) {
+    if (unarmed) {
+      if (scenario == "skip") rx = "\r\n?X";
+      if (scenario == "late") rx = "!?";
+      if (scenario == "start" || scenario == "invalid" || scenario == "bad_command")
+        rx = "\r\n?V";
+      tx.clear();
+      return;
+    }
     assert(tx.size() == 64);
     if (scenario != "timeout") rx = scenario == "wrong" ? "X" : "V";
   } else if (tx.find("EDGE_NEXT") != tx.npos) {
     ++credits;
     for (int i = 0; i < 32; ++i) rx += "ab";
-    if (scenario == "bad_hex") rx = "aG";
+    if (scenario == "bad_hex" || scenario == "invalid") rx = "aG";
     if (scenario == "short") rx = "a";
   } else if (tx.find("EDGE_PRED") != tx.npos) {
     ++predictions;
-    if (scenario != "no_command")
+    if (unarmed) rx = scenario == "bad_command" ? "?" : "X";
+    else if (scenario != "no_command")
       rx = predictions == 40 || scenario == "early_exit" ? "X" : "V";
   } else {
     assert(false);
@@ -83,6 +94,14 @@ int printf(const char* fmt, ...) {
 }
 int fflush(FILE*) { return 0; }
 int getchar() {
+  if (unarmed && scenario == "late") {
+    // At 1.999 s a stray byte must not buy another two seconds.
+    if (tick == 1999000) {
+      tick += 1000;
+      return '?';
+    }
+    if (tick >= 2000000) return 'V';
+  }
   if (rx.empty()) return EOF;
   int c = rx.front();
   rx.erase(0, 1);
@@ -104,11 +123,17 @@ void run(const char* mode, const char* failure = nullptr) {
   rx.clear();
   tx.clear();
   error.clear();
-  ::strcpy(session, tag);
+  ::strcpy(session, unarmed ? "" : tag);
   tflite::MicroInterpreter interpreter;
   bool ok = ValidateSerial(interpreter);
   assert(ok == (failure == nullptr));
-  if (ok) {
+  if (unarmed) {
+    assert(syncs == 0 && rx.empty() && tx.empty());
+    if (scenario == "late") assert(tick == 2000000 && !credits);
+    if (scenario == "skip") assert(!tick && !credits);
+    if (scenario == "start") assert(credits == 24 && predictions == 1);
+    if (scenario == "bad_command") assert(predictions == 1);
+  } else if (ok) {
     assert(credits == 960 && predictions == 40 && interpreter.count == 40);
     assert(syncs == 1001 && rx.empty() && tx.empty() && error.empty());
   } else if (scenario == "no_zlp") {
@@ -131,4 +156,10 @@ int main() {
   run("short", "stage=hex_timeout row=0 digit=1 rx=-1 wait_us=2000000");
   run("early_exit", "stage=expected_V row=0 digit=-1 rx=88");
   run("no_command", "stage=command_timeout row=0 digit=-1 rx=-1 wait_us=2000000");
+  fixture::unarmed = true;
+  run("skip");
+  run("late");
+  run("start");
+  run("invalid", "invalid hex");
+  run("bad_command", "invalid command");
 }
