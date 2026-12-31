@@ -124,6 +124,7 @@ constexpr int k{role}Zero = {t["zero_point"]};""")
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 
 {chr(10).join(tensors)}
+#define BYOM_QUALIFICATION {int(meta["qualification"])}
 constexpr size_t kArenaBytes = {meta["arena_bytes"]};
 constexpr size_t kVectors = {meta["vectors"]};
 constexpr size_t kModelBytes = {meta["model_bytes"]};
@@ -157,11 +158,18 @@ def _project(root, meta, model, inputs, outputs, report):
         FIRMWARE / "locks/esp32c3.lock": root / "dependencies.lock",
     }.items():
         shutil.copyfile(src, dst)
+    if meta["qualification"]:
+        shutil.copyfile(TEMPLATES / "replay.py", root / "replay.py")
+        shutil.copyfile(TEMPLATES / "qualification.h", main / "qualification.h")
+        with (root / "sdkconfig.defaults").open("a") as out:
+            out.write(
+                "\nCONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\nCONFIG_ESP_CONSOLE_SECONDARY_NONE=y\n"
+            )
     (root / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.16)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(byom)\n"
     )
     (main / "CMakeLists.txt").write_text(
-        'idf_component_register(SRCS "main.cpp" "model_data.cc" INCLUDE_DIRS "." REQUIRES esp-tflite-micro mbedtls)\n'
+        'idf_component_register(SRCS "main.cpp" "model_data.cc" INCLUDE_DIRS "." REQUIRES esp-tflite-micro mbedtls esp_timer app_update bootloader_support esp_partition)\n'
         "target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)\n"
     )
     (root / "model.tflite").write_bytes(model)
@@ -181,7 +189,9 @@ def _project(root, meta, model, inputs, outputs, report):
     (root / "manifest.json").write_bytes(_json(meta))
 
 
-def generate(model_path: Path, inputs_path: Path, output: Path, *, estimates=None):
+def generate(
+    model_path: Path, inputs_path: Path, output: Path, *, estimates=None, qualification=False
+):
     if output.exists() or output.is_symlink():
         raise FileExistsError("Choose a new project directory")
     profile = target_profile("esp32c3")
@@ -213,6 +223,7 @@ def generate(model_path: Path, inputs_path: Path, output: Path, *, estimates=Non
         schema_version="1.0",
         target="esp32c3",
         kind="standalone_diagnostic",
+        qualification=qualification,
         hardware_qualification="not_assessed",
         device_parity="not_run",
         model_sha256=report["model_sha256"],
@@ -247,6 +258,11 @@ def main():
     parser.add_argument("--inputs", required=True, type=Path, help="Representative raw INT8 NPY")
     parser.add_argument("--output", required=True, type=Path, help="New project directory")
     parser.add_argument("--estimates", type=Path, help="Optional preflight allowances")
+    parser.add_argument(
+        "--qualification",
+        action="store_true",
+        help="Require a native USB challenge and emit replay evidence",
+    )
     args = parser.parse_args()
     try:
         estimates = None
@@ -254,7 +270,13 @@ def main():
             estimates = strict_json(_read(args.estimates, 1024**2))
             if not isinstance(estimates, dict):
                 raise ValueError("Expected an estimates object")
-        pin = generate(args.model, args.inputs, args.output, estimates=estimates)
+        pin = generate(
+            args.model,
+            args.inputs,
+            args.output,
+            estimates=estimates,
+            qualification=args.qualification,
+        )
     except (OSError, ValueError, RuntimeError, ImportError, PackageNotFoundError, EOFError) as exc:
         parser.error(str(exc))
     print(pin)

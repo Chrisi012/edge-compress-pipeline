@@ -84,7 +84,7 @@ jobs:
         run: python -m pytest -v -W "error:must run observer:UserWarning"
       - name: Generate standalone C3 diagnostics from independent INT8 fixtures
         if: runner.os == 'Linux'
-        run: python -m tests.byom_fixtures artifacts/byom
+        run: python -m tests.byom_fixtures artifacts/byom --qualification
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: runner.os == 'Linux'
         with:
@@ -128,7 +128,9 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/project" -w /project "$IDF_IMAGE" \
             bash build.sh "$(cat ../manifest.sha256)"
-          python3 verify.py "$(cat ../manifest.sha256)" --check "$(sha256sum build/build-report.json | cut -d' ' -f1)"
+          pin=$(sha256sum build/build-report.json | cut -d' ' -f1)
+          python3 verify.py "$(cat ../manifest.sha256)" --check "$pin"
+          python3 -B replay.py "$pin" check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: byom-c3-${{ matrix.fixture }}-build

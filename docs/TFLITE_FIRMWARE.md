@@ -45,6 +45,8 @@ Verification checks the stored payload in the application, the ELF digest in its
 
 ## 4. Interpret diagnostic output
 
+For the opt-in native USB evidence protocol, use the [qualification runbook](TFLITE_QUALIFICATION.md). It requires a fresh challenge and offline replay. The following output describes the default standalone mode.
+
 On a future operator-controlled run, firmware verifies the payload SHA-256 and checks allocation, tensor geometry and quantization. Each `BYOM_VECTOR` reports the number of output elements, changed codes and maximum absolute INT8 difference. Every code must stay within the existing one-step tolerance. Rank-two outputs also require the same first-maximum index. Spatial outputs retain all positions and channels. Failed setup, invocation or parity produces `BYOM_FAIL`. Only a complete panel can produce `BYOM_PASS`.
 
-Hosted CI generates the independent MLP and CNN fixtures with `python -m tests.byom_fixtures artifacts/byom` and cross-builds each separately. Build evidence remains `cross_build_only`. Device parity, peak RAM, latency and physical qualification remain unverified. These diagnostics cannot inherit the [existing IMU campaign](C3_USB_QUALIFICATION.md) or change either BLOCKED OSF study.
+Hosted CI generates the independent MLP and CNN fixtures with `python -m tests.byom_fixtures artifacts/byom --qualification` and cross-builds each separately. Build evidence remains `cross_build_only`. A separate [physical campaign](TFLITE_QUALIFICATION.md#verified-fixtures) verified the two pinned example builds on one ESP32-C3 SuperMini. These diagnostics cannot inherit the [existing IMU campaign](C3_USB_QUALIFICATION.md) or change either BLOCKED OSF study.

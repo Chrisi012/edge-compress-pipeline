@@ -1,6 +1,6 @@
 """Create independent schema-built BYOM projects for the two C3 cross-builds."""
 
-import sys
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -28,10 +28,14 @@ def example(root, cnn):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--qualification", action="store_true")
+    args = parser.parse_args()
     for kind in ("mlp", "cnn"):
-        directory = Path(sys.argv[1]) / kind
+        directory = args.output / kind
         directory.mkdir(parents=True)
         model, vectors = example(directory, kind == "cnn")
-        pin = generate(model, vectors, directory / "project")
+        pin = generate(model, vectors, directory / "project", qualification=args.qualification)
         (directory / "manifest.sha256").write_text(pin + "\n")
         print(kind, pin)
