@@ -28,8 +28,6 @@
 #ifdef CONFIG_EDGE_USB_QUALIFICATION
 #include <unistd.h>
 #include "esp_random.h"
-#define MPU6050_I2C_SDA_PIN 6
-#define MPU6050_I2C_SCL_PIN 7
 #endif
 #include "imu_preprocessing.h"
 #include "mpu6050_i2c.h"
@@ -500,7 +498,7 @@ extern "C" void app_main(void) {
 #endif
     abort();
   }
-  ESP_ERROR_CHECK(imu.Init());
+  if (imu.Init(Tag) != ESP_OK) return;  // No acquisition or inference on init failure.
   queue = xQueueCreate(CONFIG_EDGE_QUEUE_DEPTH, sizeof(Reading));
   if (!queue || xTaskCreate(Acquire, "edge_sample", 4096, nullptr, 6, &acquisition_task) != pdPASS ||
       xTaskCreate(Infer, "edge_infer", 8192, &interpreter, 4, nullptr) != pdPASS) {

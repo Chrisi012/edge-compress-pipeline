@@ -2,6 +2,7 @@
 #define ESP32_IMU_MPU6050_I2C_H_
 
 #include <cstdint>
+#include <cstdio>
 
 #include "driver/i2c.h"
 #include "esp_err.h"
@@ -18,6 +19,21 @@
 #define MPU6050_I2C_ADDR 0x68
 #endif
 
+#if defined(CONFIG_EDGE_C3_SUPERMINI) || defined(CONFIG_EDGE_USB_QUALIFICATION)
+#if !defined(CONFIG_IDF_TARGET_ESP32C3) || !CONFIG_IDF_TARGET_ESP32C3
+#error "SuperMini wiring requires ESP32-C3"
+#endif
+#if (defined(MPU6050_I2C_SDA_PIN) && MPU6050_I2C_SDA_PIN != 6) || \
+    (defined(MPU6050_I2C_SCL_PIN) && MPU6050_I2C_SCL_PIN != 7)
+#error "SuperMini wiring conflicts with I2C pin overrides"
+#endif
+#ifndef MPU6050_I2C_SDA_PIN
+#define MPU6050_I2C_SDA_PIN 6
+#endif
+#ifndef MPU6050_I2C_SCL_PIN
+#define MPU6050_I2C_SCL_PIN 7
+#endif
+#else
 #ifndef MPU6050_I2C_SDA_PIN
 #if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
 #define MPU6050_I2C_SDA_PIN 8
@@ -31,6 +47,7 @@
 #define MPU6050_I2C_SCL_PIN 9
 #else
 #define MPU6050_I2C_SCL_PIN 22
+#endif
 #endif
 #endif
 
@@ -47,6 +64,8 @@ struct ImuSample {
 
 class Mpu6050I2c {
  public:
+  static constexpr uint8_t kRegWhoAmI = 0x75;
+  static constexpr uint8_t kWhoAmI = 0x68;  // AD0 changes the bus address only.
   static constexpr uint8_t kRegPwrMgmt1 = 0x6B;
   static constexpr uint8_t kRegGyroConfig = 0x1B;
   static constexpr uint8_t kRegAccelConfig = 0x1C;
@@ -67,7 +86,16 @@ class Mpu6050I2c {
         address_(address),
         clk_hz_(clk_hz) {}
 
-  esp_err_t Init() const {
+  esp_err_t Init(void (*tag)() = nullptr) const {
+    const auto fail = [&](const char* op, esp_err_t error, int observed = -1) {
+      if (tag) tag();
+      std::printf("EDGE_FAIL stage=imu_init op=%s sda=%d scl=%d addr=0x%02x err=0x%x",
+                  op, sda_pin_, scl_pin_, unsigned(address_), unsigned(error));
+      if (observed >= 0)
+        std::printf(" expected=0x%02x observed=0x%02x", unsigned(kWhoAmI), unsigned(observed));
+      std::printf("\n");
+      return error;
+    };
     i2c_config_t conf = {};
     conf.mode = I2C_MODE_MASTER;
     conf.sda_io_num = sda_pin_;
@@ -77,31 +105,31 @@ class Mpu6050I2c {
     conf.master.clk_speed = clk_hz_;
 
     esp_err_t err = i2c_param_config(port_, &conf);
-    if (err != ESP_OK) {
-      return err;
-    }
+    if (err != ESP_OK) return fail("bus_config", err);
     err = i2c_driver_install(port_, conf.mode, 0, 0, 0);
-    if (err != ESP_OK) {
-      return err;
-    }
+    if (err != ESP_OK) return fail("driver_install", err);
+
+    // Check identity before writing any configuration to the addressed device.
+    uint8_t id = 0;
+    err = i2c_master_write_read_device(port_, address_, &kRegWhoAmI, 1, &id, 1,
+                                       pdMS_TO_TICKS(50));
+    if (err != ESP_OK) return fail("who_am_i_read", err);
+    if (id != kWhoAmI) return fail("who_am_i", ESP_ERR_INVALID_RESPONSE, id);
 
     // Wake MPU-6050 (clear sleep bit) and select +/-2g and +/-250 deg/s ranges.
     err = WriteReg(kRegPwrMgmt1, 0x00);
-    if (err != ESP_OK) {
-      return err;
-    }
+    if (err != ESP_OK) return fail("wake", err);
     vTaskDelay(pdMS_TO_TICKS(100));
     // DLPF enabled: the internal gyroscope sample clock is 1 kHz.
     static_assert(kSampleRateHz == 50 || kSampleRateHz == 100);
     err = WriteReg(0x1A, kSampleRateHz == 50 ? 4 : 3);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) return fail("dlpf", err);
     err = WriteReg(0x19, static_cast<uint8_t>(1000 / kSampleRateHz - 1));
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) return fail("sample_rate", err);
     err = WriteReg(kRegAccelConfig, 0x00);
-    if (err != ESP_OK) {
-      return err;
-    }
-    return WriteReg(kRegGyroConfig, 0x00);
+    if (err != ESP_OK) return fail("accel_range", err);
+    err = WriteReg(kRegGyroConfig, 0x00);
+    return err == ESP_OK ? ESP_OK : fail("gyro_range", err);
   }
 
   esp_err_t ReadSample(ImuSample& out) const {
