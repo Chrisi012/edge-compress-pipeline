@@ -49,9 +49,30 @@ Timing covers batch-one TFLM Invoke after ten warmups, before streaming. Firmwar
 
 ## Record and replay an MPU-6050 stream
 
-With power disconnected, check board pin assignments and boot strap requirements. Use 3.3 V logic, common ground, SDA/SCL pull-ups and sensor address `0x68`. The default SDA/SCL pins are GPIO 21/22 on ESP32 and 8/9 on ESP32-C3. Override `MPU6050_I2C_SDA_PIN` and `MPU6050_I2C_SCL_PIN` for different wiring.
+Disconnect power before wiring. Use 3.3 V logic, common ground and SDA/SCL pull-ups. Check the board schematic before choosing a build.
 
-Build in `live` mode. Start at rest and align the waist-mounted sensor with the training axes. Set `dataset.sensor_axes` before export, e.g. `[2, -1, 3]` maps Y, negative X, Z. The UCI-HAR profile estimates gravity continuously at 50 Hz with a causal 0.3 Hz filter and converts degrees/s to radians/s. Validate this approximation of offline preprocessing with labeled recordings. The synthetic profile retains gravity and degrees/s at 100 Hz.
+| Target and mode | SDA / SCL | Console |
+|---|---|---|
+| ESP32 `live` | GPIO21 / GPIO22 | UART |
+| ESP32-C3 `live` | GPIO8 / GPIO9 | UART |
+| ESP32-C3 `supermini-live` | GPIO6 / GPIO7 | UART |
+| ESP32-C3 `usb-qualification` | GPIO6 / GPIO7 | Native USB Serial/JTAG |
+
+Ordinary `live` builds retain the original defaults and `MPU6050_I2C_SDA_PIN` / `MPU6050_I2C_SCL_PIN` overrides. On C3, [GPIO2, GPIO8 and GPIO9 select the boot mode at reset](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c3/schematic-checklist.html). A peripheral holding a line low can interfere with boot. GPIO6/7 avoid these straps but can conflict with [external pad JTAG](https://docs.espressif.com/projects/esp-idf/en/v5.3.2/esp32c3/api-guides/jtag-debugging/configure-other-jtag.html). Both SuperMini modes reject conflicting pin overrides.
+
+For a **UART** SuperMini already wired to GPIO6/7, use a fresh bundle with the current firmware.
+
+```bash
+bash artifacts/esp/firmware/build.sh esp32c3 supermini-live live-supermini
+```
+
+This enables `CONFIG_EDGE_C3_SUPERMINI` and records both pins in `build/acceptance.json`. Use the [USB procedure](../../docs/C3_USB_QUALIFICATION.md) for native USB qualification.
+
+After `EDGE_VALIDATE ready`, unarmed live firmware waits up to two seconds for `V` (start validation) or `X` (skip). Other bytes do not restart the timer. Expiry continues live startup. After `V`, malformed input or a missing command fails validation. An armed USB session requires the first `V` and the complete ordered exchange.
+
+Before configuring the sensor, firmware checks [WHO_AM_I](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Register-Map.pdf#page=45) at register `0x75`. Expected identity is `0x68` even if AD0 changes the bus address from the default `0x68` to `0x69`. On `EDGE_FAIL stage=imu_init`, acquisition and inference tasks stay stopped. Check the reported operation, pins, address and error code. For a read failure, check wiring and AD0. For an identity mismatch, compare the observed value with the sensor part number.
+
+Start at rest and align the waist-mounted sensor with the training axes. Set `dataset.sensor_axes` before export, e.g. `[2, -1, 3]` maps Y, negative X, Z. The UCI-HAR profile estimates gravity continuously at 50 Hz with a causal 0.3 Hz filter and converts degrees/s to radians/s. Validate this approximation of offline preprocessing with labeled recordings. The synthetic profile retains gravity and degrees/s at 100 Hz.
 
 A higher-priority periodic FreeRTOS task timestamps I2C reads and enqueues samples without waiting for inference. The consumer filters once per sample and reads 128-sample circular windows every 64 samples. Sequence loss or a timing deviation over half a period resets the filter and ring. Keep the 1 kHz tick or an integer multiple of the sample rate. Check drops, I2C errors, gaps, absolute jitter, queue occupancy and memory over a sustained stream. Investigate losses before accepting results. Logging adds UART load. Disable `EDGE_RECORD_IMU` for a separate performance run.
 

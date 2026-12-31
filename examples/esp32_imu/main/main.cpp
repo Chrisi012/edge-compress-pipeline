@@ -28,8 +28,6 @@
 #ifdef CONFIG_EDGE_USB_QUALIFICATION
 #include <unistd.h>
 #include "esp_random.h"
-#define MPU6050_I2C_SDA_PIN 6
-#define MPU6050_I2C_SCL_PIN 7
 #endif
 #include "imu_preprocessing.h"
 #include "mpu6050_i2c.h"
@@ -216,11 +214,15 @@ esp32_imu::Mpu6050I2c imu;
 
 // Optional, host-driven validation before acquisition. Acknowledge small chunks
 // so the default nonblocking UART console never needs to buffer an entire window.
-int ReadChar(int64_t timeout_us = 2000000) {
+int ReadChar(int64_t timeout_us = 2000000, bool unarmed_start = false) {
   const auto deadline = esp_timer_get_time() + timeout_us;
   while (esp_timer_get_time() < deadline) {
     const int c = std::getchar();
-    if (c != EOF) return c;
+    if (c != EOF) {
+      // Ignore terminal noise only before a live exchange, within this one deadline.
+      if (unarmed_start && c != 'V' && c != 'X') continue;
+      return c;
+    }
     clearerr(stdin);
     vTaskDelay(1);
   }
@@ -286,12 +288,15 @@ bool ValidateSerial(tflite::MicroInterpreter& interpreter) {
   std::printf("EDGE_VALIDATE ready\n");
   if (!FlushPrompt()) return ValidationFailure("ready_flush", 0);
   auto start = esp_timer_get_time();
-  int cmd = ReadChar();
 #ifdef CONFIG_EDGE_USB_QUALIFICATION
-  if (session[0] && cmd != 'V')
+  const bool armed = session[0] != '\0';
+#else
+  constexpr bool armed = false;
+#endif
+  int cmd = ReadChar(2000000, !armed);
+  if (armed && cmd != 'V')
     return ValidationFailure(cmd == EOF ? "start_timeout" : "expected_V", 0, -1,
                              cmd, esp_timer_get_time() - start);
-#endif
   for (int i = 0; cmd == 'V'; ++i) {
     for (size_t j = 0; j < input->bytes; ++j) {
       if (j % 32 == 0) {
@@ -493,7 +498,7 @@ extern "C" void app_main(void) {
 #endif
     abort();
   }
-  ESP_ERROR_CHECK(imu.Init());
+  if (imu.Init(Tag) != ESP_OK) return;  // No acquisition or inference on init failure.
   queue = xQueueCreate(CONFIG_EDGE_QUEUE_DEPTH, sizeof(Reading));
   if (!queue || xTaskCreate(Acquire, "edge_sample", 4096, nullptr, 6, &acquisition_task) != pdPASS ||
       xTaskCreate(Infer, "edge_infer", 8192, &interpreter, 4, nullptr) != pdPASS) {

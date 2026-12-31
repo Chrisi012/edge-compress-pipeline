@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Usage: bash firmware/build.sh esp32c3 [live|selftest|usb-qualification] [NEW_OUTPUT_DIRECTORY]
+# Usage: bash firmware/build.sh esp32c3 [live|selftest|supermini-live|usb-qualification] [NEW_OUTPUT_DIRECTORY]
 set -eo pipefail
 chip=${1:?expected esp32 or esp32c3}
 mode=${2:-selftest}
 case "$chip" in esp32|esp32c3) ;; *) exit 2 ;; esac
 case "$mode" in
     selftest|live) ;;
-    usb-qualification) [[ $chip == esp32c3 ]] || exit 2 ;;
+    supermini-live|usb-qualification) [[ $chip == esp32c3 ]] || exit 2 ;;
     *) exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
@@ -18,6 +18,9 @@ root=${3:-"build-$chip-$mode"}
 mkdir "$root"
 cp -R "$src/main" "$src/CMakeLists.txt" "$src/sdkconfig.defaults" "$root/"
 cp "$src/locks/$chip.lock" "$root/dependencies.lock"
+if [[ $mode == supermini-live ]]; then
+    printf '\nCONFIG_EDGE_C3_SUPERMINI=y\n' >> "$root/sdkconfig.defaults"
+fi
 if [[ $mode == usb-qualification ]]; then
     printf '\nCONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\nCONFIG_ESP_CONSOLE_SECONDARY_NONE=y\nCONFIG_EDGE_USB_QUALIFICATION=y\n' >> "$root/sdkconfig.defaults"
 fi
@@ -66,6 +69,11 @@ report = dict(chip=chip, mode="selftest" if mode == "selftest" else "live",
               sections=sections, static_ram_bytes=sum(sections.values()),
               arena_capacity=int(cfg["ARENA_BYTES"]), logit_tolerance=int(cfg["LOGIT_TOLERANCE"]),
               hop=int(cfg["WINDOW_HOP"]), queue_depth=int(cfg["QUEUE_DEPTH"]))
+if mode == "supermini-live":
+    config = Path("sdkconfig").read_text().splitlines()
+    if "CONFIG_EDGE_C3_SUPERMINI=y" not in config or "CONFIG_EDGE_USB_QUALIFICATION=y" in config:
+        raise SystemExit("Expected standalone SuperMini live wiring")
+    report.update(sda=6, scl=7)
 if mode == "usb-qualification":
     config = Path("sdkconfig").read_text().splitlines()
     for key in ("ESP_CONSOLE_USB_SERIAL_JTAG", "ESP_CONSOLE_SECONDARY_NONE",
