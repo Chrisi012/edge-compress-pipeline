@@ -49,6 +49,8 @@ Timing covers batch-one TFLM Invoke after ten warmups, before streaming. Firmwar
 
 ## Record and replay an MPU-6050 stream
 
+For the separate [bench rotation pilot](../../docs/IMU_PILOT.md), use its [PowerShell runbook](../../docs/IMU_PILOT_POWERSHELL.md). Pilot labels and session splits are independent of the synthetic classifier and OSF studies.
+
 Disconnect power before wiring. Use 3.3 V logic, common ground and SDA/SCL pull-ups. Check the board schematic before choosing a build.
 
 | Target and mode | SDA / SCL | Console |
