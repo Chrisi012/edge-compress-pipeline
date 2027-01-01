@@ -382,7 +382,53 @@ def waveform_digest(root, slot, rows):
     return key
 
 
+def replay_winners(engine, meta, codes):
+    """Run the exact signed bytes checked against C++ without another quantization."""
+    shape = tuple(meta["sensor"]["tflm_input_shape"])
+    classes = meta["sensor"]["num_classes"]
+    require(
+        shape == (1, 1, 128, 6)
+        and classes == 5
+        and codes.dtype == np.int8
+        and codes.ndim == 3
+        and codes.shape[0] > 0
+        and codes.shape[1:] == shape[2:],
+        "Expected nonempty INT8 replay windows [N,128,6]",
+    )
+    engine.allocate_tensors()
+    (source,) = engine.get_input_details()
+    (dest,) = engine.get_output_details()
+    q = meta["quantization"]
+    for role, detail, expected in (("input", source, shape), ("output", dest, (1, classes))):
+        scale, zero = q[role + "_scale"], q[role + "_zero_point"]
+        params = detail["quantization_parameters"]
+        require(
+            detail["dtype"] == np.int8
+            and tuple(detail["shape"]) == tuple(detail["shape_signature"]) == expected
+            and type(scale) is float
+            and np.isfinite(scale)
+            and scale > 0
+            and type(zero) is int
+            and -128 <= zero <= 127
+            and detail["quantization"] == (scale, zero)
+            and np.array_equal(params["scales"], [scale])
+            and np.array_equal(params["zero_points"], [zero]),
+            f"Unexpected LiteRT {role} tensor or quantization",
+        )
+    winners = []
+    for window in codes:
+        engine.set_tensor(source["index"], np.ascontiguousarray(window[None, None]))
+        engine.invoke()
+        scores = engine.get_tensor(dest["index"])
+        require(scores.shape == (1, classes) and scores.dtype == np.int8, "Invalid LiteRT result")
+        # A positive per-tensor scale preserves order and the first maximum.
+        winners.append(int(scores[0].argmax()))
+    return winners
+
+
 def review(args, meta, cfg):
+    from ai_edge_litert.interpreter import Interpreter
+
     slot = args.slot
     folder = args.root / slot
     seal = unseal(args.root, slot, cfg, args.pin)
@@ -393,11 +439,13 @@ def review(args, meta, cfg):
     rows = recording.read_capture(path)
     qc = assess(rows, plan)
     signal = waveform_digest(args.root, slot, rows)
-    x, codes, resets, stats = recording.replay(rows, meta, 64)
+    _, codes, resets, stats = recording.replay(rows, meta, 64)
     require(stats["gaps"] == 0 and stats["max_jitter_us"] <= 5000, "Sample discontinuity")
     matched = recording.compare_cpp(BUNDLE, rows, resets, codes, 64)
+    require(matched == codes.size, "Incomplete C++ preprocessing verification")
     labels = strict_json((BUNDLE / "labels.json").read_bytes())
-    expected = [labels[int(y.argmax())] for y in inference.predict(BUNDLE, meta, "tflite", x)]
+    engine = Interpreter(model_path=str(BUNDLE / meta["models"]["tflite"]))
+    expected = [labels[i] for i in replay_winners(engine, meta, codes)]
     require(re.findall(r"^class=(\S+) ", text, re.M) == expected, "Live replay disagreement")
     save(
         folder / "review.json",

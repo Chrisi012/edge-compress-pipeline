@@ -2,13 +2,15 @@
 
 Read [the prospective protocol](IMU_PILOT.md) first. Use the private kit on Windows x64 with Python 3.12 and WSL Ubuntu. No hardware commands run during setup or review. Only the explicit `capture` subcommand opens a port. Keep private captures, identifiers, notes and backups outside the kit and Git.
 
+**Replay correction.** The original smoke attempt failed (0/10). The old host path bypassed standardization. Replaying the exact C++-verified INT8 codes matched 10/10 windows diagnostically. Keep all original attempts sealed. Use the separate kit and fresh root below and repeat SMOKE before collecting sessions. Never write a new review into an old attempt.
+
 ## 1. Offline preflight
 
 Compare the archive SHA-256 with the independent delivery pin before extraction. Extract into a fresh folder if the verified copy is unavailable. Use the same PowerShell window throughout. The kit includes Windows wheels and hashed environment lists. Use a fresh virtual environment if setting up on a second machine.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$Kit = Join-Path $HOME 'Downloads/edge-imu-pilot-v1'
+$Kit = Join-Path $HOME 'Downloads/edge-imu-pilot-v1-replay-fix'
 (Get-FileHash "$Kit.zip").Hash
 Set-Location $Kit
 Get-Content SHA256SUMS | ForEach-Object {
@@ -22,7 +24,7 @@ if (!(Test-Path $Py)) {
     & $Py -m pip install --no-index --find-links wheels --require-hashes -r windows.txt
     if ($LASTEXITCODE) { throw 'Windows environment failed' }
 }
-$Root = Join-Path $HOME 'edge-hardware-tests/imu-pilot-v1'
+$Root = Join-Path $HOME 'edge-hardware-tests/imu-pilot-v1-replay-fix'
 $LinuxRoot = (wsl.exe -d Ubuntu -- wslpath -a ($Root.Replace('\','/'))).Trim()
 $LinuxPy = (wsl.exe -d Ubuntu -- printenv HOME).Trim() + '/.cache/edge-imu-pilot-1e31afa/bin/python'
 & $Py -B pilot.py $Root check

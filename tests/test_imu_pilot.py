@@ -150,3 +150,120 @@ def test_new_timestamps_cannot_hide_a_reused_trace(tmp_path):
     shifted = [(t + 5000, i, x) for t, i, x in rows]
     with pytest.raises(ValueError, match="Duplicate sensor trace"):
         pilot.waveform_digest(tmp_path, "C1", shifted)
+
+
+class ReplayEngine:
+    def __init__(self):
+        self.sent = []
+        self.source = self.detail([1, 1, 128, 6], 0.25, -5)
+        self.dest = self.detail([1, 5], 0.125, 3)
+
+    @staticmethod
+    def detail(shape, scale, zero):
+        return dict(
+            index=0,
+            shape=shape,
+            shape_signature=shape,
+            dtype=np.int8,
+            quantization=(scale, zero),
+            quantization_parameters=dict(scales=[scale], zero_points=[zero]),
+        )
+
+    def allocate_tensors(self):
+        pass
+
+    def get_input_details(self):
+        return [self.source]
+
+    def get_output_details(self):
+        return [self.dest]
+
+    def set_tensor(self, index, value):
+        self.sent.append(value.copy())
+
+    def invoke(self):
+        pass
+
+    def get_tensor(self, index):
+        # The unstandardized path would pick class zero. Exercise first-max ties.
+        score = 9 if self.sent[-1][0, 0, 0, 0] == -7 else -9
+        return np.array([[0, -4, -2, score, score]], dtype=np.int8)
+
+
+@pytest.fixture
+def replay_meta():
+    return dict(
+        models={"tflite": "model.tflite"},
+        input_shape=[1, 6, 128],
+        sensor=dict(
+            tflm_input_shape=[1, 1, 128, 6],
+            num_classes=5,
+            sensor_axes=[1, 2, 3],
+            sample_rate_hz=100,
+            acceleration="total_g",
+            mean=[1, 0, 0, 4, 0, 0],
+            std=[2, 1, 1, 0.5, 1, 1],
+        ),
+        quantization=dict(
+            input_scale=0.25, input_zero_point=-5, output_scale=0.125, output_zero_point=3
+        ),
+    )
+
+
+def test_review_uses_verified_nonidentity_codes(tmp_path, monkeypatch, replay_meta):
+    from argparse import Namespace
+
+    runtime = pytest.importorskip("ai_edge_litert.interpreter")
+    engine = ReplayEngine()
+    monkeypatch.setattr(runtime, "Interpreter", lambda **kw: engine)
+    monkeypatch.setattr(pilot, "BUNDLE", tmp_path)
+    (tmp_path / "labels.json").write_text('["idle","a","b","tap_shake","c"]')
+    folder = tmp_path / "SMOKE"
+    folder.mkdir()
+    raw = "".join(f"EDGE_IMU,{i * 10000},{i},0,0,1,1,2,-3\n" for i in range(1, 705))
+    (folder / "raw.log").write_text(raw + "class=tap_shake seq=0\n" * 10)
+    monkeypatch.setattr(pilot, "unseal", lambda *a: {"boot": "test"})
+    monkeypatch.setattr(pilot, "check_stream", lambda *a: {})
+    verified = []
+
+    def compare(root, rows, resets, codes, hop):
+        verified.append(codes.copy())
+        return codes.size
+
+    monkeypatch.setattr(pilot.recording, "compare_cpp", compare)
+    args = Namespace(root=tmp_path, slot="SMOKE", pin="mock")
+    pilot.review(args, replay_meta, {})
+    actual = np.concatenate(engine.sent)
+    assert actual.dtype == np.int8 and actual.shape == (10, 1, 128, 6)
+    np.testing.assert_array_equal(actual[:, 0], verified[0])
+    assert np.all(actual == [-7, -5, -1, -29, 3, -17])
+
+
+@pytest.mark.parametrize("role", ["source", "dest"])
+@pytest.mark.parametrize("fault", ["shape", "signature", "dtype", "scale", "zero", "per_axis"])
+def test_replay_rejects_bad_tensor_contract(replay_meta, role, fault):
+    engine = ReplayEngine()
+    detail = getattr(engine, role)
+    detail.update(
+        {
+            "shape": dict(shape=[1, 128, 6]),
+            "signature": dict(shape_signature=[-1]),
+            "dtype": dict(dtype=np.uint8),
+            "scale": dict(quantization=(0.5, detail["quantization"][1])),
+            "zero": dict(quantization=(detail["quantization"][0], 0)),
+            "per_axis": dict(
+                quantization_parameters=dict(scales=[0.25, 0.25], zero_points=[-5, -5])
+            ),
+        }[fault]
+    )
+    with pytest.raises(ValueError, match="tensor or quantization"):
+        pilot.replay_winners(engine, replay_meta, np.zeros((1, 128, 6), np.int8))
+    assert not engine.sent
+
+
+@pytest.mark.parametrize(
+    "codes", [np.zeros((1, 128, 6)), np.zeros((1, 6, 128), np.int8), np.empty((0, 128, 6), np.int8)]
+)
+def test_wrong_replay_codes_rejected(replay_meta, codes):
+    with pytest.raises(ValueError, match="INT8 replay"):
+        pilot.replay_winners(ReplayEngine(), replay_meta, codes)
